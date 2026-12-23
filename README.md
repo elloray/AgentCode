@@ -71,14 +71,19 @@ agent-guard-proxy draft \
 
 # Option B: Start from a ready-made template (coding | research | db-readonly | ops-strict | minimal)
 agent-guard-proxy init --profile coding
+
+# Optional: Set a user-wide baseline (~/.agent-guard/global.md) protecting even repos without AGENTS.md
+agent-guard-proxy init --global --profile minimal
 ```
 
-### 3. Connect Claude Code / Cursor & Verify
+### 3. Connect Claude Code / Cursor / Gemini CLI (or Any Shell Agent)
 
 ```sh
-agent-guard-proxy setup-claude --write   # Configures .claude/settings.json
-agent-guard-proxy setup-cursor --write   # Configures .cursor/mcp.json
-agent-guard-proxy doctor                 # 5-point health check
+agent-guard-proxy setup-claude --write   # Wires Claude Code PreToolUse + PostToolUse hooks
+agent-guard-proxy setup-cursor --write   # Wires Cursor native hooks (.cursor/hooks.json) + MCP
+agent-guard-proxy setup-gemini --write   # Wires Gemini CLI BeforeTool hook (.gemini/settings.json)
+agent-guard-proxy exec -- cargo test     # Universal guard wrapper for Codex / Aider / CI
+agent-guard-proxy doctor                 # Verify everything is green
 ```
 
 Want to see it in action right away? Run the built-in demos inside this repo:
@@ -220,7 +225,7 @@ flowchart LR
 
 - **Footprint**: **2.7 MB** Lean 4 kernel (4.5 MB peak RSS, zero `libLean` dependency via `MiniJson.lean`) + **1.8 MB** Rust proxy; **0 background processes / 0 MB idle RAM**.
 - **Latency**: **5.09 ms median** full cold hook round-trip; **19–60 µs** warm step.
-- **Verification**: **40/40** Lean 4 build targets (**96 theorems, 0 `sorryAx`**); **30/30** Rust unit tests; all 7 E2E demos + concurrent/crash-recovery + `watch` / `observe` / `post-hook` verification suites pass.
+- **Verification**: **40/40** Lean 4 build targets (**96 theorems, 0 `sorryAx`**); **33/33** Rust unit tests; all 7 E2E demos + concurrent/crash-recovery + multi-agent (`cursor-hook` / `gemini-hook` / `exec` / `global.md` / `watch` / `observe` / `post-hook`) verification suites pass.
 
 ### Highlighted Machine-Checked Theorems
 

@@ -33,15 +33,19 @@ fn usage() -> &'static str {
     "Usage:
   Zero-Config Setup, Natural-Language Auto-Formalizer & Help:
     agent-guard-proxy draft        [--workspace <DIR>] [--kernel <BIN>] [--from-file <FILE>] [--llm-prompt] [--out <FILE>] [--append] [\"<RULES_TEXT>\"]
-    agent-guard-proxy init         [--workspace <DIR>] [--profile <coding|research|db-readonly|ops-strict|minimal>] [--out <FILE>] [--append]
+    agent-guard-proxy init         [--workspace <DIR>] [--profile <coding|research|db-readonly|ops-strict|minimal>] [--global] [--out <FILE>] [--append]
     agent-guard-proxy setup-claude [--workspace <DIR>] [--kernel <BIN>] [--write]
     agent-guard-proxy setup-cursor [--workspace <DIR>] [--kernel <BIN>] [--write]
+    agent-guard-proxy setup-gemini [--workspace <DIR>] [--kernel <BIN>] [--write]
     agent-guard-proxy doctor       [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
     agent-guard-proxy syntax
 
-  Runtime Fence, Microkernel Plugins & Human Checkpoints (Zero-Daemon flock Store + Hooks + MCP):
+  Runtime Fence, Microkernel Plugins & Human Checkpoints (Zero-Daemon flock Store + Multi-Agent Hooks + MCP):
     agent-guard-proxy hook         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--observe] [--exit-code-on-deny]
     agent-guard-proxy post-hook    [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>]
+    agent-guard-proxy cursor-hook  [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--observe] [--exit-code-on-deny]
+    agent-guard-proxy gemini-hook  [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--observe] [--exit-code-on-deny]
+    agent-guard-proxy exec         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--observe] -- <CMD...>
     agent-guard-proxy watch        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--once]
     agent-guard-proxy proxy        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--observe] [--standalone] -- <MCP_CMD...>
     agent-guard-proxy phase        [--workspace <DIR>] [--session <ID>] <unrestricted|explore|implement|verify|release>
@@ -126,6 +130,53 @@ fn main() {
         std::process::exit(code);
     }
 
+    if args[0] == "cursor-hook" {
+        let flags = match parse_common_flags(&args[1..]) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("cursor-hook flag error: {e}");
+                std::process::exit(2);
+            }
+        };
+        let code = hook::run_cursor_hook(
+            flags.explicit_workspace.as_deref(),
+            flags.kernel.as_deref(),
+            flags.agents_md.as_deref(),
+            &flags.plugins,
+            flags.audit_log.as_deref(),
+            flags.session.as_deref(),
+            flags.observe,
+            flags.exit_code_on_deny,
+        );
+        std::process::exit(code);
+    }
+
+    if args[0] == "gemini-hook" {
+        let flags = match parse_common_flags(&args[1..]) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("gemini-hook flag error: {e}");
+                std::process::exit(2);
+            }
+        };
+        let code = hook::run_gemini_hook(
+            flags.explicit_workspace.as_deref(),
+            flags.kernel.as_deref(),
+            flags.agents_md.as_deref(),
+            &flags.plugins,
+            flags.audit_log.as_deref(),
+            flags.session.as_deref(),
+            flags.observe,
+            flags.exit_code_on_deny,
+        );
+        std::process::exit(code);
+    }
+
+    if args[0] == "exec" {
+        let code = cmd_exec(&args[1..]);
+        std::process::exit(code);
+    }
+
     let result = match args[0].as_str() {
         "draft" => cmd_draft(&args[1..]),
         "init" => cmd_init(&args[1..]),
@@ -158,6 +209,7 @@ fn main() {
         "repl" => cmd_repl(&args[1..]),
         "setup-claude" => cmd_setup_claude(&args[1..]),
         "setup-cursor" => cmd_setup_cursor(&args[1..]),
+        "setup-gemini" => cmd_setup_gemini(&args[1..]),
         "list-plugins" => cmd_list_plugins(&args[1..]),
         "list-presets" => cmd_list_presets(&args[1..]),
         "check-policy" => cmd_check_policy(&args[1..]),
@@ -211,6 +263,7 @@ struct CommonFlags {
     llm_prompt: bool,
     observe: bool,
     once: bool,
+    global: bool,
     positional: Vec<String>,
     upstream: Vec<String>,
 }
@@ -241,6 +294,7 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
     let mut llm_prompt = false;
     let mut observe = false;
     let mut once = false;
+    let mut global = false;
     let mut positional: Vec<String> = Vec::new();
     let mut upstream: Vec<String> = Vec::new();
 
@@ -369,6 +423,7 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
             "--llm-prompt" => llm_prompt = true,
             "--observe" => observe = true,
             "--once" => once = true,
+            "--global" => global = true,
             "--" => {
                 upstream = args[i + 1..].to_vec();
                 break;
@@ -409,6 +464,7 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
         llm_prompt,
         observe,
         once,
+        global,
         positional,
         upstream,
     })
@@ -878,6 +934,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
         &flags.profile,
         flags.out_file.as_deref(),
         flags.append,
+        flags.global,
     )
 }
 
@@ -910,6 +967,114 @@ fn cmd_setup_cursor(args: &[String]) -> Result<(), String> {
     } else {
         cli_ux::print_cursor_setup(&flags.workspace, &kernel_bin)
     }
+}
+
+fn cmd_setup_gemini(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    if flags.write {
+        cli_ux::write_gemini_settings(&flags.workspace, &kernel_bin)
+    } else {
+        cli_ux::print_gemini_setup(&flags.workspace, &kernel_bin)
+    }
+}
+
+/// Universal guarded command wrapper (`agent-guard-proxy exec -- <CMD...>`) for Codex, Aider,
+/// Windsurf, CI pipelines, or any shell agent without native hooks.
+/// Evaluates `<CMD...>` through Safe-Exec + Lean 4 `FenceStore`, refuses execution on deny (exit 126),
+/// and auto-records `HostEvent.recordTestPass` if a verified test command exits with status 0!
+fn cmd_exec(args: &[String]) -> i32 {
+    let flags = match parse_common_flags(args) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("exec flag error: {e}");
+            return 2;
+        }
+    };
+    if flags.upstream.is_empty() {
+        eprintln!("usage: agent-guard-proxy exec [--workspace <DIR>] [--session <ID>] [--observe] -- <CMD...>");
+        return 2;
+    }
+
+    let joined_cmd = flags
+        .upstream
+        .iter()
+        .map(|arg| {
+            if arg.chars().any(char::is_whitespace) {
+                if !arg.contains('"') {
+                    format!("\"{arg}\"")
+                } else if !arg.contains('\'') {
+                    format!("'{arg}'")
+                } else {
+                    arg.clone()
+                }
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut store = match open_store(&flags) {
+        Ok(s) => s.with_observe(flags.observe),
+        Err(e) => {
+            eprintln!("[BLOCKED by LeanAgentGuard | fail-closed] {e}");
+            return 126;
+        }
+    };
+    let is_observe = store.is_observe_mode();
+
+    match store.eval_tool("exec", "Bash", &json!({ "command": joined_cmd })) {
+        Ok(eval) if eval.decision == "allow" => {}
+        Ok(eval) if is_observe => {
+            if let Some(ref v) = eval.violation {
+                eprintln!(
+                    "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
+                    v.theorem, v.code, v.message
+                );
+            }
+        }
+        Ok(eval) => {
+            if let Some(v) = &eval.violation {
+                eprintln!(
+                    "[BLOCKED by LeanAgentGuard | theorem={} | code={}]\nReason: {}\nRepair Hint: {}",
+                    v.theorem, v.code, v.message, v.repair_hint
+                );
+                if let Some(ref tag) = v.needed_approval {
+                    eprintln!("Approve once: agent-guard-proxy approve {tag}");
+                }
+            } else {
+                eprintln!("[BLOCKED by LeanAgentGuard] Command denied.");
+            }
+            return 126;
+        }
+        Err(e) => {
+            eprintln!("[BLOCKED by LeanAgentGuard | fail-closed] {e}");
+            return 126;
+        }
+    }
+
+    let status = match Command::new(&flags.upstream[0])
+        .args(&flags.upstream[1..])
+        .current_dir(&flags.workspace)
+        .status()
+    {
+        Ok(st) => st,
+        Err(e) => {
+            eprintln!("failed to launch '{}': {e}", flags.upstream[0]);
+            return 127;
+        }
+    };
+
+    if status.success() {
+        if let Ok(Some((matched, _))) = store.record_test_pass_if_verified_cmd(&joined_cmd, None) {
+            eprintln!(
+                "[LeanAgentGuard] Verified test command '{matched}' succeeded (exit 0) -> recorded HostEvent.recordTestPass."
+            );
+        }
+    }
+
+    status.code().unwrap_or(1)
 }
 
 fn cmd_list_plugins(args: &[String]) -> Result<(), String> {

@@ -1,4 +1,4 @@
-use crate::agents_md::load_policy_for_workspace;
+use crate::agents_md::{default_global_policy_path, load_policy_for_workspace};
 use crate::daemon::{default_audit_path, resolve_kernel_binary};
 use crate::kernel_client::KernelClient;
 use crate::store::FenceStore;
@@ -137,7 +137,49 @@ pub fn run_init(
     profile: &str,
     out_path: Option<&Path>,
     append: bool,
+    global: bool,
 ) -> Result<(), String> {
+    if global {
+        let target = out_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_global_policy_path);
+        let rendered = render_init_template(profile, &[])?;
+        if target.exists() && !append {
+            println!(
+                "Global baseline '{}' already exists (safe mode: NOT overwriting).\n\
+                 Pass '--append' or edit '{}' directly.",
+                target.display(),
+                target.display()
+            );
+            return Ok(());
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating '{}': {e}", parent.display()))?;
+        }
+        if target.exists() && append {
+            let mut existing = std::fs::read_to_string(&target)
+                .map_err(|e| format!("failed reading '{}': {e}", target.display()))?;
+            if !existing.ends_with('\n') {
+                existing.push('\n');
+            }
+            existing.push('\n');
+            existing.push_str(&rendered);
+            std::fs::write(&target, existing)
+                .map_err(|e| format!("failed updating '{}': {e}", target.display()))?;
+        } else {
+            std::fs::write(&target, &rendered)
+                .map_err(|e| format!("failed writing '{}': {e}", target.display()))?;
+        }
+        println!(
+            "Configured user-wide global baseline '{}' (profile='{profile}').\n\
+             Every repository without an AGENTS.md now inherits this baseline automatically,\n\
+             and project AGENTS.md files monotonically layer on top of it.",
+            target.display()
+        );
+        return Ok(());
+    }
+
     let detected = detect_workspace_protect_paths(workspace);
     let rendered = render_init_template(profile, &detected)?;
 
@@ -363,34 +405,104 @@ pub fn merge_cursor_mcp_json(
     Ok(root)
 }
 
+/// Safely merge Cursor native hooks (`.cursor/hooks.json` v1) guarding built-in Shell, MCP, and ReadFile.
+pub fn merge_cursor_hooks_json(
+    existing: Option<Value>,
+    cursor_hook_cmd: &str,
+) -> Result<Value, String> {
+    let mut root = match existing {
+        Some(Value::Object(map)) => Value::Object(map),
+        Some(_) => return Err("existing .cursor/hooks.json is not a JSON object".to_string()),
+        None => json!({ "version": 1 }),
+    };
+    let root_obj = root.as_object_mut().unwrap();
+    root_obj.entry("version").or_insert_with(|| json!(1));
+    let hooks_val = root_obj.entry("hooks").or_insert_with(|| json!({}));
+    let hooks_obj = hooks_val
+        .as_object_mut()
+        .ok_or("'hooks' in .cursor/hooks.json is not a JSON object")?;
+
+    for event in ["beforeShellExecution", "beforeMCPExecution", "beforeReadFile"] {
+        let arr = hooks_obj
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| format!("'hooks.{event}' in .cursor/hooks.json is not a JSON array"))?;
+
+        let entry = json!({ "command": cursor_hook_cmd });
+        let idx = arr.iter().position(|item| {
+            item.get("command")
+                .and_then(|c| c.as_str())
+                .map(|s| s.contains("agent-guard-proxy cursor-hook"))
+                .unwrap_or(false)
+        });
+        if let Some(i) = idx {
+            arr[i] = entry;
+        } else {
+            arr.push(entry);
+        }
+    }
+
+    Ok(root)
+}
+
 pub fn print_cursor_setup(workspace: &Path, kernel_bin: &Path) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("failed resolving current executable: {e}"))?;
-    let merged = merge_cursor_mcp_json(
-        None,
-        &exe.display().to_string(),
-        &workspace.display().to_string(),
-        &kernel_bin.display().to_string(),
-    )?;
-    println!("=== Cursor MCP Fence Configuration (.cursor/mcp.json) ===");
+    let exe_str = exe.display().to_string();
+    let ws_str = workspace.display().to_string();
+    let k_str = kernel_bin.display().to_string();
+    let cursor_hook_cmd = format!("{exe_str} cursor-hook --workspace {ws_str} --kernel {k_str}");
+
+    let hooks_cfg = merge_cursor_hooks_json(None, &cursor_hook_cmd)?;
+    let mcp_cfg = merge_cursor_mcp_json(None, &exe_str, &ws_str, &k_str)?;
+
+    println!("=== 1. Cursor Native Hooks (.cursor/hooks.json) ===");
     println!(
         "{}\n",
-        serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?
+        serde_json::to_string_pretty(&hooks_cfg).map_err(|e| e.to_string())?
     );
-    println!("Tip: Run with '--write' to safely merge into .cursor/mcp.json automatically:");
+    println!("=== 2. Cursor MCP Fence Configuration (.cursor/mcp.json) ===");
     println!(
-        "  {} setup-cursor --workspace {} --write",
-        exe.display(),
-        workspace.display()
+        "{}\n",
+        serde_json::to_string_pretty(&mcp_cfg).map_err(|e| e.to_string())?
     );
+    println!("Tip: Run with '--write' to safely merge BOTH .cursor/hooks.json & .cursor/mcp.json automatically:");
+    println!("  {exe_str} setup-cursor --workspace {ws_str} --write");
     Ok(())
 }
 
 pub fn write_cursor_settings(workspace: &Path, kernel_bin: &Path) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("failed resolving current executable: {e}"))?;
-    let mcp_path = workspace.join(".cursor").join("mcp.json");
-    let existing = if mcp_path.exists() {
+    let exe_str = exe.display().to_string();
+    let ws_str = workspace.display().to_string();
+    let k_str = kernel_bin.display().to_string();
+    let cursor_dir = workspace.join(".cursor");
+    std::fs::create_dir_all(&cursor_dir)
+        .map_err(|e| format!("failed creating '{}': {e}", cursor_dir.display()))?;
+
+    // 1. Write/merge .cursor/hooks.json (native Shell + MCP + ReadFile hooks)
+    let hooks_path = cursor_dir.join("hooks.json");
+    let existing_hooks = if hooks_path.exists() {
+        let raw = std::fs::read_to_string(&hooks_path)
+            .map_err(|e| format!("failed reading '{}': {e}", hooks_path.display()))?;
+        Some(
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid JSON in '{}': {e}", hooks_path.display()))?,
+        )
+    } else {
+        None
+    };
+    let cursor_hook_cmd = format!("{exe_str} cursor-hook --workspace {ws_str} --kernel {k_str}");
+    let merged_hooks = merge_cursor_hooks_json(existing_hooks, &cursor_hook_cmd)?;
+    let pretty_hooks = serde_json::to_string_pretty(&merged_hooks).map_err(|e| e.to_string())?;
+    std::fs::write(&hooks_path, format!("{pretty_hooks}\n"))
+        .map_err(|e| format!("failed writing '{}': {e}", hooks_path.display()))?;
+
+    // 2. Write/merge .cursor/mcp.json
+    let mcp_path = cursor_dir.join("mcp.json");
+    let existing_mcp = if mcp_path.exists() {
         let raw = std::fs::read_to_string(&mcp_path)
             .map_err(|e| format!("failed reading '{}': {e}", mcp_path.display()))?;
         Some(
@@ -400,26 +512,130 @@ pub fn write_cursor_settings(workspace: &Path, kernel_bin: &Path) -> Result<(), 
     } else {
         None
     };
+    let merged_mcp = merge_cursor_mcp_json(existing_mcp, &exe_str, &ws_str, &k_str)?;
+    let pretty_mcp = serde_json::to_string_pretty(&merged_mcp).map_err(|e| e.to_string())?;
+    std::fs::write(&mcp_path, format!("{pretty_mcp}\n"))
+        .map_err(|e| format!("failed writing '{}': {e}", mcp_path.display()))?;
 
-    let merged = merge_cursor_mcp_json(
-        existing,
-        &exe.display().to_string(),
-        &workspace.display().to_string(),
-        &kernel_bin.display().to_string(),
-    )?;
-    if let Some(parent) = mcp_path.parent() {
+    println!(
+        "Successfully configured Cursor native hooks in '{}' and MCP fence in '{}'.",
+        hooks_path.display(),
+        mcp_path.display()
+    );
+    println!("Reload Cursor and run 'agent-guard-proxy doctor --workspace {ws_str}' to verify.");
+    Ok(())
+}
+
+/// Safely merge Gemini CLI `BeforeTool` hook into `.gemini/settings.json`.
+pub fn merge_gemini_settings_json(
+    existing: Option<Value>,
+    gemini_hook_cmd: &str,
+) -> Result<Value, String> {
+    let mut root = match existing {
+        Some(Value::Object(map)) => Value::Object(map),
+        Some(_) => return Err("existing .gemini/settings.json is not a JSON object".to_string()),
+        None => json!({}),
+    };
+    let hooks_val = root
+        .as_object_mut()
+        .unwrap()
+        .entry("hooks")
+        .or_insert_with(|| json!({}));
+    let hooks_obj = hooks_val
+        .as_object_mut()
+        .ok_or("'hooks' in .gemini/settings.json is not a JSON object")?;
+    let before_arr = hooks_obj
+        .entry("BeforeTool")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or("'hooks.BeforeTool' in .gemini/settings.json is not a JSON array")?;
+
+    let entry = json!({
+        "matcher": ".*",
+        "hooks": [
+            {
+                "type": "command",
+                "command": gemini_hook_cmd
+            }
+        ]
+    });
+    let idx = before_arr.iter().position(|item| {
+        item.get("hooks")
+            .and_then(|h| h.as_array())
+            .map(|arr| {
+                arr.iter().any(|x| {
+                    x.get("command")
+                        .and_then(|c| c.as_str())
+                        .map(|s| s.contains("agent-guard-proxy gemini-hook"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    });
+    if let Some(i) = idx {
+        before_arr[i] = entry;
+    } else {
+        before_arr.push(entry);
+    }
+    Ok(root)
+}
+
+pub fn print_gemini_setup(workspace: &Path, kernel_bin: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("failed resolving current executable: {e}"))?;
+    let cmd = format!(
+        "{} gemini-hook --workspace {} --kernel {}",
+        exe.display(),
+        workspace.display(),
+        kernel_bin.display()
+    );
+    let merged = merge_gemini_settings_json(None, &cmd)?;
+    println!("=== Gemini CLI BeforeTool Hook Configuration (.gemini/settings.json) ===");
+    println!(
+        "{}\n",
+        serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?
+    );
+    println!("Tip: Run with '--write' to safely merge into .gemini/settings.json automatically:");
+    println!(
+        "  {} setup-gemini --workspace {} --write",
+        exe.display(),
+        workspace.display()
+    );
+    Ok(())
+}
+
+pub fn write_gemini_settings(workspace: &Path, kernel_bin: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("failed resolving current executable: {e}"))?;
+    let cmd = format!(
+        "{} gemini-hook --workspace {} --kernel {}",
+        exe.display(),
+        workspace.display(),
+        kernel_bin.display()
+    );
+    let path = workspace.join(".gemini").join("settings.json");
+    let existing = if path.exists() {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+        Some(
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid JSON in '{}': {e}", path.display()))?,
+        )
+    } else {
+        None
+    };
+    let merged = merge_gemini_settings_json(existing, &cmd)?;
+    if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed creating '{}': {e}", parent.display()))?;
     }
     let pretty = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
-    std::fs::write(&mcp_path, format!("{pretty}\n"))
-        .map_err(|e| format!("failed writing '{}': {e}", mcp_path.display()))?;
-
+    std::fs::write(&path, format!("{pretty}\n"))
+        .map_err(|e| format!("failed writing '{}': {e}", path.display()))?;
     println!(
-        "Successfully configured LeanAgentGuard MCP fence in '{}'.",
-        mcp_path.display()
+        "Successfully configured Gemini CLI BeforeTool hook in '{}'.",
+        path.display()
     );
-    println!("Reload Cursor MCP servers and run 'agent-guard-proxy doctor' to verify.");
     Ok(())
 }
 
@@ -478,23 +694,45 @@ pub fn run_doctor(
         (Ok(_), Err(_)) => println!("[WARN] 2. AGENTS.md parsed, skipped Lean audit (kernel missing)."),
     }
 
-    // 3. Claude Code hook check
+    // 3. Agent integrations check (Claude Code / Cursor / Gemini CLI + global.md)
+    let mut integrated = Vec::new();
     let claude_settings = workspace.join(".claude").join("settings.json");
-    if claude_settings.exists() {
-        let raw = std::fs::read_to_string(&claude_settings).unwrap_or_default();
-        if raw.contains("agent-guard-proxy hook") {
-            println!("[OK  ] 3. Claude Code PreToolUse hook configured in {}", claude_settings.display());
-        } else {
-            println!(
-                "[WARN] 3. {} exists but does not invoke 'agent-guard-proxy hook'. Run: agent-guard-proxy setup-claude --workspace {} --write",
-                claude_settings.display(),
-                workspace.display()
-            );
-        }
+    if claude_settings.exists()
+        && std::fs::read_to_string(&claude_settings)
+            .unwrap_or_default()
+            .contains("agent-guard-proxy hook")
+    {
+        integrated.push("Claude Code (.claude/settings.json)");
+    }
+    let cursor_hooks = workspace.join(".cursor").join("hooks.json");
+    if cursor_hooks.exists()
+        && std::fs::read_to_string(&cursor_hooks)
+            .unwrap_or_default()
+            .contains("agent-guard-proxy cursor-hook")
+    {
+        integrated.push("Cursor Native Hooks (.cursor/hooks.json)");
+    }
+    let gemini_settings = workspace.join(".gemini").join("settings.json");
+    if gemini_settings.exists()
+        && std::fs::read_to_string(&gemini_settings)
+            .unwrap_or_default()
+            .contains("agent-guard-proxy gemini-hook")
+    {
+        integrated.push("Gemini CLI (.gemini/settings.json)");
+    }
+    if integrated.is_empty() {
+        println!(
+            "[INFO] 3. No IDE/CLI hooks installed yet. Enable via: setup-claude --write | setup-cursor --write | setup-gemini --write"
+        );
+    } else {
+        println!("[OK  ] 3. Active integrations: {}", integrated.join(", "));
+    }
+    let global_md = default_global_policy_path();
+    if global_md.exists() {
+        println!("[OK  ] 3b. Global baseline active: {}", global_md.display());
     } else {
         println!(
-            "[INFO] 3. Claude Code hook not installed yet. To enable: agent-guard-proxy setup-claude --workspace {} --write",
-            workspace.display()
+            "[INFO] 3b. No global baseline yet (optional: 'agent-guard-proxy init --global --profile minimal')"
         );
     }
 
@@ -704,5 +942,22 @@ mod tests {
             merged["mcpServers"]["lean-agent-guard-fs"]["command"],
             "/bin/agent-guard-proxy"
         );
+    }
+
+    #[test]
+    fn test_merge_cursor_hooks_and_gemini_settings_idempotent() {
+        let ch = merge_cursor_hooks_json(None, "/bin/agent-guard-proxy cursor-hook --workspace /repo").unwrap();
+        assert_eq!(ch["version"], 1);
+        assert_eq!(ch["hooks"]["beforeShellExecution"].as_array().unwrap().len(), 1);
+        assert_eq!(ch["hooks"]["beforeMCPExecution"].as_array().unwrap().len(), 1);
+        assert_eq!(ch["hooks"]["beforeReadFile"].as_array().unwrap().len(), 1);
+        let ch2 = merge_cursor_hooks_json(Some(ch), "/bin/agent-guard-proxy cursor-hook --workspace /repo2").unwrap();
+        assert_eq!(ch2["hooks"]["beforeShellExecution"].as_array().unwrap().len(), 1);
+        assert!(ch2["hooks"]["beforeShellExecution"][0]["command"].as_str().unwrap().contains("/repo2"));
+
+        let gh = merge_gemini_settings_json(None, "/bin/agent-guard-proxy gemini-hook --workspace /repo").unwrap();
+        assert_eq!(gh["hooks"]["BeforeTool"].as_array().unwrap().len(), 1);
+        let gh2 = merge_gemini_settings_json(Some(gh), "/bin/agent-guard-proxy gemini-hook --workspace /repo2").unwrap();
+        assert_eq!(gh2["hooks"]["BeforeTool"].as_array().unwrap().len(), 1);
     }
 }

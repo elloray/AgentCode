@@ -2,9 +2,15 @@ use crate::canonicalizer::{
     canonicalize_path, ActionQuotaSpec, CustomRuleSpec, PolicyConfig, PrerequisiteSpec,
     RuleConditionSpec, ToolCapabilityRule,
 };
+use crate::daemon::runtime_base_dir;
 use crate::safe_exec::validate_safe_command_prefix;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// User-wide global baseline policy path (`~/.agent-guard/global.md` or `$AGENT_GUARD_HOME/global.md`).
+pub fn default_global_policy_path() -> PathBuf {
+    runtime_base_dir().join("global.md")
+}
 
 /// Report produced when compiling `AGENTS.md` into a Lean 4 `PolicyConfig` + active Layer-3 plugins.
 #[derive(Debug, Clone)]
@@ -14,9 +20,11 @@ pub struct CompiledAgentsPolicy {
     pub safe_commands: Vec<String>,
     pub test_commands: Vec<String>,
     pub enforce_mode: String,
+    pub has_explicit_mode: bool,
     pub tool_capabilities: Vec<ToolCapabilityRule>,
     pub block_count: usize,
     pub source_file: String,
+    pub global_source: Option<String>,
     pub auto_protected_agents_md: bool,
 }
 
@@ -70,44 +78,259 @@ struct RawBlockAccumulator {
 
 /// Discover `AGENTS.md` in `workspace` (if present) or load an explicit path,
 /// compiling all fenced ```` ```agent-guard ```` / ```` ```lean-guard ```` blocks
-/// into a strict canonical `PolicyConfig` (supporting Layer 1 `extends:`, Layer 2 `rules:`,
-/// and Layer 3 `plugins:`).
+/// into a strict canonical `PolicyConfig`.
+///
+/// When `explicit_agents_md` is `None` (normal workspace usage), also checks for a user-wide
+/// global baseline at `~/.agent-guard/global.md` (unless `AGENT_GUARD_NO_GLOBAL=1`):
+/// - If no project `AGENTS.md` (or no rule blocks) exists, applies `global.md` automatically.
+/// - If both exist, layers project rules on top of `global.md` monotonically (global protections,
+///   secrets, branches, custom rules, and tighter caps are preserved and cannot be silently dropped).
 pub fn load_policy_for_workspace(
     workspace: &Path,
     explicit_agents_md: Option<&Path>,
 ) -> Result<CompiledAgentsPolicy, String> {
-    let target = match explicit_agents_md {
-        Some(p) => {
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                workspace.join(p)
-            }
+    if let Some(p) = explicit_agents_md {
+        let target = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            workspace.join(p)
+        };
+        let content = std::fs::read_to_string(&target)
+            .map_err(|e| format!("failed to read AGENTS.md '{}': {e}", target.display()))?;
+        return compile_agents_md_str(&content, workspace, Some(&target), true);
+    }
+
+    let disable_global = std::env::var("AGENT_GUARD_NO_GLOBAL")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+    let global_path = default_global_policy_path();
+    let global_compiled: Option<CompiledAgentsPolicy> = if !disable_global && global_path.exists() {
+        let raw = std::fs::read_to_string(&global_path).map_err(|e| {
+            format!(
+                "failed to read global policy '{}': {e}",
+                global_path.display()
+            )
+        })?;
+        let c = compile_agents_md_str(&raw, workspace, Some(&global_path), false)?;
+        if c.block_count > 0 {
+            Some(c)
+        } else {
+            None
         }
-        None => {
-            let candidate = workspace.join("AGENTS.md");
-            if candidate.exists() {
-                candidate
-            } else {
-                return Ok(CompiledAgentsPolicy {
-                    policy: PolicyConfig::default_for_workspace(workspace)?,
-                    plugins: vec![],
-                    safe_commands: vec![],
-                    test_commands: vec![],
-                    enforce_mode: "enforce".to_string(),
-                    tool_capabilities: vec![],
-                    block_count: 0,
-                    source_file: "<default policy (no AGENTS.md found)>".to_string(),
-                    auto_protected_agents_md: false,
-                });
-            }
-        }
+    } else {
+        None
     };
 
-    let content = std::fs::read_to_string(&target)
-        .map_err(|e| format!("failed to read AGENTS.md '{}': {e}", target.display()))?;
+    let project_path = workspace.join("AGENTS.md");
+    let project_compiled: Option<CompiledAgentsPolicy> = if project_path.exists() {
+        let raw = std::fs::read_to_string(&project_path)
+            .map_err(|e| format!("failed to read AGENTS.md '{}': {e}", project_path.display()))?;
+        Some(compile_agents_md_str(&raw, workspace, Some(&project_path), false)?)
+    } else {
+        None
+    };
 
-    compile_agents_md_str(&content, workspace, Some(&target), explicit_agents_md.is_some())
+    match (global_compiled, project_compiled) {
+        (None, None) => Ok(CompiledAgentsPolicy {
+            policy: PolicyConfig::default_for_workspace(workspace)?,
+            plugins: vec![],
+            safe_commands: vec![],
+            test_commands: vec![],
+            enforce_mode: "enforce".to_string(),
+            has_explicit_mode: false,
+            tool_capabilities: vec![],
+            block_count: 0,
+            source_file: "<default policy (no AGENTS.md or global.md found)>".to_string(),
+            global_source: None,
+            auto_protected_agents_md: false,
+        }),
+        (None, Some(proj)) => Ok(proj),
+        (Some(mut glob), None) => {
+            let gsrc = glob.source_file.clone();
+            glob.source_file = format!("<global: {gsrc}>");
+            glob.global_source = Some(gsrc);
+            Ok(glob)
+        }
+        (Some(mut glob), Some(proj)) if proj.block_count == 0 => {
+            let _ = maybe_auto_protect(&mut glob.policy, workspace, Some(&project_path))?;
+            let gsrc = glob.source_file.clone();
+            glob.source_file = format!("<global: {gsrc}>");
+            glob.global_source = Some(gsrc);
+            Ok(glob)
+        }
+        (Some(glob), Some(proj)) => Ok(merge_global_and_project(glob, proj)),
+    }
+}
+
+fn min_positive_cap(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a.filter(|&x| x > 0), b.filter(|&x| x > 0)) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn or_opt_bool(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    }
+}
+
+/// Monotonically layers a project `AGENTS.md` policy on top of a user-wide `global.md` baseline:
+/// global secrets, immutable paths, protected branches, custom rules, plugins, and stricter caps
+/// are always preserved so a project policy cannot silently drop personal safety baselines.
+pub fn merge_global_and_project(
+    global: CompiledAgentsPolicy,
+    mut proj: CompiledAgentsPolicy,
+) -> CompiledAgentsPolicy {
+    let gsrc = global.source_file.clone();
+
+    // Unions for protective sets
+    merge_unique(&mut proj.policy.secret_names, global.policy.secret_names);
+    for p in global.policy.protected_paths {
+        if !proj.policy.protected_paths.contains(&p) {
+            proj.policy.protected_paths.push(p);
+        }
+    }
+    merge_unique(&mut proj.policy.protected_branches, global.policy.protected_branches);
+    merge_unique(&mut proj.policy.test_exempt_exts, global.policy.test_exempt_exts);
+
+    // Combine extends / microkernel use_plugins without forcing incompatible mode switches
+    if !proj.policy.use_plugins.is_empty() && !global.policy.use_plugins.is_empty() {
+        let mut combined = global.policy.use_plugins;
+        merge_unique(&mut combined, proj.policy.use_plugins);
+        proj.policy.use_plugins = combined;
+    } else if proj.policy.use_plugins.is_empty() && proj.policy.extends.is_empty() {
+        proj.policy.extends = global.policy.extends;
+        proj.policy.use_plugins = global.policy.use_plugins;
+    } else if !proj.policy.extends.is_empty() && !global.policy.extends.is_empty() {
+        let mut combined = global.policy.extends;
+        merge_unique(&mut combined, proj.policy.extends);
+        proj.policy.extends = combined;
+    }
+
+    // Strictest positive caps & boolean safety gates
+    proj.policy.max_steps = min_positive_cap(global.policy.max_steps, proj.policy.max_steps);
+    proj.policy.max_modified_files = min_positive_cap(
+        global.policy.max_modified_files,
+        proj.policy.max_modified_files,
+    );
+    proj.policy.max_consecutive_same_file_writes = min_positive_cap(
+        global.policy.max_consecutive_same_file_writes,
+        proj.policy.max_consecutive_same_file_writes,
+    );
+    proj.policy.require_read_before_write = or_opt_bool(
+        global.policy.require_read_before_write,
+        proj.policy.require_read_before_write,
+    );
+    proj.policy.require_tests_before_push = or_opt_bool(
+        global.policy.require_tests_before_push,
+        proj.policy.require_tests_before_push,
+    );
+
+    // If the merged policy inherits official presets via `extends:`, never pass looser project defaults
+    // (`false` booleans or higher numeric caps) that would collide with preset monotonic hardening;
+    // clamp strictly down to the extended preset's guarantees instead!
+    if !proj.policy.extends.is_empty() {
+        if proj.policy.require_read_before_write == Some(false) {
+            proj.policy.require_read_before_write = None;
+        }
+        if proj.policy.require_tests_before_push == Some(false) {
+            proj.policy.require_tests_before_push = None;
+        }
+        let preset_step_cap: u64 = if proj.policy.extends.iter().any(|e| e.starts_with("ops/high-assurance")) {
+            30
+        } else {
+            100
+        };
+        if let Some(n) = proj.policy.max_steps {
+            if n > preset_step_cap {
+                proj.policy.max_steps = Some(preset_step_cap);
+            }
+        }
+        let preset_mod_cap: Option<u64> = if proj.policy.extends.iter().any(|e| e.starts_with("ops/high-assurance")) {
+            Some(5)
+        } else if proj.policy.extends.iter().any(|e| e.starts_with("coding/strict")) {
+            Some(25)
+        } else {
+            None
+        };
+        if let (Some(cap), Some(n)) = (preset_mod_cap, proj.policy.max_modified_files) {
+            if n > cap {
+                proj.policy.max_modified_files = Some(cap);
+            }
+        }
+        let preset_loop_cap: Option<u64> = if proj.policy.extends.iter().any(|e| e.starts_with("ops/high-assurance")) {
+            Some(3)
+        } else if proj.policy.extends.iter().any(|e| e.starts_with("coding/strict")) {
+            Some(6)
+        } else {
+            None
+        };
+        if let (Some(cap), Some(n)) = (preset_loop_cap, proj.policy.max_consecutive_same_file_writes) {
+            if n > cap {
+                proj.policy.max_consecutive_same_file_writes = Some(cap);
+            }
+        }
+    }
+
+    if proj.policy.initial_phase.is_none() {
+        proj.policy.initial_phase = global.policy.initial_phase;
+    }
+    if proj.policy.initial_locked_scopes.is_empty() {
+        proj.policy.initial_locked_scopes = global.policy.initial_locked_scopes;
+    }
+    if proj.policy.allowed_hosts.is_empty() {
+        proj.policy.allowed_hosts = global.policy.allowed_hosts;
+    }
+
+    // Preserve global custom rules ahead of project rules (global rules cannot be shadowed!)
+    let mut merged_rules = global.policy.custom_rules;
+    let existing_ids: BTreeSet<String> = merged_rules.iter().map(|r| r.id.clone()).collect();
+    for r in proj.policy.custom_rules {
+        if !existing_ids.contains(&r.id) {
+            merged_rules.push(r);
+        }
+    }
+    proj.policy.custom_rules = merged_rules;
+
+    // Preserve global quotas & prerequisites
+    let existing_q: BTreeSet<String> = proj.policy.action_quotas.iter().map(|q| q.id.clone()).collect();
+    for q in global.policy.action_quotas {
+        if !existing_q.contains(&q.id) {
+            proj.policy.action_quotas.push(q);
+        }
+    }
+    let existing_pr: BTreeSet<String> = proj.policy.prerequisites.iter().map(|p| p.id.clone()).collect();
+    for p in global.policy.prerequisites {
+        if !existing_pr.contains(&p.id) {
+            proj.policy.prerequisites.push(p);
+        }
+    }
+
+    merge_unique(&mut proj.plugins, global.plugins);
+    merge_unique(&mut proj.safe_commands, global.safe_commands);
+    merge_unique(&mut proj.test_commands, global.test_commands);
+    for tc in global.tool_capabilities {
+        if !proj
+            .tool_capabilities
+            .iter()
+            .any(|existing| existing.pattern == tc.pattern)
+        {
+            proj.tool_capabilities.push(tc);
+        }
+    }
+
+    if !proj.has_explicit_mode {
+        proj.enforce_mode = global.enforce_mode;
+    }
+    proj.block_count += global.block_count;
+    proj.source_file = format!("{} (+ global: {gsrc})", proj.source_file);
+    proj.global_source = Some(gsrc);
+    proj
 }
 
 /// Pure fail-closed compiler from `AGENTS.md` Markdown text to `PolicyConfig`.
@@ -140,11 +363,13 @@ pub fn compile_agents_md_str(
             safe_commands: vec![],
             test_commands: vec![],
             enforce_mode: "enforce".to_string(),
+            has_explicit_mode: false,
             tool_capabilities: vec![],
             block_count: 0,
             source_file: agents_md_path
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "<memory>".to_string()),
+            global_source: None,
             auto_protected_agents_md: auto_prot,
         });
     }
@@ -365,6 +590,7 @@ pub fn compile_agents_md_str(
         policy.custom_rules.push(rule);
     }
 
+    let has_explicit_mode = acc.scalars.contains_key("mode");
     let enforce_mode = match acc.scalars.get("mode") {
         None => "enforce".to_string(),
         Some((ln, v)) => {
@@ -434,11 +660,13 @@ pub fn compile_agents_md_str(
         safe_commands,
         test_commands,
         enforce_mode,
+        has_explicit_mode,
         tool_capabilities,
         block_count: acc.block_count,
         source_file: agents_md_path
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "<memory>".to_string()),
+        global_source: None,
         auto_protected_agents_md: auto_prot,
     })
 }
@@ -669,6 +897,23 @@ fn parse_block(body: &str, start_line: usize, acc: &mut RawBlockAccumulator) -> 
                 if trimmed == "when:" {
                     draft.has_when = true;
                     *when_indent = Some(indent);
+                } else if let Some(after_when) = trimmed.strip_prefix("when:") {
+                    let val = after_when.trim();
+                    if val.starts_with('{') && val.ends_with('}') {
+                        draft.has_when = true;
+                        let inner = &val[1..val.len() - 1];
+                        for part in inner.split(',') {
+                            let p = part.trim();
+                            if p.is_empty() {
+                                continue;
+                            }
+                            parse_when_field(draft, p, line_no)?;
+                        }
+                    } else {
+                        return Err(format!(
+                            "line {line_no}: 'when:' must be followed by indented predicates or inline '{{ key: val, ... }}'"
+                        ));
+                    }
                 } else {
                     parse_rule_field(draft, trimmed, line_no)?;
                 }
@@ -1308,5 +1553,47 @@ test_commands:
         assert_eq!(compiled_v13.test_commands, vec!["cargo test", "pytest"]);
         assert!(compiled_v13.safe_commands.contains(&"cargo test".to_string()));
         assert!(compile_agents_md_str("```agent-guard\nmode: yolo\n```\n", Path::new("/tmp"), None, true).is_err());
+    }
+
+    #[test]
+    fn test_merge_global_and_project_monotonic_hardening() {
+        let g_md = r#"
+```agent-guard
+secret_names: [custom_secret.key]
+protect_paths: [infra]
+max_steps: 60
+max_modified_files: 12
+safe_commands: ["cargo check"]
+rules:
+  - id: global-no-sql-del
+    when: { action: fs_delete, path_ext: .sql }
+    effect: deny
+    message: "global no sql delete"
+```
+"#;
+        let p_md = r#"
+```agent-guard
+protect_paths: [migrations]
+max_steps: 100
+max_modified_files: 8
+allowed_hosts: [docs.rs]
+require_read_before_write: true
+```
+"#;
+        let g = compile_agents_md_str(g_md, Path::new("/tmp"), None, true).unwrap();
+        let p = compile_agents_md_str(p_md, Path::new("/tmp"), None, true).unwrap();
+        let merged = merge_global_and_project(g, p);
+
+        // Stricter caps win!
+        assert_eq!(merged.policy.max_steps, Some(60));
+        assert_eq!(merged.policy.max_modified_files, Some(8));
+        // Protective sets & rules unioned!
+        assert!(merged.policy.secret_names.contains(&"custom_secret.key".to_string()));
+        assert_eq!(merged.policy.custom_rules.len(), 1);
+        assert_eq!(merged.policy.custom_rules[0].id, "global-no-sql-del");
+        assert_eq!(merged.policy.require_read_before_write, Some(true));
+        assert!(merged.safe_commands.contains(&"cargo check".to_string()));
+        assert_eq!(merged.policy.allowed_hosts, vec!["docs.rs".to_string()]);
+        assert!(merged.global_source.is_some());
     }
 }

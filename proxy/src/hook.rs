@@ -484,6 +484,409 @@ pub fn print_claude_setup(workspace: &Path, kernel_bin: &Path) -> Result<(), Str
     Ok(())
 }
 
+/// Maps a Cursor native hook JSON payload (`beforeShellExecution`, `beforeMCPExecution`, `beforeReadFile`)
+/// into `(tool_name, tool_input)` fail-closed.
+pub(crate) fn extract_cursor_hook_tool(payload: &Value) -> (String, Value) {
+    let event = payload
+        .get("hook_event_name")
+        .or_else(|| payload.get("event"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    if event == "beforeShellExecution"
+        || (event.is_empty()
+            && payload.get("command").is_some()
+            && payload.get("tool_name").is_none())
+    {
+        let cmd = payload
+            .get("command")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return ("Bash".to_string(), json!({ "command": cmd }));
+    }
+
+    if event == "beforeReadFile"
+        || (event.is_empty()
+            && payload.get("file_path").is_some()
+            && payload.get("tool_name").is_none())
+    {
+        let fp = payload
+            .get("file_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return ("Read".to_string(), json!({ "file_path": fp }));
+    }
+
+    // `beforeMCPExecution` or generic tool event
+    let tool_name = payload
+        .get("tool_name")
+        .or_else(|| payload.get("tool"))
+        .or_else(|| payload.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("<missing>")
+        .to_string();
+
+    let raw_input = payload
+        .get("tool_input")
+        .or_else(|| payload.get("input"))
+        .or_else(|| payload.get("arguments"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    // Cursor may pass `tool_input` as a JSON-encoded string; parse it cleanly.
+    let tool_input = match raw_input {
+        Value::String(ref s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+        other => other,
+    };
+
+    (tool_name, tool_input)
+}
+
+/// Runs as a Cursor Native Hook (`.cursor/hooks.json`: `beforeShellExecution`, `beforeMCPExecution`, `beforeReadFile`).
+/// Emits Cursor's official `{"permission": "allow" | "deny", "userMessage": ..., "agentMessage": ...}` JSON.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cursor_hook(
+    explicit_workspace: Option<&Path>,
+    explicit_kernel: Option<&Path>,
+    agents_md: Option<&Path>,
+    plugins: &[String],
+    explicit_audit: Option<&Path>,
+    explicit_session: Option<&str>,
+    observe_override: bool,
+    exit_code_on_deny: bool,
+) -> i32 {
+    let mut raw_stdin = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut raw_stdin) {
+        return emit_cursor_deny(
+            "hookInputError",
+            "fail_closed_runtime",
+            &format!("Failed reading Cursor hook stdin: {e}"),
+            None,
+            None,
+            "Ensure Cursor passes valid hook JSON on stdin.",
+            exit_code_on_deny,
+        );
+    }
+
+    let payload: Value = match serde_json::from_str(raw_stdin.trim()) {
+        Ok(v) => v,
+        Err(e) => {
+            return emit_cursor_deny(
+                "hookJsonError",
+                "fail_closed_runtime",
+                &format!("Invalid Cursor hook JSON (fail-closed): {e}"),
+                None,
+                None,
+                "Verify .cursor/hooks.json hook configuration.",
+                exit_code_on_deny,
+            );
+        }
+    };
+
+    let (tool_name, tool_input) = extract_cursor_hook_tool(&payload);
+
+    let session_id: Option<String> = explicit_session
+        .map(|s| s.to_string())
+        .or_else(|| {
+            payload
+                .get("conversation_id")
+                .or_else(|| payload.get("session_id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let hook_cwd: Option<PathBuf> = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            payload
+                .get("workspace_roots")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+        });
+
+    let workspace: PathBuf = match explicit_workspace {
+        Some(w) => w.to_path_buf(),
+        None => hook_cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+    };
+
+    let kernel_bin = match resolve_kernel_binary(explicit_kernel, &workspace) {
+        Ok(k) => k,
+        Err(e) => {
+            return emit_cursor_deny(
+                "kernelNotFound",
+                "fail_closed_runtime",
+                &e,
+                None,
+                session_id.as_deref(),
+                "Build Lean 4 kernel with './scripts/build.sh' or set AGENT_GUARD_KERNEL.",
+                exit_code_on_deny,
+            );
+        }
+    };
+
+    let audit_path = match explicit_audit {
+        Some(a) => a.to_path_buf(),
+        None => match default_audit_path(&workspace) {
+            Ok(a) => a,
+            Err(e) => {
+                return emit_cursor_deny(
+                    "auditPathError",
+                    "fail_closed_runtime",
+                    &e,
+                    None,
+                    session_id.as_deref(),
+                    "Verify workspace path exists.",
+                    exit_code_on_deny,
+                );
+            }
+        },
+    };
+
+    let mut store = match FenceStore::open(&workspace, &kernel_bin, agents_md, plugins, &audit_path)
+    {
+        Ok(s) => s.with_session(session_id.clone()).with_observe(observe_override),
+        Err(e) => {
+            return emit_cursor_deny(
+                "fenceStoreError",
+                "fail_closed_runtime",
+                &e,
+                None,
+                session_id.as_deref(),
+                "Run 'agent-guard-proxy doctor' to verify policy configuration.",
+                exit_code_on_deny,
+            );
+        }
+    };
+
+    let is_observe = store.is_observe_mode();
+    match store.eval_tool_with_cwd("cursor", &tool_name, &tool_input, hook_cwd.as_deref()) {
+        Ok(eval) if eval.decision == "allow" => {
+            println!("{}", json!({"permission": "allow"}));
+            0
+        }
+        Ok(eval) if is_observe => {
+            if let Some(ref v) = eval.violation {
+                eprintln!(
+                    "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
+                    v.theorem, v.code, v.message
+                );
+            }
+            println!("{}", json!({"permission": "allow"}));
+            0
+        }
+        Ok(eval) => {
+            if let Some(v) = &eval.violation {
+                emit_cursor_deny(
+                    &v.code,
+                    &v.theorem,
+                    &v.message,
+                    v.needed_approval.as_deref(),
+                    session_id.as_deref(),
+                    &v.repair_hint,
+                    exit_code_on_deny,
+                )
+            } else {
+                emit_cursor_deny(
+                    "denied",
+                    "unknown",
+                    "Action denied by LeanAgentGuard.",
+                    None,
+                    session_id.as_deref(),
+                    "Review AGENTS.md constraints.",
+                    exit_code_on_deny,
+                )
+            }
+        }
+        Err(e) => emit_cursor_deny(
+            "fenceEvalError",
+            "fail_closed_runtime",
+            &e,
+            None,
+            session_id.as_deref(),
+            "Run 'agent-guard-proxy doctor' to check policy health.",
+            exit_code_on_deny,
+        ),
+    }
+}
+
+fn emit_cursor_deny(
+    code: &str,
+    theorem: &str,
+    message: &str,
+    needed_approval: Option<&str>,
+    session_id: Option<&str>,
+    repair_hint: &str,
+    exit_code_on_deny: bool,
+) -> i32 {
+    let sess_flag = session_id
+        .filter(|s| !s.is_empty() && *s != DEFAULT_SESSION_ID)
+        .map(|s| format!("--session {s} "))
+        .unwrap_or_default();
+    let approval_line = needed_approval
+        .map(|tag| format!("\nApprove once: agent-guard-proxy approve {sess_flag}{tag}"))
+        .unwrap_or_default();
+    let agent_msg = format!(
+        "[BLOCKED by LeanAgentGuard | theorem={theorem} | code={code}]\n\
+         Reason: {message}\n\
+         Repair Hint: {repair_hint}{approval_line}"
+    );
+    let user_msg = format!("LeanAgentGuard blocked action ({code}): {message}");
+    println!(
+        "{}",
+        json!({
+            "permission": "deny",
+            "userMessage": user_msg,
+            "agentMessage": agent_msg
+        })
+    );
+    if exit_code_on_deny {
+        eprintln!("{agent_msg}");
+        2
+    } else {
+        0
+    }
+}
+
+/// Runs as a Gemini CLI `BeforeTool` hook (`.gemini/settings.json`).
+/// Emits `{"decision": "allow"}` or `{"decision": "deny", "reason": "..."}`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_gemini_hook(
+    explicit_workspace: Option<&Path>,
+    explicit_kernel: Option<&Path>,
+    agents_md: Option<&Path>,
+    plugins: &[String],
+    explicit_audit: Option<&Path>,
+    explicit_session: Option<&str>,
+    observe_override: bool,
+    exit_code_on_deny: bool,
+) -> i32 {
+    let mut raw_stdin = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut raw_stdin) {
+        return emit_gemini_deny(
+            &format!("[BLOCKED by LeanAgentGuard] Failed reading hook stdin: {e}"),
+            exit_code_on_deny,
+        );
+    }
+    let payload: Value = match serde_json::from_str(raw_stdin.trim()) {
+        Ok(v) => v,
+        Err(e) => {
+            return emit_gemini_deny(
+                &format!("[BLOCKED by LeanAgentGuard] Invalid JSON payload (fail-closed): {e}"),
+                exit_code_on_deny,
+            );
+        }
+    };
+
+    let tool_name = payload
+        .get("tool_name")
+        .or_else(|| payload.get("tool"))
+        .or_else(|| payload.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("<missing>");
+    let tool_input = payload
+        .get("tool_input")
+        .or_else(|| payload.get("input"))
+        .or_else(|| payload.get("arguments"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let session_id: Option<String> = explicit_session
+        .map(|s| s.to_string())
+        .or_else(|| {
+            payload
+                .get("session_id")
+                .or_else(|| payload.get("conversation_id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let hook_cwd: Option<PathBuf> = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let workspace: PathBuf = match explicit_workspace {
+        Some(w) => w.to_path_buf(),
+        None => hook_cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+    };
+
+    let kernel_bin = match resolve_kernel_binary(explicit_kernel, &workspace) {
+        Ok(k) => k,
+        Err(e) => return emit_gemini_deny(&format!("[BLOCKED by LeanAgentGuard] {e}"), exit_code_on_deny),
+    };
+    let audit_path = match explicit_audit {
+        Some(a) => a.to_path_buf(),
+        None => match default_audit_path(&workspace) {
+            Ok(a) => a,
+            Err(e) => return emit_gemini_deny(&format!("[BLOCKED by LeanAgentGuard] {e}"), exit_code_on_deny),
+        },
+    };
+    let mut store = match FenceStore::open(&workspace, &kernel_bin, agents_md, plugins, &audit_path)
+    {
+        Ok(s) => s.with_session(session_id.clone()).with_observe(observe_override),
+        Err(e) => return emit_gemini_deny(&format!("[BLOCKED by LeanAgentGuard] {e}"), exit_code_on_deny),
+    };
+
+    let is_observe = store.is_observe_mode();
+    match store.eval_tool_with_cwd("gemini", tool_name, &tool_input, hook_cwd.as_deref()) {
+        Ok(eval) if eval.decision == "allow" => {
+            println!("{}", json!({"decision": "allow"}));
+            0
+        }
+        Ok(eval) if is_observe => {
+            if let Some(ref v) = eval.violation {
+                eprintln!(
+                    "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
+                    v.theorem, v.code, v.message
+                );
+            }
+            println!("{}", json!({"decision": "allow"}));
+            0
+        }
+        Ok(eval) => {
+            let reason = if let Some(v) = &eval.violation {
+                let approval_line = v
+                    .needed_approval
+                    .as_deref()
+                    .map(|t| format!("\nApprove once: agent-guard-proxy approve {t}"))
+                    .unwrap_or_default();
+                format!(
+                    "[BLOCKED by LeanAgentGuard | theorem={} | code={}]\nReason: {}\nRepair Hint: {}{approval_line}",
+                    v.theorem, v.code, v.message, v.repair_hint
+                )
+            } else {
+                "[BLOCKED by LeanAgentGuard] Action denied.".to_string()
+            };
+            emit_gemini_deny(&reason, exit_code_on_deny)
+        }
+        Err(e) => emit_gemini_deny(&format!("[BLOCKED by LeanAgentGuard] {e}"), exit_code_on_deny),
+    }
+}
+
+fn emit_gemini_deny(reason: &str, exit_code_on_deny: bool) -> i32 {
+    println!("{}", json!({"decision": "deny", "reason": reason}));
+    if exit_code_on_deny {
+        eprintln!("{reason}");
+        2
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,5 +904,30 @@ mod tests {
 
         assert!(host_tool_response_succeeded(Some(&json!({"exit_code": 0, "stdout": "test result: ok"}))));
         assert!(host_tool_response_succeeded(Some(&json!({"stdout": "29 passed", "stderr": "", "interrupted": false}))));
+    }
+
+    #[test]
+    fn test_extract_cursor_hook_tool_mappings() {
+        let (t1, a1) = extract_cursor_hook_tool(&json!({
+            "hook_event_name": "beforeShellExecution",
+            "command": "cat .env"
+        }));
+        assert_eq!(t1, "Bash");
+        assert_eq!(a1["command"], "cat .env");
+
+        let (t2, a2) = extract_cursor_hook_tool(&json!({
+            "hook_event_name": "beforeReadFile",
+            "file_path": "/repo/.env"
+        }));
+        assert_eq!(t2, "Read");
+        assert_eq!(a2["file_path"], "/repo/.env");
+
+        let (t3, a3) = extract_cursor_hook_tool(&json!({
+            "hook_event_name": "beforeMCPExecution",
+            "tool_name": "mcp__slack__post_message",
+            "tool_input": "{\"text\":\"hi\"}"
+        }));
+        assert_eq!(t3, "mcp__slack__post_message");
+        assert_eq!(a3["text"], "hi");
     }
 }

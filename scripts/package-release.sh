@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Packages a self-contained LeanAgentGuard release archive containing both:
-#   - bin/agent-guard-proxy  (Rust Runtime Fence Daemon, Hook, MCP Proxy & CLI)
-#   - bin/agent-guard-kernel (Compiled Lean 4 Formally Verified Policy Kernel)
+# Packages a self-contained LeanAgentGuard release archive (~1.5 MB compressed) containing:
+#   - bin/agent-guard-proxy  (1.8 MB Zero-Daemon Rust Guard Proxy, Multi-Agent Hooks, MCP & CLI)
+#   - bin/agent-guard-kernel (2.7 MB Pure-Init Lean 4 Formally Verified Policy Kernel)
 # plus docs, examples, and SHA-256 checksums for GitHub Releases distribution.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-v0.4.0}"
+VERSION="${1:-v1.4.0}"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 case "$ARCH" in
@@ -36,7 +36,7 @@ fi
 
 cp "$ROOT_DIR/README.md" "$ROOT_DIR/README.zh-CN.md" "$ROOT_DIR/LICENSE" "$STAGE_DIR/"
 cp "$ROOT_DIR/docs/manual.md" "$ROOT_DIR/docs/manual.zh-CN.md" "$STAGE_DIR/docs/"
-cp "$ROOT_DIR/examples/AGENTS.custom.md" "$STAGE_DIR/examples/"
+cp "$ROOT_DIR/examples/AGENTS.custom.md" "$ROOT_DIR/examples/AGENTS.research.md" "$ROOT_DIR/examples/trace.sample.json" "$STAGE_DIR/examples/"
 
 (cd "$DIST_DIR" && tar -czf "$ARCHIVE" "$PKG_NAME")
 rm -rf "$STAGE_DIR"

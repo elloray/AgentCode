@@ -69,16 +69,21 @@ agent-guard-proxy draft \
   "探索阶段只能读代码，锁定只改 src/auth，禁止改 migrations，允许运行 cargo check 和 cargo test，先读后写，禁止删除 .sql 文件，最多改 10 个文件，同一文件连改超 4 次熔断，只允许访问 api.github.com" \
   --out AGENTS.md
 
-# 方式 B：或者直接套一套开箱即用的模板（coding | research | db-readonly | ops-strict | minimal）
+# 方式 B：套用开箱模板（coding | research | db-readonly | ops-strict | minimal）
 agent-guard-proxy init --profile coding
+
+# 可选：设一份跨项目全局默认护栏（~/.agent-guard/global.md），没写 AGENTS.md 的仓库也能自动受保护
+agent-guard-proxy init --global --profile minimal
 ```
 
-### 3. 一键接入 Claude Code / Cursor 并体检
+### 3. 一键接入 Claude Code / Cursor / Gemini CLI（或任意命令行 Agent）
 
 ```sh
-agent-guard-proxy setup-claude --write   # 自动写入 .claude/settings.json
-agent-guard-proxy setup-cursor --write   # 自动写入 .cursor/mcp.json
-agent-guard-proxy doctor                 # 5 项一键检查，全绿即可直接使用
+agent-guard-proxy setup-claude --write   # 接入 Claude Code（PreToolUse + PostToolUse 自动测试解锁）
+agent-guard-proxy setup-cursor --write   # 接入 Cursor 原生 Hooks（.cursor/hooks.json）与 MCP
+agent-guard-proxy setup-gemini --write   # 接入 Gemini CLI（.gemini/settings.json）
+agent-guard-proxy exec -- cargo test     # Codex / Aider / 任意 Shell 通用守卫（通过即自动解锁 push）
+agent-guard-proxy doctor                 # 一键体检，全绿即可直接使用
 ```
 
 想先体验效果？在仓库根目录直接跑内置演练：
@@ -222,7 +227,7 @@ flowchart LR
 
 - **体积与内存**：Lean 内核 **2.7 MB**（峰值内存 4.5 MB）+ Rust 代理 **1.8 MB**，空闲 **0 后台进程 / 0 MB**。
 - **拦截延迟**：完整单次 Hook 冷启中位数 **5.09 ms**；热态单步判定 **19–60 µs**。
-- **验证覆盖**：Lean 4 **40/40 目标通过（96 定理、0 `sorryAx`）**；Rust **30/30 单元测试通过**；7 套端到端 Demo、并发/崩溃自愈压测与 `watch` / `observe` / `post-hook` 全量验证通过。
+- **验证覆盖**：Lean 4 **40/40 目标通过（96 定理、0 `sorryAx`）**；Rust **33/33 单元测试通过**；7 套端到端 Demo、并发/崩溃自愈压测与多 Agent（Claude / Cursor / Gemini / `exec` / `global.md` / `watch` / `observe`）全量验证通过。
 
 ### 代表性机器证明定理
 
