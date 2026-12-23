@@ -3,6 +3,7 @@ use crate::audit::{compute_entry_hash, sha256_hex, AuditEntry, AuditLogWriter, G
 use crate::canonicalizer::{
     canonicalize_mcp_tool_call_full, canonicalize_path, CanonicalAction,
 };
+use crate::safe_exec::match_verified_test_command;
 use crate::daemon::{
     audit_path_for_session, default_audit_path, runtime_base_dir, workspace_id, DEFAULT_SESSION_ID,
 };
@@ -121,6 +122,7 @@ pub struct FenceStore {
     state_prefix: String,
     lock_path: PathBuf,
     session_id: Option<String>,
+    observe_override: bool,
     warm_kernel: Option<WarmKernel>,
 }
 
@@ -188,6 +190,7 @@ impl FenceStore {
             state_prefix,
             lock_path,
             session_id: None,
+            observe_override: false,
             warm_kernel: None,
         })
     }
@@ -197,8 +200,57 @@ impl FenceStore {
         self
     }
 
+    pub fn with_observe(mut self, observe: bool) -> Self {
+        self.observe_override = observe;
+        self
+    }
+
     pub fn set_session(&mut self, session_id: Option<String>) {
         self.session_id = session_id.filter(|s| !s.trim().is_empty());
+    }
+
+    pub fn is_observe_mode(&self) -> bool {
+        if self.observe_override {
+            return true;
+        }
+        self.load_compiled()
+            .map(|(c, _, _)| c.enforce_mode == "observe")
+            .unwrap_or(false)
+    }
+
+    pub fn list_session_audit_paths(&self) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
+        if let Ok(_lock) = FlockGuard::acquire(&self.lock_path) {
+            for snap in self.list_all_snapshots_locked() {
+                out.push((snap.session_id, PathBuf::from(snap.audit_path)));
+            }
+        }
+        if !out.iter().any(|(sid, _)| sid == DEFAULT_SESSION_ID) {
+            out.push((DEFAULT_SESSION_ID.to_string(), self.base_audit_path.clone()));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Used by trusted `PostToolUse` hook: if `cmd` matches a verified test command (`test_commands:`
+    /// or a standard test runner in `safe_commands:`), records `HostEvent.recordTestPass` atomically.
+    pub fn record_test_pass_if_verified_cmd(
+        &mut self,
+        cmd: &str,
+        eval_cwd: Option<&Path>,
+    ) -> Result<Option<(String, Value)>, String> {
+        let base_dir = eval_cwd.unwrap_or(&self.workspace);
+        let compiled = load_policy_for_workspace(&self.workspace, self.agents_md.as_deref())?;
+        let Some(matched) = match_verified_test_command(
+            cmd,
+            base_dir,
+            &compiled.test_commands,
+            &compiled.safe_commands,
+        ) else {
+            return Ok(None);
+        };
+        let resp = self.record_test_pass()?;
+        Ok(Some((matched, resp)))
     }
 
     pub fn lock_path(&self) -> &Path {
@@ -563,16 +615,27 @@ impl FenceStore {
 
         let kernel = &mut self.warm_kernel.as_mut().unwrap().client;
         let (eval, next_runtime) = kernel.evaluate_with_runtime(&action)?;
+        let is_observe = self.observe_override || compiled.enforce_mode == "observe";
+        let audit_channel = if is_observe && eval.decision == "deny" {
+            format!("{channel}:observe")
+        } else {
+            channel.to_string()
+        };
         let theorem = eval.violation.as_ref().map(|v| v.theorem.clone());
+        let violation_code = eval.violation.as_ref().map(|v| v.code.clone());
+        let needed_approval = eval
+            .violation
+            .as_ref()
+            .and_then(|v| v.needed_approval.clone());
 
         // Write audit entry BEFORE atomic state rename (crash-safe invariant!).
-        let entry = audit.append(
-            channel,
-            "eval",
-            Some(action),
-            None,
-            Some(eval.decision.clone()),
+        let entry = audit.append_eval(
+            &audit_channel,
+            action,
+            eval.decision.clone(),
             theorem,
+            violation_code,
+            needed_approval,
         )?;
 
         snap.used = true;
@@ -940,11 +1003,13 @@ impl FenceStore {
             "ok": true,
             "cmd": "status",
             "mode": "zero-daemon (flock)",
+            "enforceMode": if self.observe_override { "observe".to_string() } else { compiled.enforce_mode },
             "sessionId": sid,
             "activeSessionCount": sess_count,
             "workspace": self.workspace.display().to_string(),
             "policySource": compiled.source_file,
             "safeCommands": compiled.safe_commands,
+            "testCommands": compiled.test_commands,
             "stateFile": self.state_path_for_session(&sid).display().to_string(),
             "lockFile": self.lock_path.display().to_string(),
             "auditLog": snap.audit_path,

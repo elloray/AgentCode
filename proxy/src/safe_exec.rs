@@ -1,18 +1,24 @@
 use crate::canonicalizer::{canonicalize_path, extract_http_host, CanonicalAction};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Fail-closed Safe-Exec Shell Subset Canonicalizer.
 ///
-/// Projects a narrow, auditable subset of single-command shell invocations into strong-typed
-/// `CanonicalAction`s enforced by the Lean 4 policy kernel, while rejecting ALL shell chaining,
-/// redirection, variable expansion, subshells, `--no-verify` bypasses, and opaque interpreters.
+/// Projects a narrow, auditable subset of shell invocations into strong-typed
+/// `CanonicalAction`s enforced by the Lean 4 policy kernel, supporting:
+/// - Single safe read/git/curl/rm/safe_commands invocations
+/// - Optional leading `cd <subdir> && <safe_cmd>`
+/// - Pure read-only filter pipelines (`<safe_read_cmd> | head/tail/wc/sort/uniq/cat/cut/grep/rg`)
+///
+/// While hard-rejecting ALL arbitrary chaining (`;`, `||`, multi-`&&`), backgrounding (`&`),
+/// redirection (`>`, `<`), variable expansion (`$`), subshells (`` ` ``), `--no-verify` bypasses,
+/// and opaque interpreters (`bash -c`, `python -c`, `node -e`, `sudo`).
 pub fn canonicalize_shell_command(cmd: &str, workspace_root: &Path) -> CanonicalAction {
     canonicalize_shell_command_with_allowlist(cmd, workspace_root, &[])
 }
 
-/// Fail-closed Safe-Exec canonicalizer supporting optional `AGENTS.md` `safe_commands` prefixes
-/// (e.g. `cargo test`, `cargo check`, `pytest`, `pnpm lint`) while keeping ALL shell metacharacters,
-/// chaining, redirection, variable expansion, path escapes, and opaque interpreters hard-blocked.
+/// Fail-closed Safe-Exec canonicalizer supporting `AGENTS.md` `safe_commands` prefixes
+/// (e.g. `cargo test`, `cargo check`, `pytest`, `pnpm lint`), safe `cd <dir> && <cmd>`,
+/// and pure read-only stdout filter pipelines (`| head`, `| wc -l`, `| grep pattern`, etc.).
 pub fn canonicalize_shell_command_with_allowlist(
     cmd: &str,
     workspace_root: &Path,
@@ -25,15 +31,440 @@ pub fn canonicalize_shell_command_with_allowlist(
         };
     }
 
-    // 1. Hard-reject any shell metacharacters, piping, chaining, redirection, newlines, or `$` expansion.
-    const FORBIDDEN_CHARS: &[char] = &['|', ';', '&', '>', '<', '`', '$', '\n', '\r', '\0'];
-    if trimmed.chars().any(|c| FORBIDDEN_CHARS.contains(&c)) {
+    // 1. Hard-reject unconditionally forbidden shell chars (redirection, semicolons, subshells, `$`).
+    const ALWAYS_FORBIDDEN: &[char] = &[';', '>', '<', '`', '$', '\n', '\r', '\0'];
+    if trimmed.chars().any(|c| ALWAYS_FORBIDDEN.contains(&c)) {
         return CanonicalAction::Unknown {
             tool_name: "bash:shell_metachar_rejected".to_string(),
         };
     }
 
-    // 2. Quote-aware tokenization (fail-closed on unclosed quotes or backslash escapes).
+    // 2. Unwrap optional single leading `cd <dir> && <rest>` (rejecting single `&`, `||`, or multi-`&&`).
+    let (effective_dir, after_cd) = match unwrap_leading_safe_cd(trimmed, workspace_root) {
+        Ok(pair) => pair,
+        Err(code) => {
+            return CanonicalAction::Unknown { tool_name: code };
+        }
+    };
+
+    // 3. Split optional read-only pipeline (`left | filter_1 | filter_2 ...`), rejecting `||` & empty stages.
+    let stages = match split_safe_pipe_stages(&after_cd) {
+        Ok(s) if !s.is_empty() => s,
+        Err(code) => {
+            return CanonicalAction::Unknown { tool_name: code };
+        }
+        _ => {
+            return CanonicalAction::Unknown {
+                tool_name: "bash:empty_pipeline".to_string(),
+            };
+        }
+    };
+
+    let left_action = canonicalize_single_command(&stages[0], &effective_dir, safe_commands);
+    if stages.len() == 1 {
+        return left_action;
+    }
+
+    // Pipeline right-hand stages are ONLY permitted when the left side is a pure read (`FsRead` or `GitRead`)
+    // AND every downstream stage is a side-effect-free stdout filter taking zero file arguments.
+    // Crucially, `cat .env | head -n 5` still returns `FsRead(.env)` so Lean 4 taints the session!
+    if !matches!(
+        left_action,
+        CanonicalAction::FsRead { .. } | CanonicalAction::GitRead { .. }
+    ) {
+        return CanonicalAction::Unknown {
+            tool_name: "bash:pipe_only_allowed_from_readonly_cmd".to_string(),
+        };
+    }
+
+    for stage in &stages[1..] {
+        let tokens = match split_safe_argv(stage) {
+            Ok(t) if !t.is_empty() => t,
+            _ => {
+                return CanonicalAction::Unknown {
+                    tool_name: "bash:pipe_stage_unparseable".to_string(),
+                };
+            }
+        };
+        if !is_safe_readonly_pipe_filter(&tokens) {
+            return CanonicalAction::Unknown {
+                tool_name: format!("bash:unsafe_pipe_stage:{}", tokens[0]),
+            };
+        }
+    }
+
+    left_action
+}
+
+/// Checks whether a shell command is a clean, unchained, verified test command eligible to unlock
+/// `HostEvent.recordTestPass` when Claude Code's host `PostToolUse` hook reports exit code 0.
+///
+/// Only matches:
+/// 1. Commands explicitly listed in `AGENTS.md` `test_commands:`, OR
+/// 2. Standard test-runner prefixes that are ALSO explicitly allowlisted in `safe_commands:`
+///    (e.g. `cargo test`, `pytest`, `go test`, `npm test`, `pnpm test`, `yarn test`, `vitest`, `jest`, `ctest`).
+///
+/// Never matches arbitrary commands (`echo ok`, `true`) or chained/piped commands (`cargo test | true`
+/// would mask non-zero exit codes without `pipefail`!).
+pub fn match_verified_test_command(
+    cmd: &str,
+    workspace_root: &Path,
+    test_commands: &[String],
+    safe_commands: &[String],
+) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Reject pipes too! Without `set -o pipefail`, `cargo test | tail -n 5` exits 0 even if tests fail!
+    const FORBIDDEN_IN_TEST: &[char] = &['|', ';', '>', '<', '`', '$', '\n', '\r', '\0'];
+    if trimmed.chars().any(|c| FORBIDDEN_IN_TEST.contains(&c)) {
+        return None;
+    }
+    let (effective_dir, after_cd) = unwrap_leading_safe_cd(trimmed, workspace_root).ok()?;
+    // Ensure effective_dir stays inside workspace_root.
+    let ws_segs = canonicalize_path(workspace_root, workspace_root).ok()?;
+    let eff_segs = canonicalize_path(&effective_dir, &effective_dir).ok()?;
+    if !is_prefix_segs(&ws_segs, &eff_segs) {
+        return None;
+    }
+
+    let tokens = split_safe_argv(&after_cd).ok()?;
+    if tokens.is_empty() {
+        return None;
+    }
+    if tokens
+        .iter()
+        .any(|t| t.contains("..") || t.starts_with('/') || t.starts_with('@') || has_glob_chars(t))
+    {
+        return None;
+    }
+
+    // Build effective verified test prefix list: explicit `test_commands` + standard test runners from `safe_commands`.
+    let mut candidates: Vec<&str> = test_commands.iter().map(String::as_str).collect();
+    for sc in safe_commands {
+        if is_standard_test_runner_prefix(sc) && !candidates.contains(&sc.as_str()) {
+            candidates.push(sc.as_str());
+        }
+    }
+
+    for entry in candidates {
+        let Ok(prefix) = split_safe_argv(entry) else {
+            continue;
+        };
+        if prefix.is_empty() || tokens.len() < prefix.len() {
+            continue;
+        }
+        if tokens[..prefix.len()] == prefix[..] {
+            let extra = &tokens[prefix.len()..];
+            let has_unsafe = extra
+                .iter()
+                .any(|a| matches!(a.as_str(), "-c" | "-e" | "--eval" | "--config"));
+            if !has_unsafe {
+                return Some(prefix.join(" "));
+            }
+        }
+    }
+    None
+}
+
+fn is_standard_test_runner_prefix(prefix: &str) -> bool {
+    let lower = prefix.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "cargo test"
+            | "cargo nextest run"
+            | "pytest"
+            | "go test"
+            | "npm test"
+            | "npm run test"
+            | "pnpm test"
+            | "pnpm run test"
+            | "yarn test"
+            | "bun test"
+            | "vitest"
+            | "jest"
+            | "ctest"
+            | "mvn test"
+            | "gradle test"
+            | "./gradlew test"
+            | "lake test"
+    )
+}
+
+fn is_prefix_segs(pref: &[String], path: &[String]) -> bool {
+    pref.len() <= path.len() && pref.iter().zip(path.iter()).all(|(a, b)| a == b)
+}
+
+/// Splits an optional single leading `cd <dir> && <rest>` outside quotes.
+/// Rejects single `&` (backgrounding), `&&` chains of length > 2, or non-`cd` left sides.
+fn unwrap_leading_safe_cd(input: &str, workspace_root: &Path) -> Result<(PathBuf, String), String> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut and_positions: Vec<usize> = Vec::new();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        match ch {
+            '\\' => return Err("bash:backslash_escape_rejected".to_string()),
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '&' if !in_single && !in_double => {
+                if i + 1 < chars.len() && chars[i + 1] == '&' {
+                    and_positions.push(i);
+                    i += 2;
+                    continue;
+                } else {
+                    return Err("bash:background_ampersand_rejected".to_string());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if in_single || in_double {
+        return Err("bash:unclosed_quote".to_string());
+    }
+
+    if and_positions.is_empty() {
+        return Ok((workspace_root.to_path_buf(), input.to_string()));
+    }
+    if and_positions.len() > 1 {
+        return Err("bash:multi_and_chain_rejected".to_string());
+    }
+
+    let split_idx = and_positions[0];
+    let left: String = chars[..split_idx].iter().collect();
+    let right: String = chars[split_idx + 2..].iter().collect();
+    let left_trimmed = left.trim();
+    let right_trimmed = right.trim();
+    if left_trimmed.is_empty() || right_trimmed.is_empty() {
+        return Err("bash:empty_and_segment".to_string());
+    }
+
+    // Left side MUST be strictly `cd <single_dir>` with no pipes or flags.
+    if left_trimmed.contains('|') {
+        return Err("bash:pipe_before_and_rejected".to_string());
+    }
+    let cd_tokens = split_safe_argv(left_trimmed)
+        .map_err(|_| "bash:cd_unparseable".to_string())?;
+    if cd_tokens.len() != 2 || cd_tokens[0] != "cd" {
+        return Err("bash:and_only_allowed_after_cd".to_string());
+    }
+    let target = cd_tokens[1].as_str();
+    if target.is_empty() || target.starts_with('-') || has_glob_chars(target) {
+        return Err("bash:cd_invalid_target".to_string());
+    }
+
+    let ws_segs = canonicalize_path(workspace_root, workspace_root)
+        .map_err(|_| "bash:cd_invalid_workspace".to_string())?;
+    let target_segs = canonicalize_path(Path::new(target), workspace_root)
+        .map_err(|_| "bash:cd_invalid_path".to_string())?;
+    // Prevent `cd /etc && curl ...` escapes outside the workspace root.
+    if target.starts_with('/') && !is_prefix_segs(&ws_segs, &target_segs) {
+        return Err("bash:cd_outside_workspace".to_string());
+    }
+    let eff = PathBuf::from(format!("/{}", target_segs.join("/")));
+    Ok((eff, right_trimmed.to_string()))
+}
+
+/// Splits a command on quote-aware single `|` pipe operators while rejecting `||` and empty stages.
+fn split_safe_pipe_stages(input: &str) -> Result<Vec<String>, String> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut stages: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        match ch {
+            '\\' => return Err("bash:backslash_escape_rejected".to_string()),
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(ch);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(ch);
+            }
+            '|' if !in_single && !in_double => {
+                if i + 1 < chars.len() && chars[i + 1] == '|' {
+                    return Err("bash:logical_or_rejected".to_string());
+                }
+                let trimmed = cur.trim();
+                if trimmed.is_empty() {
+                    return Err("bash:empty_pipe_stage".to_string());
+                }
+                stages.push(trimmed.to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+        i += 1;
+    }
+
+    if in_single || in_double {
+        return Err("bash:unclosed_quote".to_string());
+    }
+    let trimmed = cur.trim();
+    if trimmed.is_empty() {
+        return Err("bash:trailing_pipe_rejected".to_string());
+    }
+    stages.push(trimmed.to_string());
+    Ok(stages)
+}
+
+/// Verifies a downstream pipeline stage is a pure, side-effect-free stdout filter taking ZERO file arguments.
+fn is_safe_readonly_pipe_filter(tokens: &[String]) -> bool {
+    let Some(prog) = tokens.first().map(String::as_str) else {
+        return false;
+    };
+    let args = &tokens[1..];
+    match prog {
+        "head" | "tail" => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if matches!(a, "-n" | "-c") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    let num_part = val.trim_start_matches(['+', '-']);
+                    if num_part.is_empty() || !num_part.chars().all(|c| c.is_ascii_digit()) {
+                        return false;
+                    }
+                    i += 2;
+                } else if matches!(a, "-q" | "-v") {
+                    i += 1;
+                } else if let Some(rest) = a.strip_prefix('-') {
+                    // Shorthand `-20` or `-n20`
+                    let digits = rest.strip_prefix('n').unwrap_or(rest);
+                    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+                        return false;
+                    }
+                    i += 1;
+                } else {
+                    // Reject any file argument in pipe stage!
+                    return false;
+                }
+            }
+            true
+        }
+        "wc" => args.iter().all(|a| {
+            a.starts_with('-')
+                && a.len() >= 2
+                && a[1..].chars().all(|c| matches!(c, 'l' | 'w' | 'c' | 'm' | 'L'))
+        }),
+        "uniq" => args.iter().all(|a| {
+            a.starts_with('-')
+                && a.len() >= 2
+                && a[1..].chars().all(|c| matches!(c, 'c' | 'd' | 'u' | 'i'))
+        }),
+        "cat" => args.iter().all(|a| matches!(a.as_str(), "-n" | "-b" | "-s")),
+        "sort" => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if matches!(a, "-k" | "-t") {
+                    if i + 1 >= args.len() {
+                        return false;
+                    }
+                    i += 2;
+                } else if a.starts_with('-')
+                    && a.len() >= 2
+                    && a[1..]
+                        .chars()
+                        .all(|c| matches!(c, 'r' | 'n' | 'u' | 'f' | 'h' | 'V' | 'b' | 'i'))
+                {
+                    // Crucially rejects `-o` / `--output` and positional file args!
+                    i += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        }
+        "cut" => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if matches!(a, "-d" | "-f" | "-c") {
+                    if i + 1 >= args.len() {
+                        return false;
+                    }
+                    i += 2;
+                } else if a == "-s" {
+                    i += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        }
+        "grep" | "rg" => {
+            let mut positional = 0usize;
+            let mut has_e_pattern = false;
+            let mut i = 0;
+            let mut after_dd = false;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if !after_dd && a == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && a.starts_with('-') {
+                    if matches!(a, "-A" | "-B" | "-C" | "-m") {
+                        if i + 1 >= args.len() {
+                            return false;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if a == "-e" || a == "--regexp" {
+                        if i + 1 >= args.len() {
+                            return false;
+                        }
+                        has_e_pattern = true;
+                        i += 2;
+                        continue;
+                    }
+                    // Only allow pure stdin-filtering boolean flags (rejects `-f`, `--file`, `--pre`, `-r`, `-R`, etc.)
+                    if a.len() >= 2
+                        && a[1..].chars().all(|c| {
+                            matches!(c, 'i' | 'n' | 'v' | 'c' | 'E' | 'F' | 'w' | 'x' | 'o' | 'q' | 'S')
+                        })
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    return false;
+                }
+                positional += 1;
+                i += 1;
+            }
+            // Stdin filter MUST have only a pattern (no file arguments!)
+            if has_e_pattern {
+                positional == 0
+            } else {
+                positional == 1
+            }
+        }
+        _ => false,
+    }
+}
+
+fn canonicalize_single_command(
+    trimmed: &str,
+    workspace_root: &Path,
+    safe_commands: &[String],
+) -> CanonicalAction {
+    // Quote-aware tokenization (fail-closed on unclosed quotes or backslash escapes).
     let tokens = match split_safe_argv(trimmed) {
         Ok(t) if !t.is_empty() => t,
         _ => {
@@ -43,7 +474,7 @@ pub fn canonicalize_shell_command_with_allowlist(
         }
     };
 
-    // 3. Check explicit `AGENTS.md` `safe_commands` prefix allowlist (still 0 metachars, 0 `..` escape!).
+    // Check explicit `AGENTS.md` `safe_commands` prefix allowlist (still 0 metachars, 0 `..` escape!).
     if let Some(matched) = match_safe_command_allowlist(&tokens, safe_commands, workspace_root) {
         return matched;
     }
@@ -918,5 +1349,83 @@ mod tests {
         assert!(validate_safe_command_prefix("python3").is_err());
         assert!(validate_safe_command_prefix("git push").is_err());
         assert_eq!(validate_safe_command_prefix("cargo test").unwrap(), "cargo test");
+    }
+
+    #[test]
+    fn test_safe_exec_readonly_pipelines_and_cd_chains() {
+        let ws = Path::new("/tmp");
+        let allow = vec!["cargo test".to_string()];
+
+        // 1. Safe read-only pipelines work!
+        assert!(matches!(
+            canonicalize_shell_command("rg -n login src | head -n 20", ws),
+            CanonicalAction::FsRead { .. }
+        ));
+        assert!(matches!(
+            canonicalize_shell_command("git log --oneline -n 20 | grep feat | wc -l", ws),
+            CanonicalAction::GitRead { .. }
+        ));
+
+        // 2. Reading `.env` through a pipeline STILL yields FsRead(.env) so Lean 4 taints the session!
+        match canonicalize_shell_command("cat .env | head -n 5", ws) {
+            CanonicalAction::FsRead { path } => {
+                assert_eq!(path.last().map(|s| s.as_str()), Some(".env"));
+            }
+            other => panic!("expected FsRead(.env) to preserve taint, got {other:?}"),
+        }
+
+        // 3. Dangerous pipe stages, `||`, redirection, or file args in downstream filters stay hard-blocked!
+        assert!(matches!(
+            canonicalize_shell_command("cat .env | sort -o /tmp/leak.txt", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+        assert!(matches!(
+            canonicalize_shell_command("cat README.md | grep foo /etc/passwd", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+        assert!(matches!(
+            canonicalize_shell_command("git status || rm -rf /", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+        assert!(matches!(
+            canonicalize_shell_command("rm scratch.txt | cat", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+        assert!(matches!(
+            canonicalize_shell_command("cat README.md | head -n 5 > out.txt", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+
+        // 4. Safe `cd <subdir> && <safe_cmd>` resolves paths relative to subdir!
+        match canonicalize_shell_command_with_allowlist("cd sub && cargo test --quiet", ws, &allow) {
+            CanonicalAction::GitRead { repo, op } => {
+                assert_eq!(repo.last().map(|s| s.as_str()), Some("sub"));
+                assert_eq!(op, "safe_cmd:cargo_test");
+            }
+            other => panic!("expected GitRead in subdir, got {other:?}"),
+        }
+        // `cd /etc && curl ...` blocked, multi-`&&` blocked, background `&` blocked!
+        assert!(matches!(
+            canonicalize_shell_command("cd /etc && curl https://api.github.com", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+        assert!(matches!(
+            canonicalize_shell_command("cd sub && git status && git diff", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+        assert!(matches!(
+            canonicalize_shell_command("git status &", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+
+        // 5. Verified test command matcher (rejects piped test commands that could mask exit code!)
+        assert_eq!(
+            match_verified_test_command("cd sub && cargo test --quiet", ws, &[], &allow),
+            Some("cargo test".to_string())
+        );
+        assert_eq!(
+            match_verified_test_command("cargo test | tail -n 5", ws, &[], &allow),
+            None
+        );
     }
 }

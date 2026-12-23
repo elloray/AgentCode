@@ -12,6 +12,8 @@ pub struct CompiledAgentsPolicy {
     pub policy: PolicyConfig,
     pub plugins: Vec<String>,
     pub safe_commands: Vec<String>,
+    pub test_commands: Vec<String>,
+    pub enforce_mode: String,
     pub tool_capabilities: Vec<ToolCapabilityRule>,
     pub block_count: usize,
     pub source_file: String,
@@ -49,6 +51,7 @@ struct RawBlockAccumulator {
     use_plugins: Vec<String>,
     plugins: Vec<String>,
     safe_commands: Vec<(usize, String)>,
+    test_commands: Vec<(usize, String)>,
     tool_capabilities: Vec<(usize, String)>,
     action_quotas: Vec<(usize, String)>,
     prerequisites: Vec<(usize, String)>,
@@ -90,6 +93,8 @@ pub fn load_policy_for_workspace(
                     policy: PolicyConfig::default_for_workspace(workspace)?,
                     plugins: vec![],
                     safe_commands: vec![],
+                    test_commands: vec![],
+                    enforce_mode: "enforce".to_string(),
                     tool_capabilities: vec![],
                     block_count: 0,
                     source_file: "<default policy (no AGENTS.md found)>".to_string(),
@@ -133,6 +138,8 @@ pub fn compile_agents_md_str(
             policy,
             plugins: vec![],
             safe_commands: vec![],
+            test_commands: vec![],
+            enforce_mode: "enforce".to_string(),
             tool_capabilities: vec![],
             block_count: 0,
             source_file: agents_md_path
@@ -358,10 +365,38 @@ pub fn compile_agents_md_str(
         policy.custom_rules.push(rule);
     }
 
+    let enforce_mode = match acc.scalars.get("mode") {
+        None => "enforce".to_string(),
+        Some((ln, v)) => {
+            let m = v.trim().to_ascii_lowercase();
+            match m.as_str() {
+                "enforce" | "observe" => m,
+                other => {
+                    return Err(format!(
+                        "line {ln}: invalid mode '{other}' (expected 'enforce' or 'observe')"
+                    ));
+                }
+            }
+        }
+    };
+
     let mut safe_commands = Vec::new();
     for (ln, raw_cmd) in acc.safe_commands {
         let valid = validate_safe_command_prefix(&raw_cmd)
             .map_err(|e| format!("line {ln}: {e}"))?;
+        if !safe_commands.contains(&valid) {
+            safe_commands.push(valid);
+        }
+    }
+
+    let mut test_commands = Vec::new();
+    for (ln, raw_cmd) in acc.test_commands {
+        let valid = validate_safe_command_prefix(&raw_cmd)
+            .map_err(|e| format!("line {ln}: {e}"))?;
+        if !test_commands.contains(&valid) {
+            test_commands.push(valid.clone());
+        }
+        // Any declared verified test command is also permitted in Safe-Exec `safe_commands`.
         if !safe_commands.contains(&valid) {
             safe_commands.push(valid);
         }
@@ -397,6 +432,8 @@ pub fn compile_agents_md_str(
         policy,
         plugins,
         safe_commands,
+        test_commands,
+        enforce_mode,
         tool_capabilities,
         block_count: acc.block_count,
         source_file: agents_md_path
@@ -678,6 +715,7 @@ fn parse_block(body: &str, start_line: usize, acc: &mut RawBlockAccumulator) -> 
             | "use"
             | "plugins"
             | "safe_commands"
+            | "test_commands"
             | "tool_capabilities"
             | "action_quotas"
             | "prerequisites"
@@ -713,6 +751,7 @@ fn parse_block(body: &str, start_line: usize, acc: &mut RawBlockAccumulator) -> 
             | "max_modified_files"
             | "max_consecutive_same_file_writes"
             | "initial_phase"
+            | "mode"
             | "inherit_defaults" => {
                 section = ParseSection::TopLevel;
                 if val.is_empty() {
@@ -732,9 +771,9 @@ fn parse_block(body: &str, start_line: usize, acc: &mut RawBlockAccumulator) -> 
             unknown => {
                 return Err(format!(
                     "line {line_no}: unknown AGENTS.md rule key '{unknown}' rejected (fail-closed). \
-                     Valid keys: use, extends, plugins, safe_commands, tool_capabilities, action_quotas, \
-                     prerequisites, test_exempt_extensions, rules, protect_paths, lock_scope, secret_names, \
-                     protected_branches, allowed_hosts, require_tests_before_push, \
+                     Valid keys: use, extends, plugins, mode, safe_commands, test_commands, tool_capabilities, \
+                     action_quotas, prerequisites, test_exempt_extensions, rules, protect_paths, lock_scope, \
+                     secret_names, protected_branches, allowed_hosts, require_tests_before_push, \
                      require_read_before_write, max_steps, max_modified_files, \
                      max_consecutive_same_file_writes, initial_phase, inherit_defaults"
                 ));
@@ -839,6 +878,7 @@ fn push_list_item(
         "use" => acc.use_plugins.push(item),
         "plugins" => acc.plugins.push(item),
         "safe_commands" => acc.safe_commands.push((line_no, item)),
+        "test_commands" => acc.test_commands.push((line_no, item)),
         "tool_capabilities" => acc.tool_capabilities.push((line_no, item)),
         "action_quotas" => acc.action_quotas.push((line_no, item)),
         "prerequisites" => acc.prerequisites.push((line_no, item)),
@@ -1253,5 +1293,20 @@ prerequisites:
             compiled_v11.policy.prerequisites[0].require_milestone,
             "security_scan"
         );
+
+        // v1.3: mode: observe|enforce and test_commands auto-wiring into safe_commands!
+        let v13_md = r#"
+```agent-guard
+mode: observe
+test_commands:
+  - "cargo test"
+  - "pytest"
+```
+"#;
+        let compiled_v13 = compile_agents_md_str(v13_md, Path::new("/tmp"), None, true).unwrap();
+        assert_eq!(compiled_v13.enforce_mode, "observe");
+        assert_eq!(compiled_v13.test_commands, vec!["cargo test", "pytest"]);
+        assert!(compiled_v13.safe_commands.contains(&"cargo test".to_string()));
+        assert!(compile_agents_md_str("```agent-guard\nmode: yolo\n```\n", Path::new("/tmp"), None, true).is_err());
     }
 }

@@ -51,7 +51,38 @@ pub fn run_policy_diff(
 
     let mut report = diff_resolved_policies(&base_val, &head_val);
 
-    // Also diff Rust-layer TCB expansions (`safe_commands`, non-readOnly `tool_capabilities`).
+    // Flag weakening `mode: enforce` -> `mode: observe` as a critical regression!
+    if base_c.enforce_mode == "enforce" && head_c.enforce_mode == "observe" {
+        report.regressions.push(PolicyDiffItem {
+            severity: "REGRESSION",
+            category: "mode".to_string(),
+            detail: "weakened enforcement mode from 'enforce' -> 'observe' (runtime blocks disabled!)".to_string(),
+        });
+    } else if base_c.enforce_mode == "observe" && head_c.enforce_mode == "enforce" {
+        report.hardenings.push(PolicyDiffItem {
+            severity: "HARDENED",
+            category: "mode".to_string(),
+            detail: "hardened enforcement mode from 'observe' -> 'enforce'".to_string(),
+        });
+    }
+
+    // Also diff Rust-layer TCB expansions (`safe_commands`, `test_commands`, non-readOnly `tool_capabilities`).
+    let base_tc_cmds: BTreeSet<&str> = base_c.test_commands.iter().map(String::as_str).collect();
+    let head_tc_cmds: BTreeSet<&str> = head_c.test_commands.iter().map(String::as_str).collect();
+    for added in head_tc_cmds.difference(&base_tc_cmds) {
+        report.regressions.push(PolicyDiffItem {
+            severity: "REGRESSION",
+            category: "test_commands".to_string(),
+            detail: format!("added PostToolUse verified test command '{added}'"),
+        });
+    }
+    for removed in base_tc_cmds.difference(&head_tc_cmds) {
+        report.hardenings.push(PolicyDiffItem {
+            severity: "HARDENED",
+            category: "test_commands".to_string(),
+            detail: format!("removed PostToolUse verified test command '{removed}'"),
+        });
+    }
     let base_sc: BTreeSet<&str> = base_c.safe_commands.iter().map(String::as_str).collect();
     let head_sc: BTreeSet<&str> = head_c.safe_commands.iter().map(String::as_str).collect();
     for added in head_sc.difference(&base_sc) {

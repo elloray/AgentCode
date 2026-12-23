@@ -17,6 +17,10 @@ pub trait ToolGate {
         arguments: &Value,
         workspace_root: &Path,
     ) -> Result<EvalResponse, String>;
+
+    fn is_observe_mode(&self) -> bool {
+        false
+    }
 }
 
 impl ToolGate for KernelClient {
@@ -39,6 +43,10 @@ impl ToolGate for FenceStore {
         _workspace_root: &Path,
     ) -> Result<EvalResponse, String> {
         self.eval_tool("mcp", tool_name, arguments)
+    }
+
+    fn is_observe_mode(&self) -> bool {
+        FenceStore::is_observe_mode(self)
     }
 }
 
@@ -175,6 +183,26 @@ pub fn run_mcp_proxy<G: ToolGate>(
             up_stdin
                 .flush()
                 .map_err(|e| format!("failed flushing allowed tool call: {e}"))?;
+        } else if gate.is_observe_mode() {
+            let thm = eval
+                .violation
+                .as_ref()
+                .map(|v| v.theorem.as_str())
+                .unwrap_or("unknown");
+            let msg = eval
+                .violation
+                .as_ref()
+                .map(|v| v.message.as_str())
+                .unwrap_or("violation observed");
+            eprintln!(
+                "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | tool={tool_name} | theorem={thm}] {msg}"
+            );
+            up_stdin
+                .write_all(line.as_bytes())
+                .map_err(|e| format!("failed forwarding observed tool call: {e}"))?;
+            up_stdin
+                .flush()
+                .map_err(|e| format!("failed flushing observed tool call: {e}"))?;
         } else {
             let deny_resp = format_deny_from_eval(&id, tool_name, &eval);
             write_json_line(&client_stdout, &deny_resp)?;

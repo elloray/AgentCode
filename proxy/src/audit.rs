@@ -29,6 +29,10 @@ pub struct AuditEntry {
     pub milestone: Option<String>,
     pub decision: Option<String>,
     pub theorem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub violation_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needed_approval: Option<String>,
     pub prev_hash: String,
     pub hash: String,
 }
@@ -93,6 +97,31 @@ impl AuditLogWriter {
         self.append_full(channel, kind, action, approval_tag, None, None, None, None, decision, theorem)
     }
 
+    pub fn append_eval(
+        &mut self,
+        channel: &str,
+        action: CanonicalAction,
+        decision: String,
+        theorem: Option<String>,
+        violation_code: Option<String>,
+        needed_approval: Option<String>,
+    ) -> Result<AuditEntry, String> {
+        self.append_record(
+            channel,
+            "eval",
+            Some(action),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(decision),
+            theorem,
+            violation_code,
+            needed_approval,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn append_full(
         &mut self,
@@ -106,6 +135,38 @@ impl AuditLogWriter {
         milestone: Option<String>,
         decision: Option<String>,
         theorem: Option<String>,
+    ) -> Result<AuditEntry, String> {
+        self.append_record(
+            channel,
+            kind,
+            action,
+            approval_tag,
+            phase,
+            scopes,
+            extra_files,
+            milestone,
+            decision,
+            theorem,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_record(
+        &mut self,
+        channel: &str,
+        kind: &str,
+        action: Option<CanonicalAction>,
+        approval_tag: Option<String>,
+        phase: Option<String>,
+        scopes: Option<Vec<Vec<String>>>,
+        extra_files: Option<u64>,
+        milestone: Option<String>,
+        decision: Option<String>,
+        theorem: Option<String>,
+        violation_code: Option<String>,
+        needed_approval: Option<String>,
     ) -> Result<AuditEntry, String> {
         let seq = self.seq + 1;
         let timestamp_ms = SystemTime::now()
@@ -127,6 +188,8 @@ impl AuditLogWriter {
             milestone,
             decision,
             theorem,
+            violation_code,
+            needed_approval,
             prev_hash,
             hash: String::new(),
         };
@@ -172,6 +235,8 @@ pub fn compute_entry_hash(entry: &AuditEntry) -> Result<String, String> {
         "milestone": entry.milestone,
         "decision": entry.decision,
         "theorem": entry.theorem,
+        "violationCode": entry.violation_code,
+        "neededApproval": entry.needed_approval,
         "prevHash": entry.prev_hash,
     });
     let canonical = serde_json::to_string(&payload).map_err(|e| e.to_string())?;

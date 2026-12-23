@@ -12,6 +12,7 @@ mod report;
 mod safe_exec;
 mod sim;
 mod store;
+mod watch;
 
 use agents_md::{compile_agents_md_str, load_policy_for_workspace};
 use audit::verify_audit_trace;
@@ -39,8 +40,10 @@ fn usage() -> &'static str {
     agent-guard-proxy syntax
 
   Runtime Fence, Microkernel Plugins & Human Checkpoints (Zero-Daemon flock Store + Hooks + MCP):
-    agent-guard-proxy hook         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--exit-code-on-deny]
-    agent-guard-proxy proxy        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--standalone] -- <MCP_CMD...>
+    agent-guard-proxy hook         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--observe] [--exit-code-on-deny]
+    agent-guard-proxy post-hook    [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>]
+    agent-guard-proxy watch        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--once]
+    agent-guard-proxy proxy        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--observe] [--standalone] -- <MCP_CMD...>
     agent-guard-proxy phase        [--workspace <DIR>] [--session <ID>] <unrestricted|explore|implement|verify|release>
     agent-guard-proxy lock-scope   [--workspace <DIR>] [--session <ID>] <PATH...>
     agent-guard-proxy unlock-scope [--workspace <DIR>] [--session <ID>]
@@ -98,7 +101,27 @@ fn main() {
             flags.socket.as_deref(),
             flags.audit_log.as_deref(),
             flags.session.as_deref(),
+            flags.observe,
             flags.exit_code_on_deny,
+        );
+        std::process::exit(code);
+    }
+
+    if args[0] == "post-hook" {
+        let flags = match parse_common_flags(&args[1..]) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("post-hook flag error: {e}");
+                std::process::exit(0);
+            }
+        };
+        let code = hook::run_post_tool_use_hook(
+            flags.explicit_workspace.as_deref(),
+            flags.kernel.as_deref(),
+            flags.agents_md.as_deref(),
+            &flags.plugins,
+            flags.audit_log.as_deref(),
+            flags.session.as_deref(),
         );
         std::process::exit(code);
     }
@@ -112,6 +135,7 @@ fn main() {
             Ok(())
         }
         "daemon" => cmd_daemon(&args[1..]),
+        "watch" => cmd_watch(&args[1..]),
         "proxy" => cmd_proxy(&args[1..]),
         "phase" => cmd_phase(&args[1..]),
         "lock-scope" => cmd_lock_scope(&args[1..]),
@@ -185,6 +209,8 @@ struct CommonFlags {
     write: bool,
     append: bool,
     llm_prompt: bool,
+    observe: bool,
+    once: bool,
     positional: Vec<String>,
     upstream: Vec<String>,
 }
@@ -213,6 +239,8 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
     let mut write = false;
     let mut append = false;
     let mut llm_prompt = false;
+    let mut observe = false;
+    let mut once = false;
     let mut positional: Vec<String> = Vec::new();
     let mut upstream: Vec<String> = Vec::new();
 
@@ -339,6 +367,8 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
             "--write" => write = true,
             "--append" => append = true,
             "--llm-prompt" => llm_prompt = true,
+            "--observe" => observe = true,
+            "--once" => once = true,
             "--" => {
                 upstream = args[i + 1..].to_vec();
                 break;
@@ -377,6 +407,8 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
         write,
         append,
         llm_prompt,
+        observe,
+        once,
         positional,
         upstream,
     })
@@ -418,6 +450,21 @@ fn open_store(flags: &CommonFlags) -> Result<FenceStore, String> {
         &base_audit,
     )?
     .with_session(flags.session.clone()))
+}
+
+fn cmd_watch(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let base_audit = resolve_base_audit(&flags)?;
+    watch::run_watch_cockpit(
+        &flags.workspace,
+        &kernel_bin,
+        flags.agents_md.as_deref(),
+        &flags.plugins,
+        &base_audit,
+        flags.session.as_deref(),
+        flags.once,
+    )
 }
 
 fn cmd_daemon(args: &[String]) -> Result<(), String> {
@@ -956,12 +1003,14 @@ fn cmd_check_policy(args: &[String]) -> Result<(), String> {
 
     println!("=== AGENTS.md Policy Compiler ===");
     println!("Source        : {}", compiled.source_file);
+    println!("Enforce mode  : {}", compiled.enforce_mode);
     println!("Rule blocks   : {}", compiled.block_count);
     println!("Use (micro)   : {:?}", compiled.policy.use_plugins);
     println!("Extends       : {:?}", compiled.policy.extends);
     println!("Custom rules  : {}", compiled.policy.custom_rules.len());
     println!("Lean plugins  : {:?}", plugins);
     println!("Safe commands : {:?}", compiled.safe_commands);
+    println!("Test commands : {:?}", compiled.test_commands);
     println!(
         "Self-protected: {} (AGENTS.md automatically added to protectedPaths)",
         compiled.auto_protected_agents_md
@@ -1024,9 +1073,15 @@ fn cmd_proxy(args: &[String]) -> Result<(), String> {
             &plugins,
             &base_audit,
         )?
-        .with_session(flags.session.clone());
+        .with_session(flags.session.clone())
+        .with_observe(flags.observe);
+        let eff_mode = if fence.is_observe_mode() {
+            "observe"
+        } else {
+            "enforce"
+        };
         eprintln!(
-            "[LeanAgentGuard] Zero-daemon MCP proxy (flock={}) | policy={}",
+            "[LeanAgentGuard] Zero-daemon MCP proxy (mode={eff_mode} | flock={}) | policy={}",
             fence.lock_path().display(),
             compiled.source_file
         );

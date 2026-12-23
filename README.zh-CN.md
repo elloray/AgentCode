@@ -162,12 +162,15 @@ rules:
 日常开一个独立终端，像“遥控器”一样随时给正在干活的 AI 放权、收权、查账：
 
 ```sh
+# 0. 打开实时驾驶舱（拦截即时提醒，按一下 y 放行、c 继续循环、e 扩文件数）
+agent-guard-proxy watch
+
 # 1. 控阶段 & 锁范围（AI 自己无法伪造这些指令）
 agent-guard-proxy phase explore                  # 先只读调研
 agent-guard-proxy phase implement                # 允许改代码
 agent-guard-proxy lock-scope src/auth tests/auth # 只能改这两个目录
 
-# 2. 跑真测试 & 人工单次放行
+# 2. 跑真测试 & 人工单次放行（配置 test_commands 后 Claude Code 跑完测试也会自动解锁）
 agent-guard-proxy run-test -- cargo test         # 只有真退出码 0 才解锁 push main
 agent-guard-proxy approve <审批令牌>              # 放行一次被拦的高危操作（用完即失效）
 agent-guard-proxy continue-loop                  # 触发防死循环熔断后，确认没问题继续跑
@@ -198,7 +201,7 @@ agent-guard-proxy proxy --workspace /path/to/your/repo \
 
 1. **规则引擎直接由 Lean 4 证明并编译**：不是“纸上写证明、线上另写一套代码”——实际拦截你每一次工具调用的 2.7 MB 二进制就是 Lean 4 源码编译出来的，全部 **96 条安全定理均已通过机器检查（0 `sorry`）**。
 2. **极其轻量，零后台负担**：去掉了笨重的常驻进程，内核仅 **2.7 MB**、代理仅 **1.8 MB**，借助操作系统文件锁（`flock`）与原子状态快照同步，平时 **0 后台进程、0 MB 内存占用**，多窗口并发不死锁，异常断电还能从防篡改哈希链日志自动恢复状态。
-3. **防绕过解析（Safe-Exec）**：哪怕 Agent 试图用 `Bash` 绕路（比如 `cat .env`、`curl -d @.env`、`git push --no-verify`、`rm -rf`、软链接逃逸、SQL 注释拼接），也会被外层 Rust 解析器精准识别并送进同一套规则拦截。
+3. **防绕过且少误拦（Safe-Exec）**：放行日常只读管道（如 `rg foo src | head -n 20`）与工作区内 `cd dir && cargo test`，同时死堵 `git push --no-verify`、`curl -d @.env`、`rm -rf`、软链接逃逸与 SQL 注释拼接，且 `cat .env | head` 照样触发敏感断网。刚上线怕误拦，还可先设 `mode: observe` 只记日志不阻断，跑完一天用 `report` 看完再切 `enforce`。
 
 <details>
 <summary>展开查看：架构图、已验证指标、核心定理清单与代码目录</summary>
@@ -219,7 +222,7 @@ flowchart LR
 
 - **体积与内存**：Lean 内核 **2.7 MB**（峰值内存 4.5 MB）+ Rust 代理 **1.8 MB**，空闲 **0 后台进程 / 0 MB**。
 - **拦截延迟**：完整单次 Hook 冷启中位数 **5.09 ms**；热态单步判定 **19–60 µs**。
-- **验证覆盖**：Lean 4 **40/40 目标通过（96 定理、0 `sorryAx`）**；Rust **28/28 单元测试通过**；7 套端到端 Demo 与并发/崩溃自愈压测全部通过。
+- **验证覆盖**：Lean 4 **40/40 目标通过（96 定理、0 `sorryAx`）**；Rust **30/30 单元测试通过**；7 套端到端 Demo、并发/崩溃自愈压测与 `watch` / `observe` / `post-hook` 全量验证通过。
 
 ### 代表性机器证明定理
 

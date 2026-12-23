@@ -119,7 +119,11 @@ fn render_markdown_report(
     policy_source: &str,
 ) -> String {
     let mut theorem_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut observed_denies = 0usize;
     for e in entries {
+        if e.channel.ends_with(":observe") && e.decision.as_deref() == Some("deny") {
+            observed_denies += 1;
+        }
         if let Some(ref thm) = e.theorem {
             *theorem_counts.entry(thm.clone()).or_insert(0) += 1;
         }
@@ -128,6 +132,11 @@ fn render_markdown_report(
     let mut out = String::new();
     out.push_str("# LeanAgentGuard Verifiable Execution Proof Certificate\n\n");
     out.push_str("> **VERDICT: PASS** — Cryptographic SHA-256 hash chain intact & 100% independently replayed by the compiled Lean 4 microkernel.\n\n");
+    if observed_denies > 0 {
+        out.push_str(&format!(
+            "> **OBSERVE MODE SHADOW RUN**: `{observed_denies}` violation(s) were logged as would-be blocks (`*:observe`). Switch `mode: enforce` in `AGENTS.md` once reviewed.\n\n"
+        ));
+    }
     out.push_str("## Summary\n\n");
     out.push_str("| Metric | Value |\n| :--- | :--- |\n");
     out.push_str(&format!("| **Policy Source** | `{policy_source}` |\n"));
@@ -152,6 +161,7 @@ fn render_markdown_report(
         let ev = summarize_entry_event(e).replace('|', "\\|");
         let verdict = match e.decision.as_deref() {
             Some("allow") => "ALLOW",
+            Some("deny") if e.channel.ends_with(":observe") => "**WOULD DENY (observe)**",
             Some("deny") => "**DENY**",
             _ => "HOST",
         };
@@ -183,6 +193,7 @@ fn render_html_report(
         let ev = html_escape(&summarize_entry_event(e));
         let (badge_cls, verdict) = match e.decision.as_deref() {
             Some("allow") => ("allow", "ALLOW"),
+            Some("deny") if e.channel.ends_with(":observe") => ("deny", "WOULD DENY (observe)"),
             Some("deny") => ("deny", "DENY"),
             _ => ("host", "HOST"),
         };

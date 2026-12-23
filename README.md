@@ -160,12 +160,15 @@ rules:
 Control running agents from a separate terminal — agents cannot forge any of these commands:
 
 ```sh
+# 0. Open the live operator cockpit (see blocks in real time; press y/c/e/d to respond)
+agent-guard-proxy watch
+
 # 1. Control phases & directory scope
 agent-guard-proxy phase explore                  # Read-only exploration
 agent-guard-proxy phase implement                # Unlock code edits
 agent-guard-proxy lock-scope src/auth tests/auth # Restrict writes to these folders
 
-# 2. Run verified tests & grant one-time checkpoints
+# 2. Run verified tests & grant one-time checkpoints (Claude Code PostToolUse also auto-unlocks `test_commands`)
 agent-guard-proxy run-test -- cargo test         # Exit 0 unlocks protected git push
 agent-guard-proxy approve <TAG>                  # One-time approval for a blocked action
 agent-guard-proxy continue-loop                  # Resume after reviewing an anti-loop break
@@ -196,7 +199,7 @@ agent-guard-proxy proxy --workspace /path/to/your/repo \
 
 1. **The code that runs IS the code Lean 4 proved**: Instead of writing separate proofs and hand-coded runtime checks, the 2.7 MB decision engine is compiled directly from Lean 4 with **96 machine-checked theorems and 0 `sorry`s**.
 2. **Ultra-lightweight with zero background daemon**: No resident server to babysit — just a **2.7 MB** kernel + **1.8 MB** proxy synchronized via OS file locks (`flock`) and atomic snapshots (**0 idle RAM**, **~5 ms** per hook, deadlock-free across parallel hooks/MCP, and crash-resilient via automatic log replay).
-3. **Hard to bypass via shell tricks**: Built-in Bash parsing blocks `git push --no-verify`, `curl -d @.env`, `rm -rf`, pipes/subshells, symlink escapes, and SQL comment tricks, while routing `cat .env` into the exact same secret-taint tracker.
+3. **Hard to bypass, low false positives**: Allows everyday read-only pipes (`rg foo src | head -n 20`) and safe `cd dir && cargo test`, while blocking `git push --no-verify`, `curl -d @.env`, `rm -rf`, subshells, symlink escapes, and SQL comment tricks — and `cat .env | head` still triggers secret taint. For risk-free Day-1 onboarding, set `mode: observe` to shadow-log would-be blocks, inspect them with `report`, then switch to `enforce`.
 
 <details>
 <summary>Technical Details: Architecture, Benchmarks, Proven Theorems & Repo Layout</summary>
@@ -217,7 +220,7 @@ flowchart LR
 
 - **Footprint**: **2.7 MB** Lean 4 kernel (4.5 MB peak RSS, zero `libLean` dependency via `MiniJson.lean`) + **1.8 MB** Rust proxy; **0 background processes / 0 MB idle RAM**.
 - **Latency**: **5.09 ms median** full cold hook round-trip; **19–60 µs** warm step.
-- **Verification**: **40/40** Lean 4 build targets (**96 theorems, 0 `sorryAx`**); **28/28** Rust unit tests; all 7 E2E demos + concurrent MCP/hook & crash-recovery stress tests pass.
+- **Verification**: **40/40** Lean 4 build targets (**96 theorems, 0 `sorryAx`**); **30/30** Rust unit tests; all 7 E2E demos + concurrent/crash-recovery + `watch` / `observe` / `post-hook` verification suites pass.
 
 ### Highlighted Machine-Checked Theorems
 

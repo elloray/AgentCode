@@ -247,6 +247,41 @@ pub fn merge_claude_settings_json(
         pre_arr.push(guard_entry);
     }
 
+    // Also wire PostToolUse hook for verified Bash test-pass auto-unlocking!
+    let post_cmd = hook_command.replacen(" hook ", " post-hook ", 1);
+    let post_entry = json!({
+        "matcher": "Bash",
+        "hooks": [
+            {
+                "type": "command",
+                "command": post_cmd
+            }
+        ]
+    });
+    let post_val = hooks_obj.entry("PostToolUse").or_insert_with(|| json!([]));
+    let post_arr = post_val
+        .as_array_mut()
+        .ok_or("'hooks.PostToolUse' in .claude/settings.json is not a JSON array")?;
+    let existing_post_idx = post_arr.iter().position(|entry| {
+        entry
+            .get("hooks")
+            .and_then(|h| h.as_array())
+            .map(|arr| {
+                arr.iter().any(|item| {
+                    item.get("command")
+                        .and_then(|c| c.as_str())
+                        .map(|s| s.contains("agent-guard-proxy post-hook"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    });
+    if let Some(idx) = existing_post_idx {
+        post_arr[idx] = post_entry;
+    } else {
+        post_arr.push(post_entry);
+    }
+
     Ok(root)
 }
 
@@ -282,7 +317,7 @@ pub fn write_claude_settings(workspace: &Path, kernel_bin: &Path) -> Result<(), 
         .map_err(|e| format!("failed writing '{}': {e}", settings_path.display()))?;
 
     println!(
-        "Successfully configured Claude Code PreToolUse hook in '{}'.",
+        "Successfully configured Claude Code PreToolUse + PostToolUse hooks in '{}'.",
         settings_path.display()
     );
     println!("Run 'agent-guard-proxy doctor --workspace {}' to verify everything is green.", workspace.display());
@@ -484,8 +519,9 @@ pub fn run_doctor(
                         .as_array()
                         .map(|a| a.len())
                         .unwrap_or(0);
+                    let enforce_mode = st["enforceMode"].as_str().unwrap_or("enforce");
                     println!(
-                        "[OK  ] 4. Zero-daemon Fence Store READY (0 background processes; flock={}; phase={phase}, scopes={scopes}, modifiedFiles={mod_files}, steps={steps}, tainted={tainted}, testsPassed={tests})",
+                        "[OK  ] 4. Zero-daemon Fence Store READY (0 background processes; mode={enforce_mode}; flock={}; phase={phase}, scopes={scopes}, modifiedFiles={mod_files}, steps={steps}, tainted={tainted}, testsPassed={tests})",
                         store.lock_path().display()
                     );
                 }
@@ -544,9 +580,11 @@ pub fn print_syntax_cheatsheet() {
 
    (Or use preset `extends:` bundles: core/sandbox | core/anti-exfiltration | coding/strict | db/readonly | ops/high-assurance)
 
-3) LONG-HORIZON, MCP & TEMPORAL KEYS (inside ```agent-guard ... ```)
+3) LONG-HORIZON, OBSERVE MODE, MCP & TEMPORAL KEYS (inside ```agent-guard ... ```)
+   mode: enforce | observe                        # 'observe' logs would-be blocks without halting Day-1 onboarding
    protect_paths: [migrations, Cargo.lock]        # Immutable files/dirs (read OK, write/delete blocked)
-   safe_commands: ["cargo check", "cargo test"]   # Clean local check/test prefixes (0 shell metachars!)
+   safe_commands: ["cargo check", "cargo test"]   # Clean local check/test prefixes (supports cd dir && ... and | head/wc/grep!)
+   test_commands: ["cargo test", "pytest"]        # Auto-unlocks push via Claude Code PostToolUse on verified exit 0!
    tool_capabilities:                             # Declare third-party MCP capabilities (undeclared = fail-closed!)
      - "mcp__context7__*: read_only"
      - "mcp__slack__post_*: external_network"     # Automatically blocked by net/secret-taint after .env read!
@@ -589,6 +627,7 @@ pub fn print_syntax_cheatsheet() {
                                                   # CI gate: detect any security regression in AGENTS.md changes
    agent-guard-proxy simulate --trace examples/trace.sample.json
    agent-guard-proxy repl                         # Interactive terminal sandbox to test rules in real time
+   agent-guard-proxy watch [--session <ID>]       # Live cockpit: stream blocks & approve with 1 key (`y`/`c`/`e`/`d`)
    agent-guard-proxy status [--session <ID>]      # View phase, scopes, blast-radius, streak, taint, testsPassed
    agent-guard-proxy sessions                     # List all isolated sessions active in this workspace
    agent-guard-proxy run-test -- cargo test       # Run tests; exit 0 unlocks protected git push
@@ -632,12 +671,18 @@ mod tests {
         assert_eq!(merged["theme"], "dark");
         let arr = merged["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(arr.len(), 2);
+        let post_arr = merged["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(post_arr.len(), 1);
+        assert!(post_arr[0]["hooks"][0]["command"].as_str().unwrap().contains("post-hook"));
 
-        // Merging a second time updates in-place instead of duplicating!
+        // Merging a second time updates both PreToolUse & PostToolUse in-place instead of duplicating!
         let merged2 = merge_claude_settings_json(Some(merged), "/bin/agent-guard-proxy hook --workspace /repo2").unwrap();
         let arr2 = merged2["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(arr2.len(), 2);
         assert!(arr2[1]["hooks"][0]["command"].as_str().unwrap().contains("/repo2"));
+        let post_arr2 = merged2["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(post_arr2.len(), 1);
+        assert!(post_arr2[0]["hooks"][0]["command"].as_str().unwrap().contains("/repo2"));
     }
 
     #[test]
