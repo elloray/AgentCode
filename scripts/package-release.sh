@@ -7,7 +7,7 @@ set -euo pipefail
 # plus docs, examples, and SHA-256 checksums for GitHub Releases distribution.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-v1.4.0}"
+VERSION="${1:-v1.5.0}"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 case "$ARCH" in
@@ -24,7 +24,7 @@ echo "=== Packaging $PKG_NAME ==="
 "$ROOT_DIR/scripts/build.sh"
 
 rm -rf "$STAGE_DIR" "$ARCHIVE"
-mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/docs" "$STAGE_DIR/examples"
+mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/docs" "$STAGE_DIR/examples" "$STAGE_DIR/sdk/python" "$STAGE_DIR/sdk/typescript" "$STAGE_DIR/scripts"
 
 cp "$ROOT_DIR/proxy/target/release/agent-guard-proxy" "$STAGE_DIR/bin/agent-guard-proxy"
 cp "$ROOT_DIR/kernel/.lake/build/bin/agent-guard-kernel" "$STAGE_DIR/bin/agent-guard-kernel"
@@ -36,7 +36,10 @@ fi
 
 cp "$ROOT_DIR/README.md" "$ROOT_DIR/README.zh-CN.md" "$ROOT_DIR/LICENSE" "$STAGE_DIR/"
 cp "$ROOT_DIR/docs/manual.md" "$ROOT_DIR/docs/manual.zh-CN.md" "$STAGE_DIR/docs/"
-cp "$ROOT_DIR/examples/AGENTS.custom.md" "$ROOT_DIR/examples/AGENTS.research.md" "$ROOT_DIR/examples/trace.sample.json" "$STAGE_DIR/examples/"
+cp "$ROOT_DIR/examples/AGENTS.custom.md" "$ROOT_DIR/examples/AGENTS.research.md" "$ROOT_DIR/examples/AGENTS.protocol.md" "$ROOT_DIR/examples/AGENTS.protocol.zh-CN.md" "$ROOT_DIR/examples/trace.sample.json" "$STAGE_DIR/examples/"
+cp "$ROOT_DIR/sdk/python/lean_agent_guard.py" "$ROOT_DIR/sdk/python/pyproject.toml" "$ROOT_DIR/sdk/python/README.md" "$STAGE_DIR/sdk/python/"
+cp "$ROOT_DIR/sdk/typescript/lean_agent_guard.ts" "$ROOT_DIR/sdk/typescript/package.json" "$ROOT_DIR/sdk/typescript/tsconfig.json" "$ROOT_DIR/sdk/typescript/README.md" "$STAGE_DIR/sdk/typescript/"
+cp "$ROOT_DIR/scripts/verify-proofs.sh" "$ROOT_DIR/scripts/install-git-hook.sh" "$STAGE_DIR/scripts/"
 
 (cd "$DIST_DIR" && tar -czf "$ARCHIVE" "$PKG_NAME")
 rm -rf "$STAGE_DIR"

@@ -1,0 +1,49 @@
+# Reusable CI Template: Verify LeanAgentGuard Proofs & Commit Compliance Trailers
+#
+# Copy into your repository's `.github/workflows/lean-agent-guard.yml` to enforce two gates on every PR:
+# 1. Zero `sorryAx` Lean 4 formal proof & policy static audit (`check-protocol` / `verify-proofs.sh`).
+# 2. Cryptographic verification that commit/PR `LeanAgentGuard-Chain-Head` trailers match an
+#    attached Lean-4 replayed protocol trace artifact (fail-closed on tampering).
+
+name: LeanAgentGuard Compliance Gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  verify-protocol-rules:
+    name: Static Lean 4 Protocol Audit & Policy Regression Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install LeanAgentGuard release binaries
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/elloray/AgentCode/main/scripts/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Static Lean 4 protocol audit & live counterexample preview
+        run: |
+          agent-guard-proxy check-protocol --workspace .
+          agent-guard-proxy preview-protocol --workspace .
+
+      - name: Monotonic policy-diff check (prevent rule weakening in PRs)
+        if: github.event_name == 'pull_request'
+        run: |
+          if git show "origin/${{ github.base_ref }}:AGENTS.md" > /tmp/base-AGENTS.md 2>/dev/null; then
+            agent-guard-proxy policy-diff --workspace . --base /tmp/base-AGENTS.md --head AGENTS.md
+          fi
+
+      - name: Verify commit LeanAgentGuard trailer (when protocol log artifact is committed/provided)
+        run: |
+          if [[ -f ".agent-guard/session.jsonl" ]]; then
+            MSG="$(git log -1 --format=%B)"
+            agent-guard-proxy anchor-git --workspace . --audit-log ".agent-guard/session.jsonl" --verify-trailer "$MSG"
+          else
+            echo "No .agent-guard/session.jsonl artifact attached; skipping trailer replay."
+          fi

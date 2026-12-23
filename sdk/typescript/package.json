@@ -1,0 +1,35 @@
+{
+  "name": "lean-agent-guard",
+  "version": "1.5.0",
+  "description": "Zero-dependency TypeScript / Node.js SDK for LeanAgentGuard — mathematically verified Lean 4 runtime protocol guardrail for AI agents.",
+  "type": "module",
+  "main": "./lean_agent_guard.ts",
+  "types": "./lean_agent_guard.ts",
+  "exports": {
+    ".": "./lean_agent_guard.ts"
+  },
+  "files": [
+    "lean_agent_guard.ts",
+    "README.md",
+    "tsconfig.json"
+  ],
+  "scripts": {
+    "test": "node test.ts"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "ai-agents",
+    "guardrails",
+    "lean4",
+    "formal-verification",
+    "mcp",
+    "safety"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/elloray/AgentCode.git"
+  }
+}

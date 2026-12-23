@@ -7,7 +7,7 @@
  * sub-millisecond formally verified Pre-Check / Post-Commit / Concurrent-Reservation enforcement.
  */
 
-import { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as path from "node:path";
 import * as readline from "node:readline";
