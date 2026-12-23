@@ -463,6 +463,8 @@ pub fn draft_policy_from_nl(text: &str, workspace: &Path) -> DraftResult {
     let mut want_db_readonly = false;
     let mut want_minimal = false;
     let mut want_finance_plugin = false;
+    let mut want_research_micro = false;
+    let mut want_read_before_overwrite = false;
 
     let mut require_read_before_write: Option<bool> = None;
     let mut require_tests_before_push: Option<bool> = None;
@@ -535,6 +537,34 @@ pub fn draft_policy_from_nl(text: &str, workspace: &Path) -> DraftResult {
         ],
     ) {
         want_finance_plugin = true;
+    }
+    if contains_any(
+        &full_lower,
+        &[
+            "联网调研",
+            "调研模式",
+            "研究模式",
+            "纯插件",
+            "微内核",
+            "research agent",
+            "microkernel",
+        ],
+    ) {
+        want_research_micro = true;
+    }
+    if contains_any(
+        &full_lower,
+        &[
+            "新建文件不拦",
+            "允许新建文件",
+            "只防覆写",
+            "先读后覆写",
+            "read-before-overwrite",
+            "read before overwrite",
+            "allow creating new files",
+        ],
+    ) {
+        want_read_before_overwrite = true;
     }
 
     // Per-clause fine-grained rule extraction
@@ -1090,81 +1120,135 @@ pub fn draft_policy_from_nl(text: &str, workspace: &Path) -> DraftResult {
         }
     }
 
-    // Choose optimal Layer-1 official preset(s) respecting Lean 4 monotonic hardening lattice!
-    // Official presets all cap maxSteps <= 100 (and ops/high-assurance <= 30).
+    let mut use_plugins: Vec<String> = Vec::new();
     let mut extends: Vec<String> = Vec::new();
-    let exceeds_preset_steps = max_steps.map(|n| n > 100).unwrap_or(false);
-    let exceeds_coding_file_caps = max_modified_files.map(|n| n > 25).unwrap_or(false)
-        || max_consecutive_same_file_writes
-            .map(|n| n > 6)
-            .unwrap_or(false);
-    let exceeds_ops_caps = max_steps.map(|n| n > 30).unwrap_or(false)
-        || max_modified_files.map(|n| n > 5).unwrap_or(false)
-        || max_consecutive_same_file_writes
-            .map(|n| n > 3)
-            .unwrap_or(false);
 
-    if exceeds_preset_steps {
-        notes.push(
-            "Using standalone policy mode (inherit_defaults) without preset 'extends:' because \
-             requested max_steps exceeds official preset cap (100); all Lean 4 core invariants remain enforced."
-                .to_string(),
-        );
-        if want_db_readonly && seen_rule_ids.insert("db-readonly-deny-mutations".to_string()) {
-            custom_rules.push(DraftRule {
-                id: "db-readonly-deny-mutations".to_string(),
-                action: "sql_query".to_string(),
-                predicate_key: "sql_destructive".to_string(),
-                predicate_val: "true".to_string(),
-                effect: "deny".to_string(),
-                message: "Database is in strict read-only mode: all mutating/DDL SQL statements are forbidden.".to_string(),
-                hint: "Run a read-only SELECT query instead.".to_string(),
-            });
-            explanations.push(DraftExplanation {
-                intent: "Strict read-only database protection".to_string(),
-                rule: "rules[db-readonly-deny-mutations]: deny sql_query where sql_destructive=true".to_string(),
-                theorem: "custom_deny_rule_enforced".to_string(),
-            });
+    if want_research_micro || want_read_before_overwrite {
+        // Pure Zero-Opinion Microkernel Mode (`use:`): assemble ONLY the requested atomic plugins!
+        push_unique(&mut use_plugins, "guard/fail-closed-unknown".to_string());
+        if !want_research_micro {
+            push_unique(&mut use_plugins, "guard/workspace-sandbox".to_string());
+            push_unique(&mut use_plugins, "guard/protect-paths".to_string());
+            push_unique(&mut use_plugins, "net/secret-taint".to_string());
+            push_unique(&mut use_plugins, "coding/read-before-overwrite".to_string());
+            push_unique(&mut use_plugins, "coding/test-before-push".to_string());
+            push_unique(&mut use_plugins, "coding/force-push-approval".to_string());
+            push_unique(&mut use_plugins, "guard/delete-approval".to_string());
+        } else {
+            if !protect_paths.is_empty() {
+                push_unique(&mut use_plugins, "guard/protect-paths".to_string());
+            }
+            if want_read_before_overwrite {
+                push_unique(&mut use_plugins, "coding/read-before-overwrite".to_string());
+            } else if require_read_before_write == Some(true) {
+                push_unique(&mut use_plugins, "coding/read-before-write".to_string());
+            }
+            if require_tests_before_push == Some(true) {
+                push_unique(&mut use_plugins, "coding/test-before-push".to_string());
+            }
         }
-    } else if want_ops_strict && !exceeds_ops_caps {
-        extends.push("ops/high-assurance@v1".to_string());
+        if !allowed_hosts.is_empty() || want_research_micro {
+            push_unique(&mut use_plugins, "net/host-allowlist".to_string());
+        }
+        if want_db_readonly {
+            push_unique(&mut use_plugins, "db/readonly".to_string());
+        }
+        if initial_phase.is_some() {
+            push_unique(&mut use_plugins, "flow/phase-gate".to_string());
+        }
+        if !lock_scopes.is_empty() {
+            push_unique(&mut use_plugins, "flow/scope-lock".to_string());
+        }
+        if max_modified_files.is_some() {
+            push_unique(&mut use_plugins, "flow/blast-radius".to_string());
+        }
+        if max_consecutive_same_file_writes.is_some() {
+            push_unique(&mut use_plugins, "flow/anti-loop".to_string());
+        }
+        push_unique(&mut use_plugins, "guard/step-budget".to_string());
         explanations.insert(
             0,
             DraftExplanation {
-                intent: "High-assurance operations baseline".to_string(),
-                rule: "extends: [ops/high-assurance@v1]".to_string(),
-                theorem: "preset_ops_high_assurance_caps_steps + preset_ops_high_assurance_requires_write_approval".to_string(),
+                intent: "Zero-opinion composable microkernel plugins (`use:`)".to_string(),
+                rule: format!("use: [{}]", use_plugins.join(", ")),
+                theorem: "microTrace_projects_to_slot + composedTrace_lifts_slot_trace".to_string(),
             },
         );
-    } else if want_minimal || exceeds_coding_file_caps {
-        extends.push("core/sandbox@v1".to_string());
-        extends.push("core/anti-exfiltration@v1".to_string());
-        if exceeds_coding_file_caps {
+    } else {
+        // Choose optimal Layer-1 official preset(s) respecting Lean 4 monotonic hardening lattice!
+        let exceeds_preset_steps = max_steps.map(|n| n > 100).unwrap_or(false);
+        let exceeds_coding_file_caps = max_modified_files.map(|n| n > 25).unwrap_or(false)
+            || max_consecutive_same_file_writes
+                .map(|n| n > 6)
+                .unwrap_or(false);
+        let exceeds_ops_caps = max_steps.map(|n| n > 30).unwrap_or(false)
+            || max_modified_files.map(|n| n > 5).unwrap_or(false)
+            || max_consecutive_same_file_writes
+                .map(|n| n > 3)
+                .unwrap_or(false);
+
+        if exceeds_preset_steps {
             notes.push(
-                "Selected core/sandbox@v1 + core/anti-exfiltration@v1 instead of coding/strict@v1 \
-                 because your requested file/loop cap exceeds coding/strict defaults (25 files / 6 streak)."
+                "Using standalone policy mode (inherit_defaults) without preset 'extends:' because \
+                 requested max_steps exceeds official preset cap (100); all Lean 4 core invariants remain enforced."
                     .to_string(),
             );
+            if want_db_readonly && seen_rule_ids.insert("db-readonly-deny-mutations".to_string()) {
+                custom_rules.push(DraftRule {
+                    id: "db-readonly-deny-mutations".to_string(),
+                    action: "sql_query".to_string(),
+                    predicate_key: "sql_destructive".to_string(),
+                    predicate_val: "true".to_string(),
+                    effect: "deny".to_string(),
+                    message: "Database is in strict read-only mode: all mutating/DDL SQL statements are forbidden.".to_string(),
+                    hint: "Run a read-only SELECT query instead.".to_string(),
+                });
+                explanations.push(DraftExplanation {
+                    intent: "Strict read-only database protection".to_string(),
+                    rule: "rules[db-readonly-deny-mutations]: deny sql_query where sql_destructive=true".to_string(),
+                    theorem: "custom_deny_rule_enforced".to_string(),
+                });
+            }
+        } else if want_ops_strict && !exceeds_ops_caps {
+            extends.push("ops/high-assurance@v1".to_string());
+            explanations.insert(
+                0,
+                DraftExplanation {
+                    intent: "High-assurance operations baseline".to_string(),
+                    rule: "extends: [ops/high-assurance@v1]".to_string(),
+                    theorem: "preset_ops_high_assurance_caps_steps + preset_ops_high_assurance_requires_write_approval".to_string(),
+                },
+            );
+        } else if want_minimal || exceeds_coding_file_caps {
+            extends.push("core/sandbox@v1".to_string());
+            extends.push("core/anti-exfiltration@v1".to_string());
+            if exceeds_coding_file_caps {
+                notes.push(
+                    "Selected core/sandbox@v1 + core/anti-exfiltration@v1 instead of coding/strict@v1 \
+                     because your requested file/loop cap exceeds coding/strict defaults (25 files / 6 streak)."
+                        .to_string(),
+                );
+            }
+        } else {
+            extends.push("coding/strict@v1".to_string());
+            explanations.insert(
+                0,
+                DraftExplanation {
+                    intent: "Verified coding safety baseline (default)".to_string(),
+                    rule: "extends: [coding/strict@v1]".to_string(),
+                    theorem: "preset_coding_strict_properties".to_string(),
+                },
+            );
         }
-    } else {
-        extends.push("coding/strict@v1".to_string());
-        explanations.insert(
-            0,
-            DraftExplanation {
-                intent: "Verified coding safety baseline (default)".to_string(),
-                rule: "extends: [coding/strict@v1]".to_string(),
-                theorem: "preset_coding_strict_properties".to_string(),
-            },
-        );
-    }
 
-    if want_db_readonly && !exceeds_preset_steps {
-        push_unique(&mut extends, "db/readonly@v1".to_string());
-        explanations.push(DraftExplanation {
-            intent: "Strict read-only database protection".to_string(),
-            rule: "extends: [db/readonly@v1]".to_string(),
-            theorem: "preset_db_readonly_blocks_all_destructive_sql".to_string(),
-        });
+        if want_db_readonly && !exceeds_preset_steps {
+            push_unique(&mut extends, "db/readonly@v1".to_string());
+            explanations.push(DraftExplanation {
+                intent: "Strict read-only database protection".to_string(),
+                rule: "extends: [db/readonly@v1]".to_string(),
+                theorem: "preset_db_readonly_blocks_all_destructive_sql".to_string(),
+            });
+        }
     }
 
     let mut plugins: Vec<String> = Vec::new();
@@ -1177,8 +1261,8 @@ pub fn draft_policy_from_nl(text: &str, workspace: &Path) -> DraftResult {
         });
     }
 
-    // If user didn't specify any protect_paths, offer workspace-detected defaults only when empty
-    if protect_paths.is_empty() {
+    // If user didn't specify any protect_paths (and isn't in pure research mode), auto-detect workspace defaults
+    if protect_paths.is_empty() && !want_research_micro {
         let detected = detect_workspace_protect_paths(workspace);
         if !detected.is_empty() {
             notes.push(format!(
@@ -1195,6 +1279,12 @@ pub fn draft_policy_from_nl(text: &str, workspace: &Path) -> DraftResult {
     let mut lines: Vec<String> = Vec::new();
     lines.push("```agent-guard".to_string());
 
+    if !use_plugins.is_empty() {
+        lines.push("use:".to_string());
+        for p in &use_plugins {
+            lines.push(format!("  - {p}"));
+        }
+    }
     if !extends.is_empty() {
         lines.push("extends:".to_string());
         for p in &extends {
@@ -1530,5 +1620,22 @@ mod tests {
         let d2 = draft_policy_from_nl(p2, Path::new("/tmp"));
         assert!(d2.guard_block.contains("core/sandbox@v1"));
         assert!(!d2.guard_block.contains("coding/strict@v1"));
+    }
+
+    #[test]
+    fn test_pure_microkernel_research_agent_draft() {
+        let prompt = "联网调研模式，只允许访问 docs.rs 和 api.github.com，数据库只读，最多 60 步";
+        let draft = draft_policy_from_nl(prompt, Path::new("/tmp"));
+        assert!(draft.guard_block.contains("use:"));
+        assert!(draft.guard_block.contains("net/host-allowlist"));
+        assert!(draft.guard_block.contains("db/readonly"));
+        assert!(draft.guard_block.contains("guard/step-budget"));
+        assert!(!draft.guard_block.contains("net/secret-taint"));
+        assert!(!draft.guard_block.contains("coding/test-before-push"));
+
+        let compiled =
+            compile_agents_md_str(&draft.markdown, Path::new("/tmp"), None, true).unwrap();
+        assert!(!compiled.policy.use_plugins.is_empty());
+        assert_eq!(compiled.policy.max_steps, Some(60));
     }
 }

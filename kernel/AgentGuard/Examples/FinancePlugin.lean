@@ -16,7 +16,7 @@ def dualControlTag : String := "finance:dual-control"
 
 def financeCheck (_pol : Policy) (s : GuardState) (a : AgentAction) : Option Violation :=
   match a with
-  | .fsWrite path | .fsDelete path =>
+  | .fsWrite path | .fsCreate path | .fsDelete path =>
     if isLedgerPath path && !s.approvals.contains dualControlTag then
       some {
         code := "financePluginLedgerProtected"

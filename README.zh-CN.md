@@ -2,9 +2,9 @@
 
 # LeanAgentGuard
 
-**面向 AI Agent 的形式化验证运行时防火墙 —— 将 `AGENTS.md` 从脆弱的软提示词编译为经数学证明、Fail-Closed 强制执行的运行时契约。**
+**面向 AI Agent 的零业务公理形式化微内核与可组合插件防火墙 —— 无强制预设规则，按需勾选带 Lean 4 数学证明的原子插件或自定义规则，组合后全部安全定理自动同时成立。**
 
-Lean 4 策略内核 (`agent-guard-kernel`) · 统一 Unix Socket 栅栏守护进程与 Safe-Exec (`agent-guard-proxy`) · Claude Code Hooks & MCP 透明代理
+Lean 4 零假设微内核 (`agent-guard-kernel`) · 17 个原子带证明插件 · 多会话统一 Unix Socket 栅栏 (`agent-guard-proxy`)
 
 [English](README.md) · **简体中文**
 
@@ -12,9 +12,9 @@ Lean 4 策略内核 (`agent-guard-kernel`) · 统一 Unix Socket 栅栏守护进
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563eb.svg" alt="License: MIT" height="20" /></a>
   <a href="kernel/lean-toolchain"><img src="https://img.shields.io/badge/Lean%204-v4.37.1-7c3aed.svg" alt="Lean 4 v4.37.1" height="20" /></a>
   <a href="proxy/Cargo.toml"><img src="https://img.shields.io/badge/Rust-Edition%202024-ea580c.svg" alt="Rust Edition 2024" height="20" /></a>
-  <a href="#形式化安全保证与实测"><img src="https://img.shields.io/badge/Proofs-64%20%E6%9D%A1%E5%AE%9A%E7%90%86%20%7C%200%20sorry-16a34a.svg" alt="64 条定理, 0 sorry" height="20" /></a>
+  <a href="#形式化安全保证与实测"><img src="https://img.shields.io/badge/Proofs-90%20%E6%9D%A1%E5%AE%9A%E7%90%86%20%7C%200%20sorry-16a34a.svg" alt="90 条定理, 0 sorry" height="20" /></a>
   <a href="#性能与核验实测"><img src="https://img.shields.io/badge/%E5%88%A4%E5%AE%9A%E5%BB%B6%E8%BF%9F-15--76%20%C2%B5s-0891b2.svg" alt="判定延迟: 15-76 us" height="20" /></a>
-  <a href="#运行时栅栏接入"><img src="https://img.shields.io/badge/Fence-Claude%20Hooks%20%2B%20MCP-4f46e5.svg" alt="Claude Hooks + MCP" height="20" /></a>
+  <a href="#运行时栅栏接入"><img src="https://img.shields.io/badge/Fence-Claude%20%2B%20Cursor%20%2B%20MCP-4f46e5.svg" alt="Claude + Cursor + MCP" height="20" /></a>
 </p>
 
 [为什么选 LeanAgentGuard](#为什么选-leanagentguard) · [形式化保证](#形式化安全保证与实测) · [三层规则体系](#三层规则体系) · [快速开始](#快速开始) · [使用手册](docs/manual.zh-CN.md) · [系统架构](#系统架构)
@@ -29,10 +29,10 @@ Lean 4 策略内核 (`agent-guard-kernel`) · 统一 Unix Socket 栅栏守护进
 
 **LeanAgentGuard** 将 `AGENTS.md` 策略契约编译为**原生编译的 Lean 4 状态转移内核**，外层包裹薄型、Fail-Closed 的 **Rust MCP stdio 透明代理** —— 在**几十微秒内**强制执行经数学证明的单步与多步安全不变量。
 
-- **证明与运行时零鸿沟** —— 线上运行的原生 `agent-guard-kernel` 二进制文件，直接由经过 **64 条 Lean 4 机器检查定理（0 `sorry`）**证明的 `step` / `stepWithPlugins` 函数编译而来。
-- **超长流程多步时序与污点安全** —— 在 `ValidTrace` 归纳轨迹模型上证明了 **8 条超长流程硬定理**：读密钥后永久网络隔离、先读后写前序约束、写后重置测试门禁、不可伪造的阶段相位门（`explore`/`implement`/`verify`/`release`）、任务作用域锁（`lock_scope`）、累计爆炸半径上限（`max_modified_files`）与同文件防死循环熔断（`max_consecutive_same_file_writes`）。
+- **零业务公理微内核（Zero-Opinion Microkernel）** —— [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean) 中**不硬编码任何一条业务规则**，全部能力拆分为 **17 个状态完全隔离的原子插件**，通过 `use:` 自由拼接：联网调研 Agent 可以只选 `[net/host-allowlist, db/readonly, guard/step-budget]` 做到零 Coding 误拦；Coding Agent 可以选用不拦新建文件的 `coding/read-before-overwrite` + 超长流程插件。
+- **零公理核心组合元定理** —— 全部 **90 条 Lean 4 机器检查定理（0 `sorry`）**中，微内核 3 条主组合定理（`microStep_veto_enforced`、`microStep_projects_slot`、`microTrace_projects_to_slot`）更是**零公理依赖**（纯构造类型论证明）—— 证明了任意插件组合都会自动继承每个被选插件的多步轨迹安全定理，绝不互相干扰。
+- **超长流程硬刹车 + 人类检查点（Human Checkpoints）** —— 在强制执行阶段相位门、目录作用域锁、爆炸半径、防死循环熔断与读密隔离的同时，配套带审计的受控检查点命令（`continue-loop`、`extend-files`、`declassify`），让栅栏成为“安全刹车”而非死胡同。
 - **自然语言自动形式化 + Lean 4 自动自检** —— 直接用中英文大白话运行 `agent-guard-proxy draft "..."`，自动解析生成标准 ```` ```agent-guard ```` 规则、输出「意图 → 规则 → Lean 4 定理」对照表，并自动送进编译好的 Lean 4 内核跑通语法与静态审计自检后再落地。
-- **三层规则体系与单调收紧** —— 开箱即用官方认证规则集（`extends:`）、在 `AGENTS.md` 中免 Lean 代码撰写声明式自定义规则（`rules:`），或扩展编译级 Lean 4 领域插件（`plugins:`）—— 经 **Deny-Override 元定理**证明绝不削弱官方安全底线。
 - **Fail-Closed Rust 信任根（TCB）边界** —— 即便目标文件尚未创建也通过 OS `realpath` 消解软链逃逸、消除 `..`、拦截 URL userinfo 欺骗（`https://allowed.com@evil.com`）、剥离 SQL 注释并识别多语句 SQL、自动防自篡改 `AGENTS.md`，且对未识别工具默认拒绝。
 - **证明驱动自修复（Proof-Guided Repair）** —— 拦截 MCP 工具调用时返回结构化 `isError: true` 响应，精确告知违背的 Lean 定理名、错误码、所需审批令牌与修复建议，引导 Agent 自我修正而非盲目重试。
 
@@ -48,9 +48,19 @@ Lean 4 策略内核 (`agent-guard-kernel`) · 统一 Unix Socket 栅栏守护进
 
 ## 形式化安全保证与实测
 
-位于 [`Theorems.lean`](kernel/AgentGuard/Theorems.lean)、[`Plugin.lean`](kernel/AgentGuard/Plugin.lean) 与 [`FinancePlugin.lean`](kernel/AgentGuard/Examples/FinancePlugin.lean) 的全部 **64 条定理** 均通过 Lean 4（`v4.37.1`）内核检查，**零 `sorryAx`**（仅依赖 Lean 标准公理 `[propext, Classical.choice, Quot.sound]`）。
+位于 [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean)、[`AtomicPlugins.lean`](kernel/AgentGuard/AtomicPlugins.lean)、[`Theorems.lean`](kernel/AgentGuard/Theorems.lean)、[`Plugin.lean`](kernel/AgentGuard/Plugin.lean) 与 [`FinancePlugin.lean`](kernel/AgentGuard/Examples/FinancePlugin.lean) 的全部 **90 条定理** 均通过 Lean 4（`v4.37.1`）内核检查，**零 `sorryAx`**（微内核 3 条主组合定理甚至**零公理依赖**）。
 
-### 超长流程多步归纳轨迹定理（`ValidTrace`）
+### 零业务公理微内核主元定理
+
+| 定理名称 | 公理依赖 | 数学保证 | 源码 |
+| :--- | :--- | :--- | :--- |
+| `microStep_veto_enforced` | **无（0 公理）** | 只要任意一个已启用的原子插件拒绝动作 `a`，整个组合微内核必拒绝 `a`。 | [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean) |
+| `microStep_projects_slot` | **无（0 公理）** | 每次放行中，每个插件槽位 `i` 仅按自身私有 `stepSlice` 演进（跨插件状态绝对零干扰）。 | [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean) |
+| `microTrace_projects_to_slot` | **无（0 公理）** | **多步轨迹自动提升主定理**：任意插件列表 `[P₁, ..., Pₖ]` 的合法 `MicroTrace` 自动投影为每个槽位 `i` 独立的 `GuardTrace Pᵢ` —— 任何插件只需单独证明一次，任意组合自动全部成立！ | [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean) |
+| `composedTrace_lifts_slot_trace` | 标准公理 | 完整运行时（微内核插件 + 声明式 `rules:` + 第 3 层编译插件）同样自动保持每个原子插件的多步轨迹定理。 | [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean) |
+| `research_agent_composition_theorem` & `research_agent_allows_http_after_secret_read` | 标准公理 | 仅组合 `[net/host-allowlist, db/readonly, guard/step-budget]` 时，3 条所选定理同时严格成立，同时数学证明读 `.env` 后仍可 `GET docs.rs`（彻底无强制基础公理！）。 | [`AtomicPlugins.lean`](kernel/AgentGuard/AtomicPlugins.lean) |
+
+### 超长流程多步归纳轨迹定理（`ValidTrace` / `GuardTrace`）
 
 以下 **8 条皇冠定理** 对**任意有限长度的合法 Agent 动作序列**（无论 50 步、500 步还是 5000 步）均严格成立，且在叠加任意第 2 层自定义规则和第 3 层插件后依然自动保持：
 
@@ -80,9 +90,10 @@ Lean 4 策略内核 (`agent-guard-kernel`) · 统一 Unix Socket 栅栏守护进
 
 | 核验项 | 结果 | 说明 |
 | :--- | :--- | :--- |
-| **Lean 4 内核构建与证明检查** | **31 / 31 目标通过** | 零错误、零警告、**64 条定理、0 `sorryAx`** |
-| **Rust Safe-Exec / 自然语言生成 / 编译器单测** | **24 / 24 单元测试通过** | 覆盖 `--no-verify`、`rg`/`sed`/`find`、`safe_commands`、长流程配置、中英文 `draft`、`setup-cursor`、NIST SHA-256 |
-| **根目录 `AGENTS.md` 端到端测试（`demo`）** | **19 / 19 断言通过** | 单次端到端判定耗时 **15–76 µs**（规范化 + IPC + Lean `step`） |
+| **Lean 4 微内核构建与证明检查** | **37 / 37 目标通过** | 零错误、零警告、**90 条定理、0 `sorryAx`**（3 条核心组合定理 **0 公理依赖**） |
+| **Rust Safe-Exec / 自然语言生成 / 编译器单测** | **25 / 25 单元测试通过** | 覆盖 `--no-verify`、`rg`/`sed`/`find`、`safe_commands`、纯 `use:` 微内核、`setup-cursor`、NIST SHA-256 |
+| **零假设微内核端到端（`demo-microkernel`）** | **13 / 13 断言通过** | 验证零强制公理调研 Agent + `coding/read-before-overwrite` 新建放行 + 人工检查点（`continue-loop`/`extend-files`/`declassify`）+ Lean 重放 |
+| **根目录 `AGENTS.md` 端到端测试（`demo`）** | **19 / 19 断言通过** | 在微内核上单次端到端判定耗时 **15–76 µs** |
 | **三层规则端到端测试（`demo-layers`）** | **10 / 10 断言通过** | 验证官方规则集防削弱、`db/readonly`、自定义规则、防重放与 `finance` 插件 |
 | **实时 Unix Socket 栅栏测试（`demo-fence`）** | **15 / 15 断言通过** | 验证跨通道 `Bash cat .env` → MCP `http_fetch` 污点拦死、按 `session_id` 多会话隔离 + SHA-256 与 Lean 重放校验 |
 | **超长流程时序栅栏测试（`demo-long-horizon`）** | **15 / 15 断言通过** | 验证 `explore`→`implement`→`verify`→`release` 相位门、`lock-scope`、`rg` 与 `safe_commands`、防死循环、爆炸半径 + 26 条 Lean 重放 |
@@ -248,6 +259,12 @@ agent-guard-proxy syntax
 ### 4. 运行端到端对抗验证 Demo
 
 ```sh
+# 零业务公理微内核验证（调研 Agent + coding/read-before-overwrite + 人工检查点 + Lean 重放）
+./proxy/target/release/agent-guard-proxy demo-microkernel
+
+# 查看全部 17 个原子微内核插件与各自对应的 Lean 4 定理
+./proxy/target/release/agent-guard-proxy list-plugins
+
 # 超长流程时序栅栏验证（explore->implement->verify->release 相位门 + lock-scope + 防死循环 + 爆炸半径 + Lean 重放）
 ./proxy/target/release/agent-guard-proxy demo-long-horizon
 
@@ -333,7 +350,7 @@ flowchart LR
     MCP["MCP stdio 透明代理"] -->|"Unix Socket"| Daemon
     Host["操作员 / 可信宿主 CLI<br/>(phase / lock-scope / run-test / approve)"] -.->|"带外 HostEvent"| Daemon
     Contract["AGENTS.md 策略契约"] -->|"Fail-Closed 编译器"| Daemon
-    Daemon -->|"强类型动作 (NDJSON IPC)"| Kernel["Lean 4 原生编译策略内核<br/>(64 条定理, 0 sorry)"]
+    Daemon -->|"强类型动作 (NDJSON IPC)"| Kernel["Lean 4 零业务公理微内核<br/>(90 条定理, 0 sorry, 17 原子插件)"]
     Kernel -->|"Allow / Deny + 修复建议"| Daemon
     Daemon --> Audit["SHA-256 哈希链审计日志<br/>(verify-audit Lean 重放校验)"]
 ```
@@ -350,17 +367,20 @@ flowchart LR
 AgentCode/
 ├── AGENTS.md                         # 本仓库自举的形式化执行契约
 ├── examples/
-│   └── AGENTS.custom.md              # 完整三层示例（extends + rules + plugins）
+│   ├── AGENTS.custom.md              # 完整三层示例（extends + rules + plugins）
+│   └── AGENTS.research.md            # 纯微内核调研 Agent 示例（use:，零强制基础公理）
 ├── kernel/                           # Lean 4 形式化策略内核（Lake 5.0 / Lean v4.37.1）
 │   ├── AgentGuard/
-│   │   ├── Types.lean                # CanonPath、AgentAction、HostEvent、CustomRule、Policy、GuardState
-│   │   ├── Semantics.lean            # baseStep、evalCustomRules、step、auditPolicy
-│   │   ├── Presets.lean              # 第 1 层官方认证规则集与单调合并
+│   │   ├── Types.lean                # CanonPath、AgentAction（含 fsCreate）、HostEvent、Policy、GuardState
+│   │   ├── Microkernel.lean          # 零业务公理状态隔离微内核 + 0 公理多步轨迹提升主定理
+│   │   ├── AtomicPlugins.lean        # 17 个原子带证明插件、独立定理与零假设组合推论
+│   │   ├── Semantics.lean            # 兼容层 baseStep、evalCustomRules、auditPolicy
+│   │   ├── Presets.lean              # 官方认证预设包与单调合并
 │   │   ├── Plugin.lean               # 第 3 层 GuardPlugin 接口与组合元定理
 │   │   ├── Examples/FinancePlugin.lean # 带独立领域定理的编译级金融示例插件
 │   │   ├── Theorems.lean             # 单步、元定理、规则集与 8 条超长流程 ValidTrace 归纳证明
-│   │   └── Codec.lean                # JSON 编解码与 Fail-Closed 规则集解析器
-│   └── Main.lean                     # 原生 NDJSON 内核守护进程（agent-guard-kernel）
+│   │   └── Codec.lean                # JSON 编解码与 Fail-Closed 插件/规则集解析器
+│   └── Main.lean                     # 原生 NDJSON 微内核守护进程（agent-guard-kernel）
 ├── proxy/                            # Rust 运行时栅栏守护进程、Hooks、MCP 代理与编译器（edition 2024）
 │   └── src/
 │       ├── agents_md.rs              # Fail-Closed AGENTS.md 解析器与冲突检测器

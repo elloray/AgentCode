@@ -96,6 +96,11 @@ agent-guard-proxy phase release
 
 # 切换到下一个任务时解除目录锁
 agent-guard-proxy unlock-scope
+
+# 人工检查点（复核 diff / 日志后安全续跑，不必重启或清空整场状态）
+agent-guard-proxy continue-loop       # 复核后重置防死循环连写计数
+agent-guard-proxy extend-files 5      # 复核后临时扩容爆炸半径 +5 个文件
+agent-guard-proxy declassify          # 确认无敏感泄露后单独清除污点，保留其余会话历史
 ```
 
 ### 5. 查看当前状态 / 离线复核审计日志
@@ -229,7 +234,9 @@ rules:
 
 | 字段名 | 类型 | 是否必填 | 含义说明 | 示例 |
 | :--- | :--- | :---: | :--- | :--- |
-| `extends` | 列表 | 可选 *(推荐)* | 继承官方认证规则集（多套会单调取严，**不能被下方配置削弱**） | `extends: [coding/strict@v1]` |
+| `use` | 列表 | 可选 *(纯微内核模式)* | 零强制基础公理，只按需启用指定原子插件（运行 `list-plugins` 查看全部 17 个） | `use: [net/host-allowlist, db/readonly, guard/step-budget]` |
+| `extends` | 列表 | 可选 | 继承官方认证预设包（多套会单调取严，**不能被下方配置削弱**） | `extends: [coding/strict@v1]` |
+| `test_exempt_extensions` | 列表 | 可选 | 不触发 `testsPassed` 重置的文档后缀列表 | `test_exempt_extensions: [.md, .txt]` |
 | `protect_paths` | 列表 | 可选 | 工作区内禁止写/删的路径（支持目录或单文件，允许读） | `protect_paths: [migrations, Cargo.lock]` |
 | `secret_names` | 列表 | 可选 | 敏感文件名或目录名；读过即永久染污会话，封死一切外网 | `secret_names: [.env, id_rsa]` |
 | `protected_branches` | 列表 | 可选 | 受保护 Git 分支（配合 `require_tests_before_push` 生效） | `protected_branches: [main, master]` |
@@ -338,14 +345,18 @@ agent-guard-proxy setup-cursor [--workspace <DIR>] [--write]
 agent-guard-proxy doctor [--workspace <DIR>]
 agent-guard-proxy syntax
 
-# 策略检查与官方规则集查看
+# 策略检查与插件 / 预设查看
+agent-guard-proxy list-plugins
 agent-guard-proxy list-presets
 agent-guard-proxy check-policy [--workspace <DIR>] [--agents-md <FILE>]
 
-# 超长流程控制、多会话管理、日常运行与人工控制面
+# 超长流程控制、人工检查点、多会话管理、日常运行
 agent-guard-proxy phase [--workspace <DIR>] [--session <ID>] <unrestricted|explore|implement|verify|release>
 agent-guard-proxy lock-scope [--workspace <DIR>] [--session <ID>] <PATH...>
 agent-guard-proxy unlock-scope [--workspace <DIR>] [--session <ID>]
+agent-guard-proxy continue-loop [--workspace <DIR>] [--session <ID>]
+agent-guard-proxy extend-files [--workspace <DIR>] [--session <ID>] <EXTRA>
+agent-guard-proxy declassify [--workspace <DIR>] [--session <ID>]
 agent-guard-proxy sessions [--workspace <DIR>]
 agent-guard-proxy proxy [--workspace <DIR>] [--session <ID>] -- <MCP_SERVER_CMD...>
 agent-guard-proxy daemon <start|stop|status> [--workspace <DIR>]
@@ -354,5 +365,6 @@ agent-guard-proxy run-test [--workspace <DIR>] [--session <ID>] -- <TEST_CMD...>
 agent-guard-proxy approve [--workspace <DIR>] [--session <ID>] <APPROVAL_TAG>
 agent-guard-proxy reset [--workspace <DIR>] [--session <ID>] [--clear-audit]
 agent-guard-proxy verify-audit [--workspace <DIR>] [--session <ID>]
+agent-guard-proxy demo-microkernel [--workspace <DIR>]
 agent-guard-proxy demo-long-horizon [--workspace <DIR>]
 ```

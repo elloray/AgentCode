@@ -42,8 +42,10 @@ struct RawRuleDraft {
 struct RawBlockAccumulator {
     block_count: usize,
     extends: Vec<String>,
+    use_plugins: Vec<String>,
     plugins: Vec<String>,
     safe_commands: Vec<(usize, String)>,
+    test_exempt_exts: Vec<String>,
     protect_paths: Vec<(usize, String)>,
     lock_scopes: Vec<(usize, String)>,
     secret_names: Vec<String>,
@@ -138,7 +140,9 @@ pub fn compile_agents_md_str(
     }
 
     let extends = dedup_preserve(acc.extends);
+    let use_plugins = dedup_preserve(acc.use_plugins);
     let plugins = dedup_preserve(acc.plugins);
+    let test_exempt_exts = dedup_preserve(acc.test_exempt_exts);
 
     let mut policy = if !extends.is_empty() {
         // When extending official presets, leave unspecified scalars as `None` so the Lean 4
@@ -157,6 +161,50 @@ pub fn compile_agents_md_str(
             max_consecutive_same_file_writes: None,
             initial_phase: None,
             initial_locked_scopes: Vec::new(),
+            use_plugins,
+            test_exempt_exts,
+            custom_rules: Vec::new(),
+        }
+    } else if !use_plugins.is_empty() {
+        // Pure Zero-Opinion Microkernel Mode: ONLY activate explicitly requested atomic plugins!
+        // Populate ergonomic defaults ONLY for parameters of plugins the user actually chose.
+        let needs_secrets = use_plugins.iter().any(|p| {
+            matches!(
+                p.as_str(),
+                "net/secret-taint" | "bundle/coding-practical" | "bundle/coding-strict"
+            )
+        });
+        let needs_branches = use_plugins.iter().any(|p| {
+            matches!(
+                p.as_str(),
+                "coding/test-before-push" | "bundle/coding-practical" | "bundle/coding-strict"
+            )
+        });
+        let default_pol = PolicyConfig::default_for_workspace(workspace)?;
+        PolicyConfig {
+            workspace_root: default_pol.workspace_root,
+            extends: Vec::new(),
+            secret_names: if needs_secrets {
+                default_pol.secret_names
+            } else {
+                Vec::new()
+            },
+            protected_paths: Vec::new(),
+            protected_branches: if needs_branches {
+                default_pol.protected_branches
+            } else {
+                Vec::new()
+            },
+            allowed_hosts: Vec::new(),
+            require_tests_before_push: Some(needs_branches),
+            require_read_before_write: Some(false),
+            max_steps: Some(100),
+            max_modified_files: None,
+            max_consecutive_same_file_writes: None,
+            initial_phase: None,
+            initial_locked_scopes: Vec::new(),
+            use_plugins,
+            test_exempt_exts,
             custom_rules: Vec::new(),
         }
     } else {
@@ -165,7 +213,9 @@ pub fn compile_agents_md_str(
             None => true,
         };
         if inherit_defaults {
-            PolicyConfig::default_for_workspace(workspace)?
+            let mut p = PolicyConfig::default_for_workspace(workspace)?;
+            p.test_exempt_exts = test_exempt_exts;
+            p
         } else {
             PolicyConfig {
                 workspace_root: canonicalize_path(workspace, workspace)?,
@@ -181,15 +231,18 @@ pub fn compile_agents_md_str(
                 max_consecutive_same_file_writes: None,
                 initial_phase: None,
                 initial_locked_scopes: Vec::new(),
+                use_plugins: Vec::new(),
+                test_exempt_exts,
                 custom_rules: Vec::new(),
             }
         }
     };
 
     let use_extends = !policy.extends.is_empty();
+    let use_micro = !policy.use_plugins.is_empty();
     let inherit_defaults = match acc.scalars.get("inherit_defaults") {
         Some((ln, v)) => parse_bool(v, *ln, "inherit_defaults")?,
-        None => !use_extends,
+        None => !use_extends && !use_micro,
     };
 
     if acc.has_secret_names {
@@ -582,8 +635,10 @@ fn parse_block(body: &str, start_line: usize, acc: &mut RawBlockAccumulator) -> 
                 section = ParseSection::RulesList { when_indent: None };
             }
             "extends"
+            | "use"
             | "plugins"
             | "safe_commands"
+            | "test_exempt_extensions"
             | "protect_paths"
             | "lock_scope"
             | "secret_names"
@@ -634,10 +689,10 @@ fn parse_block(body: &str, start_line: usize, acc: &mut RawBlockAccumulator) -> 
             unknown => {
                 return Err(format!(
                     "line {line_no}: unknown AGENTS.md rule key '{unknown}' rejected (fail-closed). \
-                     Valid keys: extends, plugins, safe_commands, rules, protect_paths, lock_scope, secret_names, \
-                     protected_branches, allowed_hosts, require_tests_before_push, \
-                     require_read_before_write, max_steps, max_modified_files, \
-                     max_consecutive_same_file_writes, initial_phase, inherit_defaults"
+                     Valid keys: use, extends, plugins, safe_commands, test_exempt_extensions, rules, \
+                     protect_paths, lock_scope, secret_names, protected_branches, allowed_hosts, \
+                     require_tests_before_push, require_read_before_write, max_steps, \
+                     max_modified_files, max_consecutive_same_file_writes, initial_phase, inherit_defaults"
                 ));
             }
         }
@@ -737,8 +792,10 @@ fn push_list_item(
 ) -> Result<(), String> {
     match key {
         "extends" => acc.extends.push(item),
+        "use" => acc.use_plugins.push(item),
         "plugins" => acc.plugins.push(item),
         "safe_commands" => acc.safe_commands.push((line_no, item)),
+        "test_exempt_extensions" => acc.test_exempt_exts.push(item),
         "protect_paths" => acc.protect_paths.push((line_no, item)),
         "lock_scope" => acc.lock_scopes.push((line_no, item)),
         "secret_names" => acc.secret_names.push(item),

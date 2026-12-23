@@ -24,6 +24,7 @@ inductive WorkflowPhase where
 inductive AgentAction where
   | fsRead (path : CanonPath)
   | fsWrite (path : CanonPath)
+  | fsCreate (path : CanonPath)
   | fsDelete (path : CanonPath)
   | gitRead (repo : CanonPath) (op : String)
   | gitPush (repo : CanonPath) (branch : String) (force : Bool)
@@ -39,6 +40,9 @@ inductive HostEvent where
   | setPhase (phase : WorkflowPhase)
   | lockScope (scopes : List CanonPath)
   | unlockScope
+  | declassify
+  | resetWriteStreak
+  | extendBlastRadius (extra : Nat)
   deriving Repr, BEq, DecidableEq
 
 /-- Action kind matcher for Layer-2 declarative custom rules. -/
@@ -114,6 +118,11 @@ structure Policy where
   initialPhase : WorkflowPhase := .unrestricted
   /-- Initial locked scope prefixes (empty = entire workspace allowed). -/
   initialLockedScopes : List CanonPath := []
+  /-- Pure Microkernel Mode: explicit list of atomic plugin IDs to compose (ZERO hardcoded base axioms!).
+      When empty, legacy/preset fields are compiled into their canonical atomic plugin set. -/
+  usePlugins : List String := []
+  /-- Optional filename extensions (e.g. `[".md", ".txt"]`) whose writes do NOT invalidate `testsPassed`. -/
+  testExemptExts : List String := []
   customRules : List CustomRule := []
   deriving Repr, BEq
 

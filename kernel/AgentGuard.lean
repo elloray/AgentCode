@@ -4,4 +4,6 @@ import AgentGuard.Presets
 import AgentGuard.Plugin
 import AgentGuard.Examples.FinancePlugin
 import AgentGuard.Theorems
+import AgentGuard.Microkernel
+import AgentGuard.AtomicPlugins
 import AgentGuard.Codec

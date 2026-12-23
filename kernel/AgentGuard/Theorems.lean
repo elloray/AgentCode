@@ -404,6 +404,9 @@ theorem taint_monotone (pol : Policy) (s s' : GuardState) (a : AgentAction)
   | fsWrite path =>
     dsimp at hb; repeat (split at hb; · cases hb)
     cases hb; exact ht
+  | fsCreate path =>
+    dsimp at hb; repeat (split at hb; · cases hb)
+    cases hb; exact ht
   | fsDelete path =>
     dsimp at hb; repeat (split at hb; · cases hb)
     cases hb; exact ht
@@ -462,6 +465,9 @@ theorem readPaths_only_grow_via_fsRead (pol : Policy) (s s' : GuardState)
   | fsWrite path =>
     dsimp at hb; repeat (split at hb; · cases hb)
     cases hb; exact Or.inl hmem
+  | fsCreate path =>
+    dsimp at hb; repeat (split at hb; · cases hb)
+    cases hb; exact Or.inl hmem
   | fsDelete path =>
     dsimp at hb; repeat (split at hb; · cases hb)
     cases hb; exact Or.inl hmem
@@ -501,6 +507,9 @@ theorem base_agent_cannot_forge_approval (pol : Policy) (s sBase : GuardState) (
     dsimp at ha; split at ha; · cases ha
     cases ha; intro _ ht; exact ht
   | fsWrite path =>
+    dsimp at ha; repeat (split at ha; · cases ha)
+    cases ha; intro _ ht; exact ht
+  | fsCreate path =>
     dsimp at ha; repeat (split at ha; · cases ha)
     cases ha; intro _ ht; exact ht
   | fsDelete path =>
@@ -577,6 +586,9 @@ theorem agent_cannot_forge_test_pass (pol : Policy) (s s' : GuardState) (a : Age
   | fsWrite path =>
     dsimp at hb; repeat (split at hb; · cases hb)
     cases hb; rfl
+  | fsCreate path =>
+    dsimp at hb; repeat (split at hb; · cases hb)
+    cases hb; rfl
   | fsDelete path =>
     dsimp at hb; repeat (split at hb; · cases hb)
     cases hb; rfl
@@ -619,6 +631,9 @@ theorem step_preserves_budget (pol : Policy) (s s' : GuardState) (a : AgentActio
     dsimp at hb; split at hb; · cases hb
     cases hb; dsimp; omega
   | fsWrite path =>
+    dsimp at hb; repeat (split at hb; · cases hb)
+    cases hb; dsimp; omega
+  | fsCreate path =>
     dsimp at hb; repeat (split at hb; · cases hb)
     cases hb; dsimp; omega
   | fsDelete path =>
@@ -668,6 +683,9 @@ theorem agent_cannot_change_phase (pol : Policy) (s s' : GuardState) (a : AgentA
   | fsWrite path =>
     dsimp at hb; repeat (split at hb; · cases hb)
     cases hb; rfl
+  | fsCreate path =>
+    dsimp at hb; repeat (split at hb; · cases hb)
+    cases hb; rfl
   | fsDelete path =>
     dsimp at hb; repeat (split at hb; · cases hb)
     cases hb; rfl
@@ -709,6 +727,9 @@ theorem agent_cannot_widen_scope (pol : Policy) (s s' : GuardState) (a : AgentAc
     dsimp at hb; split at hb; · cases hb
     cases hb; rfl
   | fsWrite path =>
+    dsimp at hb; repeat (split at hb; · cases hb)
+    cases hb; rfl
+  | fsCreate path =>
     dsimp at hb; repeat (split at hb; · cases hb)
     cases hb; rfl
   | fsDelete path =>
@@ -843,6 +864,27 @@ theorem step_preserves_blast_radius (pol : Policy) (s s' : GuardState) (a : Agen
       omega
     · simp only [↓reduceIte]
       exact hinit
+  | fsCreate path =>
+    dsimp at hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    rename_i hnotOver
+    split at hb; · cases hb
+    cases hb
+    dsimp [recordModifiedFile]
+    cases hcont : s.modifiedFiles.contains path
+    · simp only [Bool.false_eq_true, ↓reduceIte, List.length_cons]
+      have hnotge : ¬(s.modifiedFiles.length ≥ pol.maxModifiedFiles) := fun hge => by
+        rw [hcont] at hnotOver
+        simp [hcap, hge] at hnotOver
+      omega
+    · simp only [↓reduceIte]
+      exact hinit
   | fsDelete path =>
     dsimp at hb
     split at hb; · cases hb
@@ -904,6 +946,26 @@ theorem step_preserves_write_loop_bound (pol : Policy) (s s' : GuardState) (a : 
     dsimp at hb; split at hb; · cases hb
     cases hb; exact hinit
   | fsWrite path =>
+    dsimp at hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    rename_i hnotLoop
+    cases hb
+    dsimp [nextWriteStreak]
+    cases hsame : (s.lastWrittenPath == some path)
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      omega
+    · simp only [↓reduceIte]
+      have hnotge : ¬(s.consecutiveSameFileWrites ≥ pol.maxConsecutiveSameFileWrites) := fun hge => by
+        simp [hcap, hsame, hge] at hnotLoop
+      omega
+  | fsCreate path =>
     dsimp at hb
     split at hb; · cases hb
     split at hb; · cases hb

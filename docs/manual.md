@@ -95,6 +95,11 @@ agent-guard-proxy phase release
 
 # Clear locked scope whenever moving to a new task
 agent-guard-proxy unlock-scope
+
+# Audited Human Checkpoints (resume cleanly after reviewing diff / logs!)
+agent-guard-proxy continue-loop       # Reset anti-loop consecutive rewrite streak
+agent-guard-proxy extend-files 5      # Raise blast-radius cap by +5 distinct files
+agent-guard-proxy declassify          # Clear secret taint without resetting the whole session
 ```
 
 ### 5. Inspecting State & Verifying Tamper-Evident Audit Logs
@@ -219,7 +224,9 @@ rules:
 
 | Key | Type | Required | Description | Example |
 | :--- | :--- | :---: | :--- | :--- |
-| `extends` | list | optional *(recommended)* | Official Lean-verified presets (monotonic; cannot be weakened) | `extends: [coding/strict@v1]` |
+| `use` | list | optional *(pure microkernel)* | Pick ONLY the atomic plugins you want (zero forced base axioms! Run `list-plugins`) | `use: [net/host-allowlist, db/readonly, guard/step-budget]` |
+| `extends` | list | optional | Official Lean-verified preset bundles (monotonic; cannot be weakened) | `extends: [coding/strict@v1]` |
+| `test_exempt_extensions` | list | optional | Filename extensions (e.g. `[.md, .txt]`) whose edits don't reset `testsPassed` | `test_exempt_extensions: [.md]` |
 | `protect_paths` | list | optional | Workspace paths forbidden for writes/deletes (reads allowed) | `protect_paths: [migrations, Cargo.lock]` |
 | `secret_names` | list | optional | Filenames/dirs that permanently taint the session on read | `secret_names: [.env, id_rsa]` |
 | `protected_branches` | list | optional | Branches gated by verified tests | `protected_branches: [main, master]` |

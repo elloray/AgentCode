@@ -123,6 +123,10 @@ impl KernelClient {
         self.send_raw(&json!({ "cmd": "listPresets" }))
     }
 
+    pub fn list_plugins(&mut self) -> Result<Value, String> {
+        self.send_raw(&json!({ "cmd": "listPlugins" }))
+    }
+
     pub fn compile_policy(
         &mut self,
         policy: &PolicyConfig,
@@ -201,6 +205,37 @@ impl KernelClient {
             "cmd": "hostEvent",
             "event": {
                 "kind": "unlockScope",
+            }
+        });
+        self.send_raw(&req)
+    }
+
+    pub fn declassify(&mut self) -> Result<Value, String> {
+        let req = json!({
+            "cmd": "hostEvent",
+            "event": {
+                "kind": "declassify",
+            }
+        });
+        self.send_raw(&req)
+    }
+
+    pub fn reset_write_streak(&mut self) -> Result<Value, String> {
+        let req = json!({
+            "cmd": "hostEvent",
+            "event": {
+                "kind": "resetWriteStreak",
+            }
+        });
+        self.send_raw(&req)
+    }
+
+    pub fn extend_blast_radius(&mut self, extra: u64) -> Result<Value, String> {
+        let req = json!({
+            "cmd": "hostEvent",
+            "event": {
+                "kind": "extendBlastRadius",
+                "extra": extra,
             }
         });
         self.send_raw(&req)

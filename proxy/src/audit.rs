@@ -23,6 +23,8 @@ pub struct AuditEntry {
     pub phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<Vec<String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_files: Option<u64>,
     pub decision: Option<String>,
     pub theorem: Option<String>,
     pub prev_hash: String,
@@ -86,7 +88,7 @@ impl AuditLogWriter {
         decision: Option<String>,
         theorem: Option<String>,
     ) -> Result<AuditEntry, String> {
-        self.append_full(channel, kind, action, approval_tag, None, None, decision, theorem)
+        self.append_full(channel, kind, action, approval_tag, None, None, None, decision, theorem)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -98,6 +100,7 @@ impl AuditLogWriter {
         approval_tag: Option<String>,
         phase: Option<String>,
         scopes: Option<Vec<Vec<String>>>,
+        extra_files: Option<u64>,
         decision: Option<String>,
         theorem: Option<String>,
     ) -> Result<AuditEntry, String> {
@@ -117,6 +120,7 @@ impl AuditLogWriter {
             approval_tag,
             phase,
             scopes,
+            extra_files,
             decision,
             theorem,
             prev_hash,
@@ -160,6 +164,7 @@ pub fn compute_entry_hash(entry: &AuditEntry) -> Result<String, String> {
         "approvalTag": entry.approval_tag,
         "phase": entry.phase,
         "scopes": entry.scopes,
+        "extraFiles": entry.extra_files,
         "decision": entry.decision,
         "theorem": entry.theorem,
         "prevHash": entry.prev_hash,
@@ -292,6 +297,21 @@ pub fn verify_audit_trace(
             }
             "unlockScope" => {
                 kernel.unlock_scope()?;
+                host_event_count += 1;
+            }
+            "declassify" => {
+                kernel.declassify()?;
+                host_event_count += 1;
+            }
+            "resetWriteStreak" => {
+                kernel.reset_write_streak()?;
+                host_event_count += 1;
+            }
+            "extendBlastRadius" => {
+                let extra = entry.extra_files.ok_or_else(|| {
+                    format!("line {line_no}: extendBlastRadius entry missing extraFiles")
+                })?;
+                kernel.extend_blast_radius(extra)?;
                 host_event_count += 1;
             }
             "reset" => {

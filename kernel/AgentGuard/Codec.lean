@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import AgentGuard.Types
 import AgentGuard.Presets
+import AgentGuard.AtomicPlugins
 
 namespace AgentGuard
 
@@ -92,7 +93,18 @@ def policyToJson (p : Policy) : Json :=
     ("maxConsecutiveSameFileWrites", toJson p.maxConsecutiveSameFileWrites),
     ("initialPhase", toJson (phaseToString p.initialPhase)),
     ("initialLockedScopes", toJson p.initialLockedScopes),
+    ("usePlugins", toJson p.usePlugins),
+    ("testExemptExts", toJson p.testExemptExts),
     ("customRules", Json.arr (p.customRules.map customRuleToJson).toArray)
+  ]
+
+def atomicPluginMetaToJson (m : AtomicPluginMeta) : Json :=
+  Json.mkObj [
+    ("id", toJson m.id),
+    ("category", toJson m.category),
+    ("sliceKind", toJson m.sliceKind),
+    ("summary", toJson m.summary),
+    ("theorems", toJson m.theorems)
   ]
 
 def presetMetaToJson (m : PresetMeta) : Json :=
@@ -240,8 +252,10 @@ def hardenPositiveCap (fieldName : String) (baseCap : Nat) (userOpt : Option Nat
 /-- Parses either a direct `Policy` JSON or a policy spec with `extends: [...]` official presets.
     Enforces strict monotonic hardening when extending official presets. -/
 def parseAndResolvePolicy (j : Json) : Except String Policy := do
-  let workspaceRoot ← parseStringList j "workspaceRoot"
+  let workspaceRoot ← parseStringListOpt j "workspaceRoot"
   let extendsList ← parseStringListOpt j "extends"
+  let usePlugins ← parseStringListOpt j "usePlugins"
+  let testExemptExts ← parseStringListOpt j "testExemptExts"
   let customRules ← parseCustomRulesOpt j "customRules"
   let initPhaseOpt ← parseOptStr j "initialPhase"
   let initialPhase ← match initPhaseOpt with
@@ -250,15 +264,13 @@ def parseAndResolvePolicy (j : Json) : Except String Policy := do
   let initialLockedScopes ← parsePathListOpt j "initialLockedScopes"
 
   if extendsList.isEmpty then
-    let secretNames ← parseStringList j "secretNames"
+    let secretNames ← parseStringListOpt j "secretNames"
     let protectedPaths ← parsePathListOpt j "protectedPaths"
-    let protectedBranches ← parseStringList j "protectedBranches"
-    let allowedHosts ← parseStringList j "allowedHosts"
-    let requireTestsBeforePush ← (← j.getObjVal? "requireTestsBeforePush").getBool?
-    let requireReadBeforeWrite ← match ← parseOptBool j "requireReadBeforeWrite" with
-      | some b => pure b
-      | none => pure false
-    let maxSteps ← (← j.getObjVal? "maxSteps").getNat?
+    let protectedBranches ← parseStringListOpt j "protectedBranches"
+    let allowedHosts ← parseStringListOpt j "allowedHosts"
+    let requireTestsBeforePush := (← parseOptBool j "requireTestsBeforePush").getD false
+    let requireReadBeforeWrite := (← parseOptBool j "requireReadBeforeWrite").getD false
+    let maxSteps := (← parseOptNat j "maxSteps").getD 100
     let maxModifiedFiles := (← parseOptNat j "maxModifiedFiles").getD 0
     let maxConsecutiveSameFileWrites := (← parseOptNat j "maxConsecutiveSameFileWrites").getD 0
     pure {
@@ -274,6 +286,8 @@ def parseAndResolvePolicy (j : Json) : Except String Policy := do
       maxConsecutiveSameFileWrites
       initialPhase
       initialLockedScopes
+      usePlugins
+      testExemptExts
       customRules
     }
   else
@@ -328,6 +342,8 @@ def parseAndResolvePolicy (j : Json) : Except String Policy := do
       maxConsecutiveSameFileWrites
       initialPhase := if initPhaseOpt.isSome then initialPhase else base.initialPhase
       initialLockedScopes := appendUnique base.initialLockedScopes initialLockedScopes
+      usePlugins
+      testExemptExts
       customRules := base.customRules ++ customRules
     }
 
@@ -340,6 +356,9 @@ def parseAgentAction (j : Json) : Except String AgentAction := do
   | "fsWrite" =>
     let path ← parseStringList j "path"
     pure (.fsWrite path)
+  | "fsCreate" =>
+    let path ← parseStringList j "path"
+    pure (.fsCreate path)
   | "fsDelete" =>
     let path ← parseStringList j "path"
     pure (.fsDelete path)
@@ -384,6 +403,13 @@ def parseHostEvent (j : Json) : Except String HostEvent := do
     pure (.lockScope scopes)
   | "unlockScope" =>
     pure .unlockScope
+  | "declassify" =>
+    pure .declassify
+  | "resetWriteStreak" =>
+    pure .resetWriteStreak
+  | "extendBlastRadius" =>
+    let extra ← (← j.getObjVal? "extra").getNat?
+    pure (.extendBlastRadius extra)
   | other =>
     throw s!"unknown hostEvent kind: {other}"
 

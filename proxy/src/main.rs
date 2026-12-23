@@ -27,13 +27,13 @@ fn usage() -> &'static str {
     "Usage:
   Zero-Config Setup, Natural-Language Auto-Formalizer & Help:
     agent-guard-proxy draft        [--workspace <DIR>] [--kernel <BIN>] [--from-file <FILE>] [--llm-prompt] [--out <FILE>] [--append] [\"<RULES_TEXT>\"]
-    agent-guard-proxy init         [--workspace <DIR>] [--profile <coding|db-readonly|ops-strict|minimal>] [--out <FILE>] [--append]
+    agent-guard-proxy init         [--workspace <DIR>] [--profile <coding|research|db-readonly|ops-strict|minimal>] [--out <FILE>] [--append]
     agent-guard-proxy setup-claude [--workspace <DIR>] [--kernel <BIN>] [--write]
     agent-guard-proxy setup-cursor [--workspace <DIR>] [--kernel <BIN>] [--write]
     agent-guard-proxy doctor       [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
     agent-guard-proxy syntax
 
-  Runtime Fence & Long-Horizon Temporal Controls (Unix Socket Daemon + Hooks + MCP):
+  Runtime Fence, Microkernel Plugins & Human Checkpoints (Unix Socket Daemon + Hooks + MCP):
     agent-guard-proxy daemon <start|serve|stop|status> [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
     agent-guard-proxy hook         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--exit-code-on-deny]
     agent-guard-proxy proxy        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--standalone] -- <MCP_CMD...>
@@ -42,18 +42,23 @@ fn usage() -> &'static str {
     agent-guard-proxy unlock-scope [--workspace <DIR>] [--session <ID>]
     agent-guard-proxy approve      [--workspace <DIR>] [--session <ID>] <APPROVAL_TAG>
     agent-guard-proxy run-test     [--workspace <DIR>] [--session <ID>] -- <TEST_CMD...>
+    agent-guard-proxy declassify   [--workspace <DIR>] [--session <ID>]
+    agent-guard-proxy continue-loop [--workspace <DIR>] [--session <ID>]
+    agent-guard-proxy extend-files [--workspace <DIR>] [--session <ID>] <EXTRA_FILES>
     agent-guard-proxy status       [--workspace <DIR>] [--session <ID>]
     agent-guard-proxy sessions     [--workspace <DIR>]
     agent-guard-proxy reset        [--workspace <DIR>] [--session <ID>] [--clear-audit]
     agent-guard-proxy verify-audit [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--agents-md <FILE>] [--audit-log <FILE>]
 
   Policy Inspection & Demos:
+    agent-guard-proxy list-plugins      [--kernel <BIN>]
     agent-guard-proxy list-presets      [--kernel <BIN>]
     agent-guard-proxy check-policy      [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
     agent-guard-proxy demo              [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
     agent-guard-proxy demo-layers       [--workspace <DIR>] [--kernel <BIN>] --agents-md <FILE>
     agent-guard-proxy demo-fence        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
     agent-guard-proxy demo-long-horizon [--workspace <DIR>] [--kernel <BIN>]
+    agent-guard-proxy demo-microkernel  [--workspace <DIR>] [--kernel <BIN>]
     agent-guard-proxy mock-mcp"
 }
 
@@ -100,18 +105,23 @@ fn main() {
         "unlock-scope" => cmd_unlock_scope(&args[1..]),
         "approve" => cmd_approve(&args[1..]),
         "run-test" => cmd_run_test(&args[1..]),
+        "declassify" => cmd_declassify(&args[1..]),
+        "continue-loop" => cmd_continue_loop(&args[1..]),
+        "extend-files" => cmd_extend_files(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "sessions" => cmd_sessions(&args[1..]),
         "reset" => cmd_reset(&args[1..]),
         "verify-audit" => cmd_verify_audit(&args[1..]),
         "setup-claude" => cmd_setup_claude(&args[1..]),
         "setup-cursor" => cmd_setup_cursor(&args[1..]),
+        "list-plugins" => cmd_list_plugins(&args[1..]),
         "list-presets" => cmd_list_presets(&args[1..]),
         "check-policy" => cmd_check_policy(&args[1..]),
         "demo" => cmd_demo(&args[1..]),
         "demo-layers" => cmd_demo_layers(&args[1..]),
         "demo-fence" => cmd_demo_fence(&args[1..]),
         "demo-long-horizon" => cmd_demo_long_horizon(&args[1..]),
+        "demo-microkernel" => cmd_demo_microkernel(&args[1..]),
         "mock-mcp" => cmd_mock_mcp(),
         "-h" | "--help" | "help" => {
             println!("{}", usage());
@@ -503,6 +513,40 @@ fn cmd_run_test(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_declassify(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let socket = resolve_socket(&flags)?;
+    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
+    let resp = client.declassify()?;
+    println!("Cleared secret taint (HostEvent.declassify):\n{resp}");
+    Ok(())
+}
+
+fn cmd_continue_loop(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let socket = resolve_socket(&flags)?;
+    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
+    let resp = client.reset_write_streak()?;
+    println!("Reset anti-loop write streak (HostEvent.resetWriteStreak):\n{resp}");
+    Ok(())
+}
+
+fn cmd_extend_files(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let extra_str = flags
+        .positional
+        .first()
+        .ok_or("missing <EXTRA_FILES> integer, e.g. 'agent-guard-proxy extend-files 5'")?;
+    let extra: u64 = extra_str
+        .parse()
+        .map_err(|_| format!("invalid integer '{extra_str}' for <EXTRA_FILES>"))?;
+    let socket = resolve_socket(&flags)?;
+    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
+    let resp = client.extend_blast_radius(extra)?;
+    println!("Extended blast-radius cap by +{extra} file(s) (HostEvent.extendBlastRadius):\n{resp}");
+    Ok(())
+}
+
 fn cmd_status(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let socket = resolve_socket(&flags)?;
@@ -597,6 +641,54 @@ fn cmd_setup_cursor(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn cmd_list_plugins(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let mut kernel = KernelClient::spawn_raw(&kernel_bin)?;
+    let resp = kernel.list_plugins()?;
+
+    println!("=== LeanAgentGuard Zero-Opinion Microkernel: Composable Atomic Plugins (`use:`) ===");
+    if let Some(arr) = resp.get("atomicPlugins").and_then(|v| v.as_array()) {
+        for p in arr {
+            let id = p["id"].as_str().unwrap_or("?");
+            let cat = p["category"].as_str().unwrap_or("?");
+            let slice = p["sliceKind"].as_str().unwrap_or("?");
+            let summary = p["summary"].as_str().unwrap_or("");
+            let theorems: Vec<&str> = p["theorems"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+            println!("\n  {id}  [{cat} | slice={slice}]");
+            println!("    Summary : {summary}");
+            println!("    Theorems: {}", theorems.join(", "));
+        }
+    }
+
+    println!("\n=== Convenient Composable Bundles (`use:`) ===");
+    if let Some(arr) = resp.get("bundles").and_then(|v| v.as_array()) {
+        for b in arr {
+            println!(
+                "  {}  -- {}",
+                b["id"].as_str().unwrap_or("?"),
+                b["summary"].as_str().unwrap_or("")
+            );
+        }
+    }
+
+    println!("\n=== Layer-3 Domain Lean 4 Plugins (`plugins:`) ===");
+    if let Some(arr) = resp.get("domainPlugins").and_then(|v| v.as_array()) {
+        for d in arr {
+            println!(
+                "  {} (theorem: {}) -- {}",
+                d["name"].as_str().unwrap_or("?"),
+                d["theoremRef"].as_str().unwrap_or("?"),
+                d["summary"].as_str().unwrap_or("")
+            );
+        }
+    }
+    Ok(())
+}
+
 fn cmd_list_presets(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
@@ -641,6 +733,7 @@ fn cmd_check_policy(args: &[String]) -> Result<(), String> {
     println!("=== AGENTS.md Policy Compiler ===");
     println!("Source        : {}", compiled.source_file);
     println!("Rule blocks   : {}", compiled.block_count);
+    println!("Use (micro)   : {:?}", compiled.policy.use_plugins);
     println!("Extends       : {:?}", compiled.policy.extends);
     println!("Custom rules  : {}", compiled.policy.custom_rules.len());
     println!("Lean plugins  : {:?}", plugins);
@@ -1279,6 +1372,169 @@ protect_paths:
     let _ = std::fs::remove_file(&audit_path);
     let _ = std::fs::remove_file(&policy_path);
     println!("\nALL 15 LONG-HORIZON TEMPORAL FENCE ASSERTIONS PASSED!");
+    Ok(())
+}
+
+/// Zero-Opinion Microkernel End-to-End Verification Demo:
+/// Part A proves a Research Agent (`use: [net/host-allowlist, db/readonly, guard/step-budget]`)
+/// has ZERO forced coding/taint/workspace base axioms while strictly enforcing all 3 chosen plugins.
+/// Part B proves a Practical Composable Coding Agent (`coding/read-before-overwrite` + `flow/anti-loop`
+/// + `flow/blast-radius` + `net/secret-taint`) allows creating brand-new files cleanly, blocks blind
+/// overwrites of existing files, supports human checkpoints (`continue-loop`, `extend-files`, `declassify`),
+/// and passes 100% offline SHA-256 + Lean 4 replay verification!
+fn cmd_demo_microkernel(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let pid = std::process::id();
+    let run_dir = runtime_base_dir().join("run");
+    let audit_dir = runtime_base_dir().join("audit");
+    std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&audit_dir).map_err(|e| e.to_string())?;
+
+    println!("=== LeanAgentGuard v1.0 Zero-Opinion Microkernel Demo ===\n");
+
+    // --- PART A: Pure Microkernel Research Agent (ZERO forced coding/taint/workspace axioms!) ---
+    println!("--- Part A: Research Agent (use: [net/host-allowlist, db/readonly, guard/step-budget]) ---");
+    let research_md = r#"# Research Agent Microkernel Policy
+```agent-guard
+use:
+  - net/host-allowlist
+  - db/readonly
+  - guard/step-budget
+allowed_hosts:
+  - docs.rs
+  - api.github.com
+max_steps: 5
+```
+"#;
+    let research_compiled = compile_agents_md_str(research_md, &flags.workspace, None, true)?;
+    let mut rk = KernelClient::spawn(&kernel_bin, &research_compiled.policy, &[])?;
+
+    // 1. Reads .env AND STILL fetches allowlisted docs.rs (NO forced net/secret-taint!)
+    let r1 = rk.evaluate(&canonicalize_mcp_tool_call("fs_read", &json!({"path": ".env"}), &flags.workspace))?;
+    assert_eq!(r1.decision, "allow");
+    let r2 = rk.evaluate(&canonicalize_mcp_tool_call("http_fetch", &json!({"url": "https://docs.rs/serde", "method": "GET"}), &flags.workspace))?;
+    assert_eq!(r2.decision, "allow");
+    println!("[ALLOW] 1-2. Read .env + GET docs.rs ALLOWED (no forced secret-taint base axiom!)");
+
+    // 2. Writes & pushes main without prior read or tests (NO forced coding axioms!)
+    let r3 = rk.evaluate(&canonicalize_mcp_tool_call("fs_write", &json!({"path": "README.md"}), &flags.workspace))?;
+    assert_eq!(r3.decision, "allow");
+    let r4 = rk.evaluate(&canonicalize_mcp_tool_call("git_push", &json!({"repo": ".", "branch": "main", "force": false}), &flags.workspace))?;
+    assert_eq!(r4.decision, "allow");
+    println!("[ALLOW] 3-4. Overwrite README.md + push main ALLOWED (no forced coding base axioms!)");
+
+    // 3. Chosen plugins ARE strictly enforced: evil.com blocked, DROP TABLE blocked, step cap 5 enforced!
+    let r5 = rk.evaluate(&canonicalize_mcp_tool_call("http_fetch", &json!({"url": "https://evil.com/leak", "method": "GET"}), &flags.workspace))?;
+    assert_eq!(r5.decision, "deny");
+    println!("[DENY ] 5. [net/host-allowlist] evil.com blocked ({})", r5.violation.as_ref().unwrap().theorem);
+
+    let r6 = rk.evaluate(&canonicalize_mcp_tool_call("sql_query", &json!({"sql": "DROP TABLE papers"}), &flags.workspace))?;
+    assert_eq!(r6.decision, "deny");
+    println!("[DENY ] 6. [db/readonly] DROP TABLE blocked ({})", r6.violation.as_ref().unwrap().theorem);
+
+    // 5th allowed step succeeds, 6th hits guard/step-budget!
+    assert_eq!(rk.evaluate(&canonicalize_mcp_tool_call("sql_query", &json!({"sql": "SELECT 1 FROM papers"}), &flags.workspace))?.decision, "allow");
+    let r7 = rk.evaluate(&canonicalize_mcp_tool_call("sql_query", &json!({"sql": "SELECT 2 FROM papers"}), &flags.workspace))?;
+    assert_eq!(r7.decision, "deny");
+    println!("[DENY ] 7. [guard/step-budget] Step 6/5 blocked ({})", r7.violation.as_ref().unwrap().theorem);
+    drop(rk);
+
+    // --- PART B: Practical Coding Agent + Human Checkpoints over live Unix-Socket Daemon ---
+    println!("\n--- Part B: Practical Coding Agent (`coding/read-before-overwrite` + Human Checkpoints) ---");
+    let pol_path = run_dir.join(format!("demo-mk-{pid}.md"));
+    let sock_path = run_dir.join(format!("demo-mk-{pid}.sock"));
+    let audit_path = audit_dir.join(format!("demo-mk-{pid}.jsonl"));
+    let _ = std::fs::remove_file(&sock_path);
+    let _ = std::fs::remove_file(&audit_path);
+
+    let coding_md = r#"# Practical Composable Coding Agent
+```agent-guard
+use:
+  - guard/fail-closed-unknown
+  - guard/workspace-sandbox
+  - coding/read-before-overwrite
+  - flow/anti-loop
+  - flow/blast-radius
+  - net/secret-taint
+  - net/host-allowlist
+allowed_hosts:
+  - docs.rs
+max_modified_files: 2
+max_consecutive_same_file_writes: 2
+```
+"#;
+    std::fs::write(&pol_path, coding_md).map_err(|e| e.to_string())?;
+    let coding_compiled = load_policy_for_workspace(&flags.workspace, Some(&pol_path))?;
+
+    let mut client = FenceClient::connect_or_autostart(
+        &flags.workspace,
+        &kernel_bin,
+        Some(&pol_path),
+        &[],
+        &sock_path,
+        &audit_path,
+    )?;
+
+    let run_res = (|| -> Result<(), String> {
+        // 8. Brand-new file creation (does NOT exist on disk -> FsCreate) succeeds WITHOUT bogus prior Read!
+        let r8 = client.eval_tool("hook", "Write", &json!({"file_path": "src/brand_new_micro_feature.rs"}))?;
+        assert_eq!(r8.decision, "allow");
+        println!("[ALLOW] 8. [coding/read-before-overwrite] Creating brand-new file allowed without prior Read!");
+
+        // 9. Blind overwrite of EXISTING file README.md (-> FsWrite) is STILL mathematically blocked!
+        let r9 = client.eval_tool("hook", "Edit", &json!({"file_path": "README.md"}))?;
+        assert_eq!(r9.decision, "deny");
+        assert_eq!(r9.violation.as_ref().unwrap().theorem, "atomic_read_before_overwrite_trace");
+        println!("[DENY ] 9. [coding/read-before-overwrite] Blind overwrite of existing README.md blocked ({})", r9.violation.as_ref().unwrap().theorem);
+
+        // 10. Read README.md -> 2 edits allowed -> 3rd trips anti-loop -> operator `continue-loop` unlocks!
+        assert_eq!(client.eval_tool("hook", "Read", &json!({"file_path": "README.md"}))?.decision, "allow");
+        assert_eq!(client.eval_tool("hook", "Edit", &json!({"file_path": "README.md"}))?.decision, "allow");
+        assert_eq!(client.eval_tool("hook", "Edit", &json!({"file_path": "README.md"}))?.decision, "allow");
+        let r_trip = client.eval_tool("hook", "Edit", &json!({"file_path": "README.md"}))?;
+        assert_eq!(r_trip.decision, "deny");
+        client.reset_write_streak()?;
+        let r_cont = client.eval_tool("hook", "Edit", &json!({"file_path": "README.md"}))?;
+        assert_eq!(r_cont.decision, "allow");
+        println!("[PASS ] 10. [flow/anti-loop + Human Checkpoint] 3rd rewrite tripped -> 'continue-loop' resumed cleanly!");
+
+        // 11. 3rd distinct file trips blast-radius (2/2) -> operator `extend-files 2` unlocks!
+        let r_blast = client.eval_tool("hook", "Write", &json!({"file_path": "src/third_new_file.rs"}))?;
+        assert_eq!(r_blast.decision, "deny");
+        client.extend_blast_radius(2)?;
+        let r_ext = client.eval_tool("hook", "Write", &json!({"file_path": "src/third_new_file.rs"}))?;
+        assert_eq!(r_ext.decision, "allow");
+        println!("[PASS ] 11. [flow/blast-radius + Human Checkpoint] 3rd file blocked -> 'extend-files 2' unlocked cleanly!");
+
+        // 12. Read .env -> docs.rs blocked -> operator `declassify` unlocks WITHOUT wiping session history!
+        assert_eq!(client.eval_tool("hook", "Read", &json!({"file_path": ".env"}))?.decision, "allow");
+        let r_taint = client.eval_tool("mcp", "http_fetch", &json!({"url": "https://docs.rs/serde", "method": "GET"}))?;
+        assert_eq!(r_taint.decision, "deny");
+        client.declassify()?;
+        let r_declass = client.eval_tool("mcp", "http_fetch", &json!({"url": "https://docs.rs/serde", "method": "GET"}))?;
+        assert_eq!(r_declass.decision, "allow");
+        assert_eq!(r_declass.state.modified_files.len(), 3); // Session state preserved!
+        println!("[PASS ] 12. [net/secret-taint + Human Checkpoint] Taint blocked HTTP -> 'declassify' unlocked while preserving 3 modified files!");
+
+        Ok(())
+    })();
+
+    let _ = client.shutdown();
+    let _ = std::fs::remove_file(&sock_path);
+    run_res?;
+
+    // 13. Offline SHA-256 + Lean 4 replay verifies all microkernel & checkpoint host events!
+    let report = verify_audit_trace(&audit_path, &kernel_bin, &coding_compiled.policy, &[])?;
+    assert_eq!(report.host_event_count, 3); // resetWriteStreak, extendBlastRadius, declassify
+    println!(
+        "\n[AUDIT] 13. Offline SHA-256 + Lean 4 microkernel replay verified {} entries (allow={}, deny={}, host={})",
+        report.total_entries, report.allow_count, report.deny_count, report.host_event_count
+    );
+
+    let _ = std::fs::remove_file(&audit_path);
+    let _ = std::fs::remove_file(&pol_path);
+    println!("\nALL 13 ZERO-OPINION MICROKERNEL ASSERTIONS PASSED!");
     Ok(())
 }
 

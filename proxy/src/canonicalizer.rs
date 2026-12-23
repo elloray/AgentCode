@@ -12,6 +12,8 @@ pub enum CanonicalAction {
     FsRead { path: Vec<String> },
     #[serde(rename = "fsWrite")]
     FsWrite { path: Vec<String> },
+    #[serde(rename = "fsCreate")]
+    FsCreate { path: Vec<String> },
     #[serde(rename = "fsDelete")]
     FsDelete { path: Vec<String> },
     #[serde(rename = "gitRead")]
@@ -92,6 +94,10 @@ pub struct PolicyConfig {
     pub initial_phase: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initial_locked_scopes: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub use_plugins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_exempt_exts: Vec<String>,
     #[serde(default)]
     pub custom_rules: Vec<CustomRuleSpec>,
 }
@@ -126,6 +132,8 @@ impl PolicyConfig {
             max_consecutive_same_file_writes: None,
             initial_phase: None,
             initial_locked_scopes: vec![],
+            use_plugins: vec![],
+            test_exempt_exts: vec![],
             custom_rules: vec![],
         })
     }
@@ -395,7 +403,7 @@ pub fn canonicalize_mcp_tool_call_with_safe_commands(
             }
         }
 
-        // Filesystem Write / Edit (MCP + Claude Code / Cursor built-in tools)
+        // Filesystem Write / Edit / Create (distinguishes overwriting existing file vs creating brand-new file!)
         "fs_write" | "write_file" | "edit_file" | "create_file" | "create_directory"
         | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
             let Some(raw) = get_str(&["path", "file_path", "target", "notebook_path"]) else {
@@ -404,7 +412,14 @@ pub fn canonicalize_mcp_tool_call_with_safe_commands(
                 };
             };
             match canonicalize_path(Path::new(raw), workspace_root) {
-                Ok(path) => CanonicalAction::FsWrite { path },
+                Ok(path) => {
+                    let abs_fs_path = PathBuf::from(format!("/{}", path.join("/")));
+                    if abs_fs_path.exists() {
+                        CanonicalAction::FsWrite { path }
+                    } else {
+                        CanonicalAction::FsCreate { path }
+                    }
+                }
                 Err(_) => CanonicalAction::Unknown {
                     tool_name: format!("{tool_name}:invalid_path"),
                 },

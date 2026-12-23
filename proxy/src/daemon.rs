@@ -518,6 +518,7 @@ fn handle_daemon_request(req: &Value, state: &mut DaemonState) -> (Value, bool) 
                                     None,
                                     None,
                                     None,
+                                    None,
                                 );
                             }
                             attach_session_meta(&mut resp, &sid);
@@ -597,6 +598,7 @@ fn handle_daemon_request(req: &Value, state: &mut DaemonState) -> (Value, bool) 
                                     Some(scopes),
                                     None,
                                     None,
+                                    None,
                                 );
                             }
                             attach_session_meta(&mut resp, &sid);
@@ -625,6 +627,95 @@ fn handle_daemon_request(req: &Value, state: &mut DaemonState) -> (Value, bool) 
                                     "unlockScope",
                                     None,
                                     None,
+                                    None,
+                                    None,
+                                );
+                            }
+                            attach_session_meta(&mut resp, &sid);
+                            (resp, false)
+                        }
+                        Err(e) => (json!({"ok": false, "error": e}), false),
+                    }
+                }
+                Err(e) => (json!({"ok": false, "error": e}), false),
+            }
+        }
+
+        "declassify" => {
+            let sid = match state.resolve_operator_session_id(req_session) {
+                Ok(s) => s,
+                Err(e) => return (json!({"ok": false, "error": e}), false),
+            };
+            match state.get_or_spawn_session(&sid) {
+                Ok(rt) => {
+                    rt.used = true;
+                    match rt.kernel.declassify() {
+                        Ok(mut resp) => {
+                            if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                let _ = rt.audit.append("host", "declassify", None, None, None, None);
+                            }
+                            attach_session_meta(&mut resp, &sid);
+                            (resp, false)
+                        }
+                        Err(e) => (json!({"ok": false, "error": e}), false),
+                    }
+                }
+                Err(e) => (json!({"ok": false, "error": e}), false),
+            }
+        }
+
+        "resetWriteStreak" => {
+            let sid = match state.resolve_operator_session_id(req_session) {
+                Ok(s) => s,
+                Err(e) => return (json!({"ok": false, "error": e}), false),
+            };
+            match state.get_or_spawn_session(&sid) {
+                Ok(rt) => {
+                    rt.used = true;
+                    match rt.kernel.reset_write_streak() {
+                        Ok(mut resp) => {
+                            if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                let _ = rt.audit.append(
+                                    "host",
+                                    "resetWriteStreak",
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                            attach_session_meta(&mut resp, &sid);
+                            (resp, false)
+                        }
+                        Err(e) => (json!({"ok": false, "error": e}), false),
+                    }
+                }
+                Err(e) => (json!({"ok": false, "error": e}), false),
+            }
+        }
+
+        "extendBlastRadius" => {
+            let Some(extra) = req.get("extra").and_then(|v| v.as_u64()) else {
+                return (json!({"ok": false, "error": "missing integer 'extra'"}), false);
+            };
+            let sid = match state.resolve_operator_session_id(req_session) {
+                Ok(s) => s,
+                Err(e) => return (json!({"ok": false, "error": e}), false),
+            };
+            match state.get_or_spawn_session(&sid) {
+                Ok(rt) => {
+                    rt.used = true;
+                    match rt.kernel.extend_blast_radius(extra) {
+                        Ok(mut resp) => {
+                            if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                let _ = rt.audit.append_full(
+                                    "host",
+                                    "extendBlastRadius",
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(extra),
                                     None,
                                     None,
                                 );
@@ -884,6 +975,25 @@ impl FenceClient {
     pub fn unlock_scope(&mut self) -> Result<Value, String> {
         self.send_with_session(json!({
             "cmd": "unlockScope",
+        }))
+    }
+
+    pub fn declassify(&mut self) -> Result<Value, String> {
+        self.send_with_session(json!({
+            "cmd": "declassify",
+        }))
+    }
+
+    pub fn reset_write_streak(&mut self) -> Result<Value, String> {
+        self.send_with_session(json!({
+            "cmd": "resetWriteStreak",
+        }))
+    }
+
+    pub fn extend_blast_radius(&mut self, extra: u64) -> Result<Value, String> {
+        self.send_with_session(json!({
+            "cmd": "extendBlastRadius",
+            "extra": extra,
         }))
     }
 

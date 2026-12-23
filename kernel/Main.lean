@@ -5,7 +5,7 @@ open Lean AgentGuard
 structure DaemonState where
   policy : Policy
   plugins : List GuardPlugin := []
-  guard : GuardState
+  runtime : MicroRuntimeState
   auditCounter : Nat := 0
 
 def defaultPolicy : Policy := {
@@ -29,6 +29,12 @@ def resolvePlugins (names : List String) : Except String (List GuardPlugin) :=
 def errResp (msg : String) : Json :=
   Json.mkObj [("ok", toJson false), ("error", toJson msg)]
 
+def currentSnapshot (st : DaemonState) : GuardState :=
+  snapshotFromSlices st.runtime.slots st.runtime.extraApprovals
+
+def activeAtomicIds (rt : MicroRuntimeState) : List String :=
+  rt.slots.map (fun s => s.1.id)
+
 def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
   match (req.getObjVal? "cmd").bind Json.getStr? with
   | .error e => (st, errResp s!"missing cmd: {e}")
@@ -48,6 +54,35 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
     ]
     (st, resp)
 
+  | .ok "listPlugins" =>
+    let resp := Json.mkObj [
+      ("ok", toJson true),
+      ("cmd", toJson "listPlugins"),
+      ("atomicPlugins", Json.arr (atomicPluginCatalog.map atomicPluginMetaToJson).toArray),
+      ("bundles", Json.arr #[
+        Json.mkObj [
+          ("id", toJson "bundle/research-agent"),
+          ("summary", toJson "Zero-coding-bias research/data agent: guard/fail-closed-unknown + net/host-allowlist + db/readonly + guard/step-budget.")
+        ],
+        Json.mkObj [
+          ("id", toJson "bundle/coding-practical"),
+          ("summary", toJson "Practical coding agent bundle using coding/read-before-overwrite (allows brand-new files) + long-horizon phase/scope/blast/loop guards.")
+        ],
+        Json.mkObj [
+          ("id", toJson "bundle/coding-strict"),
+          ("summary", toJson "Strict coding agent bundle using coding/read-before-write + all long-horizon & taint guards.")
+        ]
+      ]),
+      ("domainPlugins", Json.arr #[
+        Json.mkObj [
+          ("name", toJson "finance"),
+          ("theoremRef", toJson "finance_plugin_protects_ledger"),
+          ("summary", toJson "Compiled Lean 4 domain plugin: dual-control ledger protection & HTTP mutation step cap.")
+        ]
+      ])
+    ]
+    (st, resp)
+
   | .ok "init" =>
     match (req.getObjVal? "policy").bind parseAndResolvePolicy with
     | .error e => (st, errResp s!"invalid policy: {e}")
@@ -56,47 +91,55 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
       match pluginNamesRes.bind resolvePlugins with
       | .error e => (st, errResp e)
       | .ok activePlugins =>
-        let findings := auditPolicy pol
-        let hasErrors := findings.any (fun f => f.severity == "error")
-        if hasErrors then
-          let resp := Json.mkObj [
-            ("ok", toJson false),
-            ("cmd", toJson "init"),
-            ("error", toJson "Policy failed Lean static audit (fail-closed)."),
-            ("findings", Json.arr (findings.map findingToJson).toArray)
-          ]
-          (st, resp)
-        else
-          let freshGuard : GuardState := initialGuardState pol
-          let st' : DaemonState := {
-            policy := pol
-            plugins := activePlugins
-            guard := freshGuard
-            auditCounter := 0
-          }
-          let resp := Json.mkObj [
-            ("ok", toJson true),
-            ("cmd", toJson "init"),
-            ("policy", policyToJson pol),
-            ("activePlugins", toJson (activePlugins.map (·.name))),
-            ("state", stateToJson freshGuard),
-            ("findings", Json.arr (findings.map findingToJson).toArray)
-          ]
-          (st', resp)
+        match initialMicroRuntime pol with
+        | .error e => (st, errResp e)
+        | .ok freshRt =>
+          let findings := auditPolicy pol
+          let hasErrors := findings.any (fun f => f.severity == "error")
+          if hasErrors then
+            let resp := Json.mkObj [
+              ("ok", toJson false),
+              ("cmd", toJson "init"),
+              ("error", toJson "Policy failed Lean static audit (fail-closed)."),
+              ("findings", Json.arr (findings.map findingToJson).toArray)
+            ]
+            (st, resp)
+          else
+            let st' : DaemonState := {
+              policy := pol
+              plugins := activePlugins
+              runtime := freshRt
+              auditCounter := 0
+            }
+            let snap := snapshotFromSlices freshRt.slots freshRt.extraApprovals
+            let resp := Json.mkObj [
+              ("ok", toJson true),
+              ("cmd", toJson "init"),
+              ("policy", policyToJson pol),
+              ("activePlugins", toJson (activePlugins.map (·.name))),
+              ("activeAtomicPlugins", toJson (activeAtomicIds freshRt)),
+              ("state", stateToJson snap),
+              ("findings", Json.arr (findings.map findingToJson).toArray)
+            ]
+            (st', resp)
 
   | .ok "compilePolicy" | .ok "auditPolicy" =>
     match (req.getObjVal? "policy").bind parseAndResolvePolicy with
     | .error e => (st, errResp s!"invalid policy: {e}")
     | .ok pol =>
-      let findings := auditPolicy pol
-      let hasErrors := findings.any (fun f => f.severity == "error")
-      let resp := Json.mkObj [
-        ("ok", toJson (!hasErrors)),
-        ("cmd", toJson "compilePolicy"),
-        ("policy", policyToJson pol),
-        ("findings", Json.arr (findings.map findingToJson).toArray)
-      ]
-      (st, resp)
+      match initialMicroRuntime pol with
+      | .error e => (st, errResp e)
+      | .ok freshRt =>
+        let findings := auditPolicy pol
+        let hasErrors := findings.any (fun f => f.severity == "error")
+        let resp := Json.mkObj [
+          ("ok", toJson (!hasErrors)),
+          ("cmd", toJson "compilePolicy"),
+          ("policy", policyToJson pol),
+          ("activeAtomicPlugins", toJson (activeAtomicIds freshRt)),
+          ("findings", Json.arr (findings.map findingToJson).toArray)
+        ]
+        (st, resp)
 
   | .ok "eval" =>
     match (req.getObjVal? "action").bind parseAgentAction with
@@ -111,29 +154,30 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
         ("ok", toJson true),
         ("decision", toJson "deny"),
         ("violation", violationToJson v),
-        ("state", stateToJson st.guard),
+        ("state", stateToJson (currentSnapshot st)),
         ("auditId", Json.null)
       ]
       (st, resp)
     | .ok act =>
-      match stepWithPlugins st.plugins st.policy st.guard act with
-      | .allow nextGuard =>
+      match composedStep st.policy st.plugins st.runtime act with
+      | .ok nextRt =>
         let aid := st.auditCounter + 1
-        let st' := { st with guard := nextGuard, auditCounter := aid }
+        let st' := { st with runtime := nextRt, auditCounter := aid }
+        let snap := snapshotFromSlices nextRt.slots nextRt.extraApprovals
         let resp := Json.mkObj [
           ("ok", toJson true),
           ("decision", toJson "allow"),
           ("violation", Json.null),
-          ("state", stateToJson nextGuard),
+          ("state", stateToJson snap),
           ("auditId", toJson aid)
         ]
         (st', resp)
-      | .deny viol =>
+      | .error viol =>
         let resp := Json.mkObj [
           ("ok", toJson true),
           ("decision", toJson "deny"),
           ("violation", violationToJson viol),
-          ("state", stateToJson st.guard),
+          ("state", stateToJson (currentSnapshot st)),
           ("auditId", Json.null)
         ]
         (st, resp)
@@ -142,12 +186,13 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
     match (req.getObjVal? "event").bind parseHostEvent with
     | .error e => (st, errResp s!"invalid hostEvent: {e}")
     | .ok ev =>
-      let nextGuard := applyHostEvent st.guard ev
-      let st' := { st with guard := nextGuard }
+      let nextRt := composedHostEvent st.runtime ev
+      let st' := { st with runtime := nextRt }
+      let snap := snapshotFromSlices nextRt.slots nextRt.extraApprovals
       let resp := Json.mkObj [
         ("ok", toJson true),
         ("cmd", toJson "hostEvent"),
-        ("state", stateToJson nextGuard)
+        ("state", stateToJson snap)
       ]
       (st', resp)
 
@@ -156,18 +201,21 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
       ("ok", toJson true),
       ("cmd", toJson "status"),
       ("activePlugins", toJson (st.plugins.map (·.name))),
-      ("state", stateToJson st.guard),
+      ("activeAtomicPlugins", toJson (activeAtomicIds st.runtime)),
+      ("state", stateToJson (currentSnapshot st)),
       ("auditCount", toJson st.auditCounter)
     ]
     (st, resp)
 
   | .ok "reset" =>
-    let freshGuard : GuardState := initialGuardState st.policy
-    let st' := { st with guard := freshGuard, auditCounter := 0 }
+    let freshRt := (initialMicroRuntime st.policy).toOption.getD { slots := [], extraApprovals := [] }
+    let st' := { st with runtime := freshRt, auditCounter := 0 }
+    let snap := snapshotFromSlices freshRt.slots freshRt.extraApprovals
     let resp := Json.mkObj [
       ("ok", toJson true),
       ("cmd", toJson "reset"),
-      ("state", stateToJson freshGuard)
+      ("activeAtomicPlugins", toJson (activeAtomicIds freshRt)),
+      ("state", stateToJson snap)
     ]
     (st', resp)
 
@@ -193,4 +241,5 @@ partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) (st : DaemonStat
 def main : IO Unit := do
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
-  loop stdin stdout { policy := defaultPolicy, guard := {} }
+  let initRt := (initialMicroRuntime defaultPolicy).toOption.getD { slots := [], extraApprovals := [] }
+  loop stdin stdout { policy := defaultPolicy, runtime := initRt }

@@ -2,9 +2,9 @@
 
 # LeanAgentGuard
 
-**Formally verified runtime firewall for AI agents — turning `AGENTS.md` from soft prompt suggestions into mathematically proven, fail-closed execution invariants.**
+**Zero-opinion formally verified microkernel & composable plugin firewall for AI agents — pick only the proven atomic guards you need, or compose custom rules with mathematically guaranteed non-interference.**
 
-Lean 4 Policy Kernel (`agent-guard-kernel`) · Unified Unix-Socket Fence Daemon & Safe-Exec (`agent-guard-proxy`) · Claude Code Hooks & MCP Proxy
+Lean 4 Zero-Opinion Microkernel (`agent-guard-kernel`) · 17 Atomic Law-Carrying Plugins · Unified Multi-Session Unix-Socket Fence (`agent-guard-proxy`)
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -12,9 +12,9 @@ Lean 4 Policy Kernel (`agent-guard-kernel`) · Unified Unix-Socket Fence Daemon 
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563eb.svg" alt="License: MIT" height="20" /></a>
   <a href="kernel/lean-toolchain"><img src="https://img.shields.io/badge/Lean%204-v4.37.1-7c3aed.svg" alt="Lean 4 v4.37.1" height="20" /></a>
   <a href="proxy/Cargo.toml"><img src="https://img.shields.io/badge/Rust-Edition%202024-ea580c.svg" alt="Rust Edition 2024" height="20" /></a>
-  <a href="#formal-guarantees--verification"><img src="https://img.shields.io/badge/Proofs-64%20Theorems%20%7C%200%20sorry-16a34a.svg" alt="64 Theorems, 0 sorry" height="20" /></a>
+  <a href="#formal-guarantees--verification"><img src="https://img.shields.io/badge/Proofs-90%20Theorems%20%7C%200%20sorry-16a34a.svg" alt="90 Theorems, 0 sorry" height="20" /></a>
   <a href="#performance--verification"><img src="https://img.shields.io/badge/Decision%20Latency-15--76%20%C2%B5s-0891b2.svg" alt="Decision Latency: 15-76 us" height="20" /></a>
-  <a href="#runtime-fence-integration"><img src="https://img.shields.io/badge/Fence-Claude%20Hooks%20%2B%20MCP-4f46e5.svg" alt="Claude Hooks + MCP" height="20" /></a>
+  <a href="#runtime-fence-integration"><img src="https://img.shields.io/badge/Fence-Claude%20%2B%20Cursor%20%2B%20MCP-4f46e5.svg" alt="Claude + Cursor + MCP" height="20" /></a>
 </p>
 
 [Why LeanAgentGuard](#why-leanagentguard) · [Formal Guarantees](#formal-guarantees--verification) · [Three-Layer Rules](#three-layer-rule-system) · [Quick Start](#quick-start) · [Manual](docs/manual.md) · [Architecture](#architecture)
@@ -29,10 +29,10 @@ Engineering teams routinely encode critical boundaries in `AGENTS.md` or system 
 
 **LeanAgentGuard** compiles `AGENTS.md` policy contracts into a **natively compiled Lean 4 state-transition kernel** wrapped by a thin, fail-closed **Rust MCP stdio proxy** — enforcing mathematically proven single-step and multi-step execution invariants in **tens of microseconds**.
 
-- **Zero gap between proof and runtime** — The exact executable `step` / `stepWithPlugins` function compiled into the native `agent-guard-kernel` binary is the function proven safe across **64 machine-checked Lean 4 theorems (0 `sorry`s)**.
-- **Long-horizon temporal & taint safety** — Proves **8 inductive `ValidTrace` theorems** over arbitrary-length multi-step workflows: permanent secret-read network isolation, read-before-write precedence, write-invalidated test gates, non-forgeable workflow phase gates (`explore`/`implement`/`verify`/`release`), locked task scope containment, cumulative blast-radius caps (`max_modified_files`), and anti-loop circuit breakers (`max_consecutive_same_file_writes`).
+- **Zero-opinion microkernel — NO forced business axioms** — [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean) contains **zero hardcoded domain rules**. Instead, **17 independent atomic plugins** (each owning a disjoint `PluginSlice` and its own standalone Lean 4 theorem) compose algebraically via `use:` in `AGENTS.md`. A Research Agent can pick `[net/host-allowlist, db/readonly, guard/step-budget]` with zero coding/taint friction; a Coding Agent can pick `coding/read-before-overwrite` (allowing brand-new files!) plus long-horizon guards.
+- **Zero-axiom Master Composition Proofs** — Core microkernel lifting theorems (`microStep_veto_enforced`, `microStep_projects_slot`, `microTrace_projects_to_slot`) compile with **ZERO axioms** (pure constructive type theory!) across **90 machine-checked Lean 4 theorems (0 `sorry`s)** — automatically lifting EVERY chosen plugin's multi-step trace theorem to ANY arbitrary combination!
+- **Long-horizon temporal safety + human checkpoints** — Enforces workflow phase gates (`explore`/`implement`/`verify`/`release`), locked task scopes, cumulative blast-radius caps, anti-loop circuit breakers, and secret-taint isolation — paired with audited human checkpoint events (`continue-loop`, `extend-files`, `declassify`) so guardrails act as safe brakes rather than dead ends.
 - **Natural-language auto-formalizer with automatic Lean 4 self-check** — Run `agent-guard-proxy draft "..."` (Chinese or English) to translate plain-language rules into a valid ```` ```agent-guard ```` contract, print the exact *Intent → Rule → Lean 4 Theorem* mapping, and automatically verify it through the compiled Lean 4 kernel before writing a single byte.
-- **Three-layer rule architecture with monotonic hardening** — Adopt official Lean-verified presets (`extends:`), author declarative custom rules in `AGENTS.md` (`rules:`), or compile custom Lean 4 domain plugins (`plugins:`) — mathematically guaranteed never to weaken official baselines (**Deny-Override**).
 - **Fail-closed Rust TCB boundary** — Resolves OS symlinks (`realpath`) even for not-yet-created files, eliminates `..`, rejects URL userinfo tricks (`https://allowed.com@evil.com`), strips SQL comments & flags multi-statement SQL, self-protects `AGENTS.md` against tampering, and denies unrecognized tools by default.
 - **Proof-guided self-repair** — Blocked MCP tool calls return structured `isError: true` payloads naming the exact violated Lean theorem, violation code, required approval tag, and concrete repair hint so the agent can self-correct instead of looping blindly.
 
@@ -48,9 +48,19 @@ Engineering teams routinely encode critical boundaries in `AGENTS.md` or system 
 
 ## Formal Guarantees & Verification
 
-All **64 theorems** across [`Theorems.lean`](kernel/AgentGuard/Theorems.lean), [`Plugin.lean`](kernel/AgentGuard/Plugin.lean), and [`FinancePlugin.lean`](kernel/AgentGuard/Examples/FinancePlugin.lean) are verified by the Lean 4 (`v4.37.1`) kernel with **zero `sorryAx`** (relying only on standard Lean axioms `[propext, Classical.choice, Quot.sound]`).
+All **90 theorems** across [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean), [`AtomicPlugins.lean`](kernel/AgentGuard/AtomicPlugins.lean), [`Theorems.lean`](kernel/AgentGuard/Theorems.lean), [`Plugin.lean`](kernel/AgentGuard/Plugin.lean), and [`FinancePlugin.lean`](kernel/AgentGuard/Examples/FinancePlugin.lean) are verified by the Lean 4 (`v4.37.1`) kernel with **zero `sorryAx`** (and the 3 core microkernel lifting theorems depend on **zero axioms** at all).
 
-### Long-Horizon Multi-Step Inductive Trace Theorems (`ValidTrace`)
+### Zero-Opinion Microkernel Meta-Theorems
+
+| Theorem | Axioms | Formal Guarantee | Source |
+| :--- | :--- | :--- | :--- |
+| `microStep_veto_enforced` | **None (0)** | If ANY active atomic plugin slot rejects action `a`, the entire composed microkernel rejects `a`. | [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean) |
+| `microStep_projects_slot` | **None (0)** | Every allowed step advances each plugin slot `i` strictly by its own isolated `stepSlice` (zero cross-plugin state interference). | [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean) |
+| `microTrace_projects_to_slot` | **None (0)** | **Master Multi-Step Lifting**: any `MicroTrace` over ANY chosen list of plugins `[P₁, ..., Pₖ]` projects to a valid `GuardTrace Pᵢ` for every slot `i` — lifting every plugin's multi-step theorem automatically! | [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean) |
+| `composedTrace_lifts_slot_trace` | Standard | Full runtime (`microStep` + Layer-2 declarative `rules:` + Layer-3 `GuardPlugin`s) preserves every atomic plugin's `GuardTrace` invariant. | [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean) |
+| `research_agent_composition_theorem` & `research_agent_allows_http_after_secret_read` | Standard | Composing `[net/host-allowlist, db/readonly, guard/step-budget]` enforces all 3 chosen theorems simultaneously while proving reading `.env` + `GET docs.rs` IS allowed (zero forced base axioms!). | [`AtomicPlugins.lean`](kernel/AgentGuard/AtomicPlugins.lean) |
+
+### Long-Horizon Multi-Step Inductive Trace Theorems (`ValidTrace` / `GuardTrace`)
 
 These **8 crown-jewel theorems** quantify over **arbitrary finite sequences of permitted agent actions** (50, 500, or 5,000 steps) and remain mathematically preserved even when arbitrary Layer-2 custom rules and Layer-3 plugins are active:
 
@@ -80,9 +90,10 @@ Measured locally on **Apple Silicon (arm64-apple-darwin)** with the warm native 
 
 | Check | Result | Notes |
 | :--- | :--- | :--- |
-| **Lean 4 kernel build & proof check** | **31 / 31 jobs passed** | Zero errors, zero warnings, **64 theorems, 0 `sorryAx`** |
-| **Rust Safe-Exec, NL Drafter & compiler tests** | **24 / 24 unit tests passed** | Covers `--no-verify`, `rg`/`sed`/`find`, `safe_commands`, long-horizon config, CN/EN `draft`, `setup-cursor`, NIST SHA-256 |
-| **Root `AGENTS.md` E2E suite (`demo`)** | **19 / 19 assertions passed** | **15–76 µs** end-to-end per decision (canonicalize + IPC + Lean `step`) |
+| **Lean 4 microkernel & proof check** | **37 / 37 jobs passed** | Zero errors, zero warnings, **90 theorems, 0 `sorryAx`** (core lifting theorems: **0 axioms**) |
+| **Rust Safe-Exec, NL Drafter & compiler tests** | **25 / 25 unit tests passed** | Covers `--no-verify`, `rg`/`sed`/`find`, `safe_commands`, pure `use:` microkernel, `setup-cursor`, NIST SHA-256 |
+| **Zero-Opinion Microkernel E2E (`demo-microkernel`)** | **13 / 13 assertions passed** | Research Agent (0 forced base axioms) + Practical Coding (`coding/read-before-overwrite`) + checkpoints (`continue-loop`/`extend-files`/`declassify`) + Lean replay |
+| **Root `AGENTS.md` E2E suite (`demo`)** | **19 / 19 assertions passed** | **15–76 µs** end-to-end per decision on the Microkernel |
 | **3-Layer E2E suite (`demo-layers`)** | **10 / 10 assertions passed** | Tests preset anti-weakening, `db/readonly`, custom rules, replay guard & `finance` plugin |
 | **Live Unix-Socket Fence E2E (`demo-fence`)** | **15 / 15 assertions passed** | Cross-channel `Bash cat .env` → MCP `http_fetch` taint block, per-`session_id` isolation + SHA-256 & Lean replay audit |
 | **Long-Horizon Fence E2E (`demo-long-horizon`)** | **15 / 15 assertions passed** | `explore`→`implement`→`verify`→`release` phase gate, `lock-scope`, `rg` & `safe_commands`, anti-loop, blast-radius + 26-entry Lean replay |
@@ -248,6 +259,12 @@ agent-guard-proxy syntax
 ### 4. Run End-to-End Verification Demos
 
 ```sh
+# Zero-Opinion Microkernel demo (Research Agent + coding/read-before-overwrite + Human Checkpoints + Lean replay)
+./proxy/target/release/agent-guard-proxy demo-microkernel
+
+# List all 17 atomic microkernel plugins & their proven theorems
+./proxy/target/release/agent-guard-proxy list-plugins
+
 # Long-Horizon Temporal Fence demo (explore->implement->verify->release, lock-scope, anti-loop, blast-radius + Lean replay)
 ./proxy/target/release/agent-guard-proxy demo-long-horizon
 
@@ -333,7 +350,7 @@ flowchart LR
     MCP["MCP stdio Proxy"] -->|"Unix Socket"| Daemon
     Host["Operator / Host CLI<br/>(phase / lock-scope / run-test / approve)"] -.->|"Out-of-Band HostEvent"| Daemon
     Contract["AGENTS.md Contract"] -->|"Fail-Closed Compiler"| Daemon
-    Daemon -->|"Typed Action (NDJSON IPC)"| Kernel["Compiled Lean 4 Policy Kernel<br/>(64 Theorems, 0 sorry)"]
+    Daemon -->|"Typed Action (NDJSON IPC)"| Kernel["Lean 4 Zero-Opinion Microkernel<br/>(90 Theorems, 0 sorry, 17 Atomic Plugins)"]
     Kernel -->|"Allow / Deny + Repair Hint"| Daemon
     Daemon --> Audit["SHA-256 Hash-Chained Audit Log<br/>(verify-audit Lean Replay)"]
 ```
@@ -350,17 +367,20 @@ flowchart LR
 AgentCode/
 ├── AGENTS.md                         # Dogfooding formally enforced contract for this repo
 ├── examples/
-│   └── AGENTS.custom.md              # Full 3-layer example (extends + rules + plugins)
+│   ├── AGENTS.custom.md              # Full 3-layer example (extends + rules + plugins)
+│   └── AGENTS.research.md            # Pure zero-opinion microkernel Research Agent (`use:`)
 ├── kernel/                           # Lean 4 verified policy kernel (Lake 5.0 / Lean v4.37.1)
 │   ├── AgentGuard/
-│   │   ├── Types.lean                # CanonPath, AgentAction, HostEvent, CustomRule, Policy, GuardState
-│   │   ├── Semantics.lean            # baseStep, evalCustomRules, step, auditPolicy
-│   │   ├── Presets.lean              # Layer-1 official verified presets & monotonic join
+│   │   ├── Types.lean                # CanonPath, AgentAction (+fsCreate), HostEvent, Policy, GuardState
+│   │   ├── Microkernel.lean          # Zero-opinion slot-isolated microStep + 0-axiom trace lifting proofs
+│   │   ├── AtomicPlugins.lean        # 17 atomic law-carrying plugins, standalone proofs & composition corollary
+│   │   ├── Semantics.lean            # Legacy baseStep, evalCustomRules, auditPolicy
+│   │   ├── Presets.lean              # Official verified preset bundles & monotonic join
 │   │   ├── Plugin.lean               # Layer-3 GuardPlugin interface & composition meta-theorems
 │   │   ├── Examples/FinancePlugin.lean # Compiled Lean 4 domain plugin with domain theorems
 │   │   ├── Theorems.lean             # Single-step, meta-, preset & 8 long-horizon ValidTrace proofs
-│   │   └── Codec.lean                # JSON codec & fail-closed preset resolver
-│   └── Main.lean                     # Native NDJSON kernel daemon (`agent-guard-kernel`)
+│   │   └── Codec.lean                # JSON codec & fail-closed preset/plugin resolver
+│   └── Main.lean                     # Native NDJSON microkernel daemon (`agent-guard-kernel`)
 ├── proxy/                            # Rust runtime fence daemon, hooks, MCP proxy & compiler (edition 2024)
 │   └── src/
 │       ├── agents_md.rs              # Fail-closed AGENTS.md parser & conflict detector

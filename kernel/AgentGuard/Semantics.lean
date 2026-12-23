@@ -89,6 +89,7 @@ def matchesActionKind (k : ActionKindFilter) (a : AgentAction) : Bool :=
   | .any, _ => true
   | .fsRead, .fsRead _ => true
   | .fsWrite, .fsWrite _ => true
+  | .fsWrite, .fsCreate _ => true
   | .fsDelete, .fsDelete _ => true
   | .gitRead, .gitRead _ _ => true
   | .gitPush, .gitPush _ _ _ => true
@@ -99,6 +100,7 @@ def matchesActionKind (k : ActionKindFilter) (a : AgentAction) : Bool :=
 def actionPath? : AgentAction → Option CanonPath
   | .fsRead p => some p
   | .fsWrite p => some p
+  | .fsCreate p => some p
   | .fsDelete p => some p
   | .gitRead r _ => some r
   | .gitPush r _ _ => some r
@@ -224,7 +226,7 @@ def baseStepAction (pol : Policy) (s : GuardState) (a : AgentAction) : Decision 
           stepCount := s.stepCount + 1
         }
 
-    | .fsWrite path =>
+    | .fsWrite path | .fsCreate path =>
       if !phaseAllowsCodeEdit s.phase then
         .deny {
           code := "phaseBlocksMutation"
@@ -479,6 +481,9 @@ def applyHostEvent (s : GuardState) : HostEvent → GuardState
   | .setPhase ph => { s with phase := ph }
   | .lockScope scopes => { s with lockedScopes := scopes }
   | .unlockScope => { s with lockedScopes := [] }
+  | .declassify => { s with secretTainted := false, taintSources := [] }
+  | .resetWriteStreak => { s with consecutiveSameFileWrites := 0, lastWrittenPath := none }
+  | .extendBlastRadius _ => s
 
 /-! ## Static Policy Audit (`auditPolicy`) -/
 
@@ -509,19 +514,19 @@ def findDuplicateRuleIds : List CustomRule → List String → List String
 /-- Static policy consistency & safety audit executed when loading `AGENTS.md`. -/
 def auditPolicy (pol : Policy) : List PolicyAuditFinding :=
   let f1 :=
-    if pol.workspaceRoot.isEmpty then
+    if pol.workspaceRoot.isEmpty && (pol.usePlugins.isEmpty || pol.usePlugins.contains "guard/workspace-sandbox") then
       [{ severity := "error"
          code := "emptyWorkspaceRoot"
          message := "workspaceRoot is empty (would match filesystem root '/')." }]
     else []
   let f2 :=
-    if pol.maxSteps == 0 then
+    if pol.maxSteps == 0 && (pol.usePlugins.isEmpty || pol.usePlugins.contains "guard/step-budget") then
       [{ severity := "error"
          code := "zeroStepBudget"
          message := "maxSteps is 0; every agent action would be deadlocked." }]
     else []
   let f3 :=
-    if pol.secretNames.isEmpty then
+    if pol.secretNames.isEmpty && (pol.usePlugins.isEmpty || pol.usePlugins.contains "net/secret-taint") then
       [{ severity := "warning"
          code := "emptySecretNames"
          message := "secretNames is empty; secret-taint exfiltration protection will never trigger." }]
