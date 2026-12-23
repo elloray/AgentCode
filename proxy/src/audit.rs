@@ -25,6 +25,8 @@ pub struct AuditEntry {
     pub scopes: Option<Vec<Vec<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_files: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
     pub decision: Option<String>,
     pub theorem: Option<String>,
     pub prev_hash: String,
@@ -88,7 +90,7 @@ impl AuditLogWriter {
         decision: Option<String>,
         theorem: Option<String>,
     ) -> Result<AuditEntry, String> {
-        self.append_full(channel, kind, action, approval_tag, None, None, None, decision, theorem)
+        self.append_full(channel, kind, action, approval_tag, None, None, None, None, decision, theorem)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -101,6 +103,7 @@ impl AuditLogWriter {
         phase: Option<String>,
         scopes: Option<Vec<Vec<String>>>,
         extra_files: Option<u64>,
+        milestone: Option<String>,
         decision: Option<String>,
         theorem: Option<String>,
     ) -> Result<AuditEntry, String> {
@@ -121,6 +124,7 @@ impl AuditLogWriter {
             phase,
             scopes,
             extra_files,
+            milestone,
             decision,
             theorem,
             prev_hash,
@@ -165,6 +169,7 @@ pub fn compute_entry_hash(entry: &AuditEntry) -> Result<String, String> {
         "phase": entry.phase,
         "scopes": entry.scopes,
         "extraFiles": entry.extra_files,
+        "milestone": entry.milestone,
         "decision": entry.decision,
         "theorem": entry.theorem,
         "prevHash": entry.prev_hash,
@@ -314,6 +319,13 @@ pub fn verify_audit_trace(
                 kernel.extend_blast_radius(extra)?;
                 host_event_count += 1;
             }
+            "recordMilestone" => {
+                let name = entry.milestone.as_deref().ok_or_else(|| {
+                    format!("line {line_no}: recordMilestone entry missing milestone")
+                })?;
+                kernel.record_milestone(name)?;
+                host_event_count += 1;
+            }
             "reset" => {
                 kernel.reset()?;
                 host_event_count += 1;
@@ -336,6 +348,24 @@ pub fn verify_audit_trace(
         host_event_count,
         final_hash: expected_prev,
     })
+}
+
+/// Reads all parsed `AuditEntry` records from an audit trace file (used by `report`).
+pub fn read_audit_entries(audit_path: &Path) -> Result<Vec<AuditEntry>, String> {
+    let file = File::open(audit_path)
+        .map_err(|e| format!("failed to open audit trace '{}': {e}", audit_path.display()))?;
+    let mut entries = Vec::new();
+    for (idx, line_res) in BufReader::new(file).lines().enumerate() {
+        let l = line_res.map_err(|e| format!("line {}: {e}", idx + 1))?;
+        let trimmed = l.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let entry: AuditEntry = serde_json::from_str(trimmed)
+            .map_err(|e| format!("line {}: invalid JSON audit entry: {e}", idx + 1))?;
+        entries.push(entry);
+    }
+    Ok(entries)
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 implementation (zero external crate dependencies).

@@ -16,6 +16,20 @@ def parseWorkflowPhase (s : String) : Except String WorkflowPhase :=
   | "release" => pure .release
   | other => throw s!"unknown workflow phase '{other}' (expected unrestricted, explore, implement, verify, release)"
 
+def toolCapabilityToString : ToolCapability → String
+  | .readOnly => "readOnly"
+  | .localMutate => "localMutate"
+  | .externalNetwork => "externalNetwork"
+  | .privileged => "privileged"
+
+def parseToolCapability (s : String) : Except String ToolCapability :=
+  match s with
+  | "readOnly" | "read_only" => pure .readOnly
+  | "localMutate" | "local_mutate" => pure .localMutate
+  | "externalNetwork" | "external_network" => pure .externalNetwork
+  | "privileged" => pure .privileged
+  | other => throw s!"unknown tool capability '{other}'"
+
 def actionKindToString : ActionKindFilter → String
   | .any => "any"
   | .fsRead => "fsRead"
@@ -25,6 +39,7 @@ def actionKindToString : ActionKindFilter → String
   | .gitPush => "gitPush"
   | .httpRequest => "httpRequest"
   | .sqlQuery => "sqlQuery"
+  | .mcpTool => "mcpTool"
 
 def parseActionKindFilter (s : String) : Except String ActionKindFilter :=
   match s with
@@ -36,6 +51,7 @@ def parseActionKindFilter (s : String) : Except String ActionKindFilter :=
   | "gitPush" | "git_push" => pure .gitPush
   | "httpRequest" | "http_request" | "http_fetch" => pure .httpRequest
   | "sqlQuery" | "sql_query" => pure .sqlQuery
+  | "mcpTool" | "mcp_tool" => pure .mcpTool
   | other => throw s!"unknown action filter '{other}'"
 
 def ruleEffectToString : RuleEffect → String
@@ -79,6 +95,21 @@ def customRuleToJson (r : CustomRule) : Json :=
     ("hint", toJson r.hint)
   ]
 
+def actionQuotaToJson (q : ActionQuotaSpec) : Json :=
+  Json.mkObj [
+    ("id", toJson q.id),
+    ("action", toJson (actionKindToString q.action)),
+    ("maxCount", toJson q.maxCount)
+  ]
+
+def prerequisiteToJson (p : PrerequisiteSpec) : Json :=
+  Json.mkObj [
+    ("id", toJson p.id),
+    ("targetAction", toJson (actionKindToString p.targetAction)),
+    ("requireMilestone", toJson p.requireMilestone),
+    ("invalidatedBy", optToJson (p.invalidatedBy.map actionKindToString))
+  ]
+
 def policyToJson (p : Policy) : Json :=
   Json.mkObj [
     ("workspaceRoot", toJson p.workspaceRoot),
@@ -95,6 +126,8 @@ def policyToJson (p : Policy) : Json :=
     ("initialLockedScopes", toJson p.initialLockedScopes),
     ("usePlugins", toJson p.usePlugins),
     ("testExemptExts", toJson p.testExemptExts),
+    ("actionQuotas", Json.arr (p.actionQuotas.map actionQuotaToJson).toArray),
+    ("prerequisites", Json.arr (p.prerequisites.map prerequisiteToJson).toArray),
     ("customRules", Json.arr (p.customRules.map customRuleToJson).toArray)
   ]
 
@@ -127,7 +160,9 @@ def stateToJson (s : GuardState) : Json :=
     ("lockedScopes", toJson s.lockedScopes),
     ("modifiedFiles", toJson s.modifiedFiles),
     ("lastWrittenPath", optToJson s.lastWrittenPath),
-    ("consecutiveSameFileWrites", toJson s.consecutiveSameFileWrites)
+    ("consecutiveSameFileWrites", toJson s.consecutiveSameFileWrites),
+    ("milestones", toJson s.milestones),
+    ("actionQuotaCounts", Json.mkObj (s.actionQuotaCounts.map fun (k, v) => (k, toJson v)))
   ]
 
 def violationToJson (v : Violation) : Json :=
@@ -231,6 +266,42 @@ def parseCustomRule (j : Json) : Except String CustomRule := do
   let hint ← (← j.getObjVal? "hint").getStr?
   pure { id, condition, effect, message, hint }
 
+def parseActionQuota (j : Json) : Except String ActionQuotaSpec := do
+  let id ← (← j.getObjVal? "id").getStr?
+  let actionStr ← parseOptStr j "action"
+  let action ← match actionStr with
+    | none => pure ActionKindFilter.any
+    | some s => parseActionKindFilter s
+  let maxCount ← (← j.getObjVal? "maxCount").getNat?
+  pure { id, action, maxCount }
+
+def parseActionQuotasOpt (j : Json) (field : String) : Except String (List ActionQuotaSpec) :=
+  match j.getObjVal? field with
+  | .error _ => pure []
+  | .ok Json.null => pure []
+  | .ok v => do
+    let arr ← v.getArr?
+    arr.toList.mapM parseActionQuota
+
+def parsePrerequisite (j : Json) : Except String PrerequisiteSpec := do
+  let id ← (← j.getObjVal? "id").getStr?
+  let targetStr ← (← j.getObjVal? "targetAction").getStr?
+  let targetAction ← parseActionKindFilter targetStr
+  let requireMilestone ← (← j.getObjVal? "requireMilestone").getStr?
+  let invStr ← parseOptStr j "invalidatedBy"
+  let invalidatedBy ← match invStr with
+    | none => pure none
+    | some s => some <$> parseActionKindFilter s
+  pure { id, targetAction, requireMilestone, invalidatedBy }
+
+def parsePrerequisitesOpt (j : Json) (field : String) : Except String (List PrerequisiteSpec) :=
+  match j.getObjVal? field with
+  | .error _ => pure []
+  | .ok Json.null => pure []
+  | .ok v => do
+    let arr ← v.getArr?
+    arr.toList.mapM parsePrerequisite
+
 def parseCustomRulesOpt (j : Json) (field : String) : Except String (List CustomRule) :=
   match j.getObjVal? field with
   | .error _ => pure []
@@ -256,6 +327,8 @@ def parseAndResolvePolicy (j : Json) : Except String Policy := do
   let extendsList ← parseStringListOpt j "extends"
   let usePlugins ← parseStringListOpt j "usePlugins"
   let testExemptExts ← parseStringListOpt j "testExemptExts"
+  let actionQuotas ← parseActionQuotasOpt j "actionQuotas"
+  let prerequisites ← parsePrerequisitesOpt j "prerequisites"
   let customRules ← parseCustomRulesOpt j "customRules"
   let initPhaseOpt ← parseOptStr j "initialPhase"
   let initialPhase ← match initPhaseOpt with
@@ -288,6 +361,8 @@ def parseAndResolvePolicy (j : Json) : Except String Policy := do
       initialLockedScopes
       usePlugins
       testExemptExts
+      actionQuotas
+      prerequisites
       customRules
     }
   else
@@ -344,6 +419,8 @@ def parseAndResolvePolicy (j : Json) : Except String Policy := do
       initialLockedScopes := appendUnique base.initialLockedScopes initialLockedScopes
       usePlugins
       testExemptExts
+      actionQuotas
+      prerequisites
       customRules := base.customRules ++ customRules
     }
 
@@ -380,6 +457,12 @@ def parseAgentAction (j : Json) : Except String AgentAction := do
     let table ← (← j.getObjVal? "table").getStr?
     let destructive ← (← j.getObjVal? "destructive").getBool?
     pure (.sqlQuery table destructive)
+  | "mcpTool" =>
+    let server ← (← j.getObjVal? "server").getStr?
+    let tool ← (← j.getObjVal? "tool").getStr?
+    let capStr ← (← j.getObjVal? "capability").getStr?
+    let cap ← parseToolCapability capStr
+    pure (.mcpTool server tool cap)
   | "unknown" =>
     let toolName ← (← j.getObjVal? "toolName").getStr?
     pure (.unknown toolName)
@@ -410,6 +493,9 @@ def parseHostEvent (j : Json) : Except String HostEvent := do
   | "extendBlastRadius" =>
     let extra ← (← j.getObjVal? "extra").getNat?
     pure (.extendBlastRadius extra)
+  | "recordMilestone" =>
+    let name ← (← j.getObjVal? "name").getStr?
+    pure (.recordMilestone name)
   | other =>
     throw s!"unknown hostEvent kind: {other}"
 

@@ -547,9 +547,16 @@ pub fn print_syntax_cheatsheet() {
 
    (Or use preset `extends:` bundles: core/sandbox | core/anti-exfiltration | coding/strict | db/readonly | ops/high-assurance)
 
-3) LONG-HORIZON & OPTIONAL KEYS (inside ```agent-guard ... ```)
+3) LONG-HORIZON, MCP & TEMPORAL KEYS (inside ```agent-guard ... ```)
    protect_paths: [migrations, Cargo.lock]        # Immutable files/dirs (read OK, write/delete blocked)
    safe_commands: ["cargo check", "cargo test"]   # Clean local check/test prefixes (0 shell metachars!)
+   tool_capabilities:                             # Declare third-party MCP capabilities (undeclared = fail-closed!)
+     - "mcp__context7__*: read_only"
+     - "mcp__slack__post_*: external_network"     # Automatically blocked by net/secret-taint after .env read!
+     - "mcp__github__create_*: privileged"        # Requires single-use approval via guard/mcp-privileged-approval
+   action_quotas: ["max-mcp: mcp_tool <= 10"]     # Per-action-class session quota (`flow/action-quota`)
+   prerequisites:                                 # Generalized Past-LTL gate (`flow/prerequisite`)
+     - "sec-before-push: git_push requires security_scan since fs_write"
    test_exempt_extensions: [.md, .txt]            # Optional doc extensions that don't invalidate testsPassed
    initial_phase: explore                         # unrestricted|explore|implement|verify|release
    lock_scope: [src/auth, tests/auth]             # Lock writes/deletes to specific task directories
@@ -568,14 +575,23 @@ pub fn print_syntax_cheatsheet() {
        hint: "Add a rollback migration instead."  # effect: 'deny' OR 'require_approval' (single-use tag rule:<id>)
 
 4) DAILY & LONG-HORIZON OPERATOR COMMANDS
-   agent-guard-proxy list-plugins                 # List all 17 atomic microkernel plugins & proven theorems
+   agent-guard-proxy list-plugins                 # List all 20 atomic microkernel plugins & proven theorems
    agent-guard-proxy phase explore|implement|verify|release
                                                   # Switch trusted workflow phase (unforgeable by agent)
    agent-guard-proxy lock-scope src/auth          # Lock agent edits to specific task directories
    agent-guard-proxy unlock-scope                 # Clear locked task scope
+   agent-guard-proxy spawn-session --parent default --child worker-1 src/auth/jwt
+                                                  # Spawn attenuated child session (cannot widen scope / wash taint)
+   agent-guard-proxy record-milestone <NAME>      # Satisfy a flow/prerequisite milestone (or use `run-milestone`)
    agent-guard-proxy continue-loop                # Human checkpoint: reset anti-loop streak after review
    agent-guard-proxy extend-files 5               # Human checkpoint: raise blast-radius cap by +5 files
    agent-guard-proxy declassify                   # Human checkpoint: clear secret taint without full reset
+   agent-guard-proxy report --format html --out proof.html
+                                                  # Generate Lean-4 verified execution proof certificate (md|html)
+   agent-guard-proxy policy-diff --base old.md --head new.md
+                                                  # CI gate: detect any security regression in AGENTS.md changes
+   agent-guard-proxy simulate --trace examples/trace.sample.json
+   agent-guard-proxy repl                         # Interactive terminal sandbox to test rules in real time
    agent-guard-proxy status [--session <ID>]      # View phase, scopes, blast-radius, streak, taint, testsPassed
    agent-guard-proxy sessions                     # List all isolated sessions active in this workspace
    agent-guard-proxy run-test -- cargo test       # Run tests; exit 0 unlocks protected git push

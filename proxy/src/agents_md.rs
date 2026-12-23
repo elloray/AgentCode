@@ -1,4 +1,7 @@
-use crate::canonicalizer::{canonicalize_path, CustomRuleSpec, PolicyConfig, RuleConditionSpec};
+use crate::canonicalizer::{
+    canonicalize_path, ActionQuotaSpec, CustomRuleSpec, PolicyConfig, PrerequisiteSpec,
+    RuleConditionSpec, ToolCapabilityRule,
+};
 use crate::safe_exec::validate_safe_command_prefix;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -9,6 +12,7 @@ pub struct CompiledAgentsPolicy {
     pub policy: PolicyConfig,
     pub plugins: Vec<String>,
     pub safe_commands: Vec<String>,
+    pub tool_capabilities: Vec<ToolCapabilityRule>,
     pub block_count: usize,
     pub source_file: String,
     pub auto_protected_agents_md: bool,
@@ -45,6 +49,9 @@ struct RawBlockAccumulator {
     use_plugins: Vec<String>,
     plugins: Vec<String>,
     safe_commands: Vec<(usize, String)>,
+    tool_capabilities: Vec<(usize, String)>,
+    action_quotas: Vec<(usize, String)>,
+    prerequisites: Vec<(usize, String)>,
     test_exempt_exts: Vec<String>,
     protect_paths: Vec<(usize, String)>,
     lock_scopes: Vec<(usize, String)>,
@@ -83,6 +90,7 @@ pub fn load_policy_for_workspace(
                     policy: PolicyConfig::default_for_workspace(workspace)?,
                     plugins: vec![],
                     safe_commands: vec![],
+                    tool_capabilities: vec![],
                     block_count: 0,
                     source_file: "<default policy (no AGENTS.md found)>".to_string(),
                     auto_protected_agents_md: false,
@@ -125,6 +133,7 @@ pub fn compile_agents_md_str(
             policy,
             plugins: vec![],
             safe_commands: vec![],
+            tool_capabilities: vec![],
             block_count: 0,
             source_file: agents_md_path
                 .map(|p| p.display().to_string())
@@ -163,6 +172,8 @@ pub fn compile_agents_md_str(
             initial_locked_scopes: Vec::new(),
             use_plugins,
             test_exempt_exts,
+            action_quotas: Vec::new(),
+            prerequisites: Vec::new(),
             custom_rules: Vec::new(),
         }
     } else if !use_plugins.is_empty() {
@@ -205,6 +216,8 @@ pub fn compile_agents_md_str(
             initial_locked_scopes: Vec::new(),
             use_plugins,
             test_exempt_exts,
+            action_quotas: Vec::new(),
+            prerequisites: Vec::new(),
             custom_rules: Vec::new(),
         }
     } else {
@@ -233,6 +246,8 @@ pub fn compile_agents_md_str(
                 initial_locked_scopes: Vec::new(),
                 use_plugins: Vec::new(),
                 test_exempt_exts,
+                action_quotas: Vec::new(),
+                prerequisites: Vec::new(),
                 custom_rules: Vec::new(),
             }
         }
@@ -352,6 +367,29 @@ pub fn compile_agents_md_str(
         }
     }
 
+    let mut tool_capabilities = Vec::new();
+    for (ln, raw_tc) in acc.tool_capabilities {
+        tool_capabilities.push(parse_tool_capability_entry(ln, &raw_tc)?);
+    }
+
+    let mut seen_quota_ids = BTreeSet::new();
+    for (ln, raw_q) in acc.action_quotas {
+        let q = parse_action_quota_entry(ln, &raw_q)?;
+        if !seen_quota_ids.insert(q.id.clone()) {
+            return Err(format!("line {ln}: duplicate action_quotas id '{}'", q.id));
+        }
+        policy.action_quotas.push(q);
+    }
+
+    let mut seen_prereq_ids = BTreeSet::new();
+    for (ln, raw_p) in acc.prerequisites {
+        let p = parse_prerequisite_entry(ln, &raw_p)?;
+        if !seen_prereq_ids.insert(p.id.clone()) {
+            return Err(format!("line {ln}: duplicate prerequisites id '{}'", p.id));
+        }
+        policy.prerequisites.push(p);
+    }
+
     // Self-protect AGENTS.md so the agent cannot weaken its own contract at runtime.
     let auto_prot = maybe_auto_protect(&mut policy, workspace, agents_md_path)?;
 
@@ -359,6 +397,7 @@ pub fn compile_agents_md_str(
         policy,
         plugins,
         safe_commands,
+        tool_capabilities,
         block_count: acc.block_count,
         source_file: agents_md_path
             .map(|p| p.display().to_string())
@@ -400,6 +439,7 @@ fn finalize_rule(draft: RawRuleDraft, workspace: &Path) -> Result<CustomRuleSpec
         "git_push" | "gitPush" => "gitPush",
         "http_request" | "httpRequest" | "http_fetch" => "httpRequest",
         "sql_query" | "sqlQuery" => "sqlQuery",
+        "mcp_tool" | "mcpTool" => "mcpTool",
         other => {
             return Err(format!(
                 "line {ln}: custom rule '{id}' has unknown action '{other}' (fail-closed)"
@@ -638,6 +678,9 @@ fn parse_block(body: &str, start_line: usize, acc: &mut RawBlockAccumulator) -> 
             | "use"
             | "plugins"
             | "safe_commands"
+            | "tool_capabilities"
+            | "action_quotas"
+            | "prerequisites"
             | "test_exempt_extensions"
             | "protect_paths"
             | "lock_scope"
@@ -689,10 +732,11 @@ fn parse_block(body: &str, start_line: usize, acc: &mut RawBlockAccumulator) -> 
             unknown => {
                 return Err(format!(
                     "line {line_no}: unknown AGENTS.md rule key '{unknown}' rejected (fail-closed). \
-                     Valid keys: use, extends, plugins, safe_commands, test_exempt_extensions, rules, \
-                     protect_paths, lock_scope, secret_names, protected_branches, allowed_hosts, \
-                     require_tests_before_push, require_read_before_write, max_steps, \
-                     max_modified_files, max_consecutive_same_file_writes, initial_phase, inherit_defaults"
+                     Valid keys: use, extends, plugins, safe_commands, tool_capabilities, action_quotas, \
+                     prerequisites, test_exempt_extensions, rules, protect_paths, lock_scope, secret_names, \
+                     protected_branches, allowed_hosts, require_tests_before_push, \
+                     require_read_before_write, max_steps, max_modified_files, \
+                     max_consecutive_same_file_writes, initial_phase, inherit_defaults"
                 ));
             }
         }
@@ -795,6 +839,9 @@ fn push_list_item(
         "use" => acc.use_plugins.push(item),
         "plugins" => acc.plugins.push(item),
         "safe_commands" => acc.safe_commands.push((line_no, item)),
+        "tool_capabilities" => acc.tool_capabilities.push((line_no, item)),
+        "action_quotas" => acc.action_quotas.push((line_no, item)),
+        "prerequisites" => acc.prerequisites.push((line_no, item)),
         "test_exempt_extensions" => acc.test_exempt_exts.push(item),
         "protect_paths" => acc.protect_paths.push((line_no, item)),
         "lock_scope" => acc.lock_scopes.push((line_no, item)),
@@ -804,6 +851,110 @@ fn push_list_item(
         _ => return Err(format!("line {line_no}: internal error for key '{key}'")),
     }
     Ok(())
+}
+
+fn normalize_action_kind(ln: usize, raw: &str) -> Result<String, String> {
+    match raw.trim() {
+        "any" | "*" => Ok("any".to_string()),
+        "fs_read" | "fsRead" => Ok("fsRead".to_string()),
+        "fs_write" | "fsWrite" => Ok("fsWrite".to_string()),
+        "fs_delete" | "fsDelete" => Ok("fsDelete".to_string()),
+        "git_read" | "gitRead" => Ok("gitRead".to_string()),
+        "git_push" | "gitPush" => Ok("gitPush".to_string()),
+        "http_request" | "httpRequest" | "http_fetch" => Ok("httpRequest".to_string()),
+        "sql_query" | "sqlQuery" => Ok("sqlQuery".to_string()),
+        "mcp_tool" | "mcpTool" => Ok("mcpTool".to_string()),
+        other => Err(format!("line {ln}: unknown action kind '{other}' (fail-closed)")),
+    }
+}
+
+/// Parses `"<pattern>: <read_only|local_mutate|external_network|privileged>"`.
+fn parse_tool_capability_entry(ln: usize, raw: &str) -> Result<ToolCapabilityRule, String> {
+    let Some((pat_raw, cap_raw)) = raw.rsplit_once(':') else {
+        return Err(format!(
+            "line {ln}: invalid tool_capabilities entry '{raw}' (expected 'pattern: capability')"
+        ));
+    };
+    let pattern = pat_raw.trim().to_string();
+    if pattern.is_empty() || pattern.contains(char::is_whitespace) {
+        return Err(format!("line {ln}: invalid tool pattern '{pattern}'"));
+    }
+    let capability = match cap_raw.trim() {
+        "read_only" | "readOnly" => "readOnly".to_string(),
+        "local_mutate" | "localMutate" => "localMutate".to_string(),
+        "external_network" | "externalNetwork" => "externalNetwork".to_string(),
+        "privileged" => "privileged".to_string(),
+        other => {
+            return Err(format!(
+                "line {ln}: invalid tool capability '{other}' (expected read_only, local_mutate, external_network, or privileged)"
+            ));
+        }
+    };
+    Ok(ToolCapabilityRule {
+        pattern,
+        capability,
+    })
+}
+
+/// Parses `"<id>: <action> <= <max_count>"` (e.g. `"max-deletes: fs_delete <= 2"`).
+fn parse_action_quota_entry(ln: usize, raw: &str) -> Result<ActionQuotaSpec, String> {
+    let Some((id_raw, rest)) = raw.split_once(':') else {
+        return Err(format!(
+            "line {ln}: invalid action_quotas entry '{raw}' (expected 'id: action <= max_count')"
+        ));
+    };
+    let id = id_raw.trim().to_string();
+    if id.is_empty() {
+        return Err(format!("line {ln}: empty id in action_quotas"));
+    }
+    let Some((act_raw, num_raw)) = rest.split_once("<=") else {
+        return Err(format!(
+            "line {ln}: invalid action_quotas '{raw}' (missing '<= <max_count>')"
+        ));
+    };
+    let action = normalize_action_kind(ln, act_raw)?;
+    let max_count = num_raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("line {ln}: invalid max_count '{}' in action_quotas", num_raw.trim()))?;
+    Ok(ActionQuotaSpec {
+        id,
+        action,
+        max_count,
+    })
+}
+
+/// Parses `"<id>: <target_action> requires <milestone> [since <invalidator_action>]"`.
+fn parse_prerequisite_entry(ln: usize, raw: &str) -> Result<PrerequisiteSpec, String> {
+    let Some((id_raw, rest)) = raw.split_once(':') else {
+        return Err(format!(
+            "line {ln}: invalid prerequisites entry '{raw}' (expected 'id: action requires milestone [since action]')"
+        ));
+    };
+    let id = id_raw.trim().to_string();
+    if id.is_empty() {
+        return Err(format!("line {ln}: empty id in prerequisites"));
+    }
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.len() == 3 && tokens[1] == "requires" {
+        Ok(PrerequisiteSpec {
+            id,
+            target_action: normalize_action_kind(ln, tokens[0])?,
+            require_milestone: tokens[2].to_string(),
+            invalidated_by: None,
+        })
+    } else if tokens.len() == 5 && tokens[1] == "requires" && tokens[3] == "since" {
+        Ok(PrerequisiteSpec {
+            id,
+            target_action: normalize_action_kind(ln, tokens[0])?,
+            require_milestone: tokens[2].to_string(),
+            invalidated_by: Some(normalize_action_kind(ln, tokens[4])?),
+        })
+    } else {
+        Err(format!(
+            "line {ln}: invalid prerequisites entry '{raw}' (expected 'id: <action> requires <milestone> [since <action>]')"
+        ))
+    }
 }
 
 fn strip_inline_comment(line: &str) -> String {
@@ -1074,5 +1225,33 @@ max_consecutive_same_file_writes: 4
         );
         let sc_bad = "```agent-guard\nsafe_commands:\n  - \"bash\"\n```\n";
         assert!(compile_agents_md_str(sc_bad, Path::new("/tmp"), None, true).is_err());
+
+        // v1.1: tool_capabilities, action_quotas, prerequisites!
+        let v11_md = r#"
+```agent-guard
+use:
+  - guard/fail-closed-unknown
+  - guard/mcp-privileged-approval
+  - flow/action-quota
+  - flow/prerequisite
+tool_capabilities:
+  - "mcp__context7__*: read_only"
+  - "mcp__slack__post_*: external_network"
+  - "mcp__github__create_*: privileged"
+action_quotas:
+  - "max-http: http_request <= 3"
+prerequisites:
+  - "sec-before-push: git_push requires security_scan since fs_write"
+```
+"#;
+        let compiled_v11 = compile_agents_md_str(v11_md, Path::new("/tmp"), None, true).unwrap();
+        assert_eq!(compiled_v11.tool_capabilities.len(), 3);
+        assert_eq!(compiled_v11.policy.action_quotas.len(), 1);
+        assert_eq!(compiled_v11.policy.action_quotas[0].max_count, 3);
+        assert_eq!(compiled_v11.policy.prerequisites.len(), 1);
+        assert_eq!(
+            compiled_v11.policy.prerequisites[0].require_milestone,
+            "security_scan"
+        );
     }
 }

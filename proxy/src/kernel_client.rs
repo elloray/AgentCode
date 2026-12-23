@@ -25,6 +25,10 @@ pub struct GuardStateSummary {
     pub last_written_path: Option<Vec<String>>,
     #[serde(default)]
     pub consecutive_same_file_writes: u64,
+    #[serde(default)]
+    pub milestones: Vec<String>,
+    #[serde(default)]
+    pub action_quota_counts: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -236,6 +240,17 @@ impl KernelClient {
             "event": {
                 "kind": "extendBlastRadius",
                 "extra": extra,
+            }
+        });
+        self.send_raw(&req)
+    }
+
+    pub fn record_milestone(&mut self, name: &str) -> Result<Value, String> {
+        let req = json!({
+            "cmd": "hostEvent",
+            "event": {
+                "kind": "recordMilestone",
+                "name": name,
             }
         });
         self.send_raw(&req)

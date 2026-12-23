@@ -431,6 +431,14 @@ theorem taint_monotone (pol : Policy) (s s' : GuardState) (a : AgentAction)
     · split at hb; · cases hb
       cases hb; exact ht
     · cases hb; exact ht
+  | mcpTool server tool cap =>
+    dsimp at hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb
+    · split at hb; · cases hb
+      cases hb; exact ht
+    · cases hb; exact ht
 
 /-- Theorem 14 (Secret Read Taints Session):
     Reading any secret path unconditionally sets `secretTainted = true`. -/
@@ -495,6 +503,14 @@ theorem readPaths_only_grow_via_fsRead (pol : Policy) (s s' : GuardState)
     · split at hb; · cases hb
       cases hb; exact Or.inl hmem
     · cases hb; exact Or.inl hmem
+  | mcpTool server tool cap =>
+    dsimp at hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb
+    · split at hb; · cases hb
+      cases hb; exact Or.inl hmem
+    · cases hb; exact Or.inl hmem
 
 theorem base_agent_cannot_forge_approval (pol : Policy) (s sBase : GuardState) (a : AgentAction)
     (hb : baseStep pol s a = .allow sBase) :
@@ -534,6 +550,14 @@ theorem base_agent_cannot_forge_approval (pol : Policy) (s sBase : GuardState) (
     cases ha; intro _ ht; exact ht
   | sqlQuery table destructive =>
     dsimp at ha
+    split at ha; · cases ha
+    split at ha
+    · split at ha; · cases ha
+      cases ha; intro tag ht; exact mem_consumeOne_imp_mem _ tag _ ht
+    · cases ha; intro _ ht; exact ht
+  | mcpTool server tool cap =>
+    dsimp at ha
+    split at ha; · cases ha
     split at ha; · cases ha
     split at ha
     · split at ha; · cases ha
@@ -616,6 +640,14 @@ theorem agent_cannot_forge_test_pass (pol : Policy) (s s' : GuardState) (a : Age
     · split at hb; · cases hb
       cases hb; exact hfalse
     · cases hb; exact hfalse
+  | mcpTool server tool cap =>
+    dsimp at hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb
+    · split at hb; · cases hb
+      cases hb; exact hfalse
+    · cases hb; exact hfalse
 
 /-- Theorem 18 (Single-Step Budget Preservation):
     Any allowed step stays within `pol.maxSteps`. -/
@@ -658,6 +690,14 @@ theorem step_preserves_budget (pol : Policy) (s s' : GuardState) (a : AgentActio
     cases hb; dsimp; omega
   | sqlQuery table destructive =>
     dsimp at hb
+    split at hb; · cases hb
+    split at hb
+    · split at hb; · cases hb
+      cases hb; dsimp; omega
+    · cases hb; dsimp; omega
+  | mcpTool server tool cap =>
+    dsimp at hb
+    split at hb; · cases hb
     split at hb; · cases hb
     split at hb
     · split at hb; · cases hb
@@ -713,6 +753,14 @@ theorem agent_cannot_change_phase (pol : Policy) (s s' : GuardState) (a : AgentA
     · split at hb; · cases hb
       cases hb; rfl
     · cases hb; rfl
+  | mcpTool server tool cap =>
+    dsimp at hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb
+    · split at hb; · cases hb
+      cases hb; rfl
+    · cases hb; rfl
 
 /-- Theorem 20 (No Self-Scope-Widening): No agent action can ever alter `s.lockedScopes`. -/
 theorem agent_cannot_widen_scope (pol : Policy) (s s' : GuardState) (a : AgentAction)
@@ -754,6 +802,14 @@ theorem agent_cannot_widen_scope (pol : Policy) (s s' : GuardState) (a : AgentAc
     cases hb; rfl
   | sqlQuery table destructive =>
     dsimp at hb
+    split at hb; · cases hb
+    split at hb
+    · split at hb; · cases hb
+      cases hb; rfl
+    · cases hb; rfl
+  | mcpTool server tool cap =>
+    dsimp at hb
+    split at hb; · cases hb
     split at hb; · cases hb
     split at hb
     · split at hb; · cases hb
@@ -929,6 +985,14 @@ theorem step_preserves_blast_radius (pol : Policy) (s s' : GuardState) (a : Agen
     · split at hb; · cases hb
       cases hb; exact hinit
     · cases hb; exact hinit
+  | mcpTool server tool cap =>
+    dsimp at hb
+    split at hb; · cases hb
+    split at hb; · cases hb
+    split at hb
+    · split at hb; · cases hb
+      cases hb; exact hinit
+    · cases hb; exact hinit
 
 /-- Theorem 27 (Single-Step Anti-Loop Circuit Breaker Bound):
     When `pol.maxConsecutiveSameFileWrites > 0`, no allowed action can exceed the streak cap. -/
@@ -1007,6 +1071,14 @@ theorem step_preserves_write_loop_bound (pol : Policy) (s s' : GuardState) (a : 
     cases hb; exact hinit
   | sqlQuery table destructive =>
     dsimp at hb
+    split at hb; · cases hb
+    split at hb
+    · split at hb; · cases hb
+      cases hb; exact hinit
+    · cases hb; exact hinit
+  | mcpTool server tool cap =>
+    dsimp at hb
+    split at hb; · cases hb
     split at hb; · cases hb
     split at hb
     · split at hb; · cases hb

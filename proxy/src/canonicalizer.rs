@@ -33,11 +33,45 @@ pub enum CanonicalAction {
     },
     #[serde(rename = "sqlQuery")]
     SqlQuery { table: String, destructive: bool },
+    #[serde(rename = "mcpTool")]
+    McpTool {
+        server: String,
+        tool: String,
+        capability: String,
+    },
     #[serde(rename = "unknown")]
     Unknown {
         #[serde(rename = "toolName")]
         tool_name: String,
     },
+}
+
+/// Declarative third-party MCP tool capability mapping (`tool_capabilities:` in AGENTS.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCapabilityRule {
+    pub pattern: String,
+    pub capability: String,
+}
+
+/// Declarative per-action session quota (`action_quotas:` in AGENTS.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionQuotaSpec {
+    pub id: String,
+    pub action: String,
+    pub max_count: u64,
+}
+
+/// Declarative Past-LTL prerequisite (`prerequisites:` in AGENTS.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrerequisiteSpec {
+    pub id: String,
+    pub target_action: String,
+    pub require_milestone: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated_by: Option<String>,
 }
 
 /// Layer-2 declarative custom rule condition mirrored in `AgentGuard.RuleCondition`.
@@ -98,6 +132,10 @@ pub struct PolicyConfig {
     pub use_plugins: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_exempt_exts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_quotas: Vec<ActionQuotaSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prerequisites: Vec<PrerequisiteSpec>,
     #[serde(default)]
     pub custom_rules: Vec<CustomRuleSpec>,
 }
@@ -134,6 +172,8 @@ impl PolicyConfig {
             initial_locked_scopes: vec![],
             use_plugins: vec![],
             test_exempt_exts: vec![],
+            action_quotas: vec![],
+            prerequisites: vec![],
             custom_rules: vec![],
         })
     }
@@ -357,16 +397,17 @@ pub fn canonicalize_mcp_tool_call(
     arguments: &Value,
     workspace_root: &Path,
 ) -> CanonicalAction {
-    canonicalize_mcp_tool_call_with_safe_commands(tool_name, arguments, workspace_root, &[])
+    canonicalize_mcp_tool_call_full(tool_name, arguments, workspace_root, &[], &[])
 }
 
-/// Same as `canonicalize_mcp_tool_call`, passing optional `AGENTS.md` `safe_commands` allowlist
-/// into Safe-Exec for `Bash`/`Shell`/`Terminal` tool calls.
-pub fn canonicalize_mcp_tool_call_with_safe_commands(
+/// Full canonicalizer supporting both Safe-Exec `safe_commands` AND declared third-party MCP
+/// `tool_capabilities` (`readOnly | localMutate | externalNetwork | privileged`).
+pub fn canonicalize_mcp_tool_call_full(
     tool_name: &str,
     arguments: &Value,
     workspace_root: &Path,
     safe_commands: &[String],
+    tool_capabilities: &[ToolCapabilityRule],
 ) -> CanonicalAction {
     let args = match arguments.as_object() {
         Some(obj) => obj,
@@ -532,11 +573,40 @@ pub fn canonicalize_mcp_tool_call_with_safe_commands(
             CanonicalAction::SqlQuery { table, destructive }
         }
 
-        // Everything else fails closed!
-        _ => CanonicalAction::Unknown {
-            tool_name: tool_name.to_string(),
-        },
+        // Declared third-party MCP tools (or fail-closed Unknown if undeclared!)
+        other => {
+            for rule in tool_capabilities {
+                let matched = if let Some(prefix) = rule.pattern.strip_suffix('*') {
+                    other.starts_with(prefix)
+                } else {
+                    other == rule.pattern
+                };
+                if matched {
+                    let (server, tool) = parse_mcp_server_and_tool(other);
+                    return CanonicalAction::McpTool {
+                        server,
+                        tool,
+                        capability: rule.capability.clone(),
+                    };
+                }
+            }
+            CanonicalAction::Unknown {
+                tool_name: other.to_string(),
+            }
+        }
     }
+}
+
+fn parse_mcp_server_and_tool(raw: &str) -> (String, String) {
+    if let Some(rest) = raw.strip_prefix("mcp__") {
+        if let Some((srv, tool)) = rest.split_once("__") {
+            return (srv.to_string(), tool.to_string());
+        }
+    }
+    if let Some((srv, tool)) = raw.split_once(':') {
+        return (srv.to_string(), tool.to_string());
+    }
+    ("custom".to_string(), raw.to_string())
 }
 
 #[cfg(test)]

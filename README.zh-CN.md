@@ -4,7 +4,7 @@
 
 **面向 AI Agent 的零业务公理形式化微内核与可组合插件防火墙 —— 无强制预设规则，按需勾选带 Lean 4 数学证明的原子插件或自定义规则，组合后全部安全定理自动同时成立。**
 
-Lean 4 零假设微内核 (`agent-guard-kernel`) · 17 个原子带证明插件 · 多会话统一 Unix Socket 栅栏 (`agent-guard-proxy`)
+Lean 4 零假设微内核 (`agent-guard-kernel`) · 20 个原子带证明插件 · 多会话与子 Agent 权限衰减栅栏 (`agent-guard-proxy`)
 
 [English](README.md) · **简体中文**
 
@@ -12,7 +12,7 @@ Lean 4 零假设微内核 (`agent-guard-kernel`) · 17 个原子带证明插件 
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563eb.svg" alt="License: MIT" height="20" /></a>
   <a href="kernel/lean-toolchain"><img src="https://img.shields.io/badge/Lean%204-v4.37.1-7c3aed.svg" alt="Lean 4 v4.37.1" height="20" /></a>
   <a href="proxy/Cargo.toml"><img src="https://img.shields.io/badge/Rust-Edition%202024-ea580c.svg" alt="Rust Edition 2024" height="20" /></a>
-  <a href="#形式化安全保证与实测"><img src="https://img.shields.io/badge/Proofs-90%20%E6%9D%A1%E5%AE%9A%E7%90%86%20%7C%200%20sorry-16a34a.svg" alt="90 条定理, 0 sorry" height="20" /></a>
+  <a href="#形式化安全保证与实测"><img src="https://img.shields.io/badge/Proofs-96%20%E6%9D%A1%E5%AE%9A%E7%90%86%20%7C%200%20sorry-16a34a.svg" alt="96 条定理, 0 sorry" height="20" /></a>
   <a href="#性能与核验实测"><img src="https://img.shields.io/badge/%E5%88%A4%E5%AE%9A%E5%BB%B6%E8%BF%9F-15--76%20%C2%B5s-0891b2.svg" alt="判定延迟: 15-76 us" height="20" /></a>
   <a href="#运行时栅栏接入"><img src="https://img.shields.io/badge/Fence-Claude%20%2B%20Cursor%20%2B%20MCP-4f46e5.svg" alt="Claude + Cursor + MCP" height="20" /></a>
 </p>
@@ -29,10 +29,10 @@ Lean 4 零假设微内核 (`agent-guard-kernel`) · 17 个原子带证明插件 
 
 **LeanAgentGuard** 将 `AGENTS.md` 策略契约编译为**原生编译的 Lean 4 状态转移内核**，外层包裹薄型、Fail-Closed 的 **Rust MCP stdio 透明代理** —— 在**几十微秒内**强制执行经数学证明的单步与多步安全不变量。
 
-- **零业务公理微内核（Zero-Opinion Microkernel）** —— [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean) 中**不硬编码任何一条业务规则**，全部能力拆分为 **17 个状态完全隔离的原子插件**，通过 `use:` 自由拼接：联网调研 Agent 可以只选 `[net/host-allowlist, db/readonly, guard/step-budget]` 做到零 Coding 误拦；Coding Agent 可以选用不拦新建文件的 `coding/read-before-overwrite` + 超长流程插件。
-- **零公理核心组合元定理** —— 全部 **90 条 Lean 4 机器检查定理（0 `sorry`）**中，微内核 3 条主组合定理（`microStep_veto_enforced`、`microStep_projects_slot`、`microTrace_projects_to_slot`）更是**零公理依赖**（纯构造类型论证明）—— 证明了任意插件组合都会自动继承每个被选插件的多步轨迹安全定理，绝不互相干扰。
-- **超长流程硬刹车 + 人类检查点（Human Checkpoints）** —— 在强制执行阶段相位门、目录作用域锁、爆炸半径、防死循环熔断与读密隔离的同时，配套带审计的受控检查点命令（`continue-loop`、`extend-files`、`declassify`），让栅栏成为“安全刹车”而非死胡同。
-- **自然语言自动形式化 + Lean 4 自动自检** —— 直接用中英文大白话运行 `agent-guard-proxy draft "..."`，自动解析生成标准 ```` ```agent-guard ```` 规则、输出「意图 → 规则 → Lean 4 定理」对照表，并自动送进编译好的 Lean 4 内核跑通语法与静态审计自检后再落地。
+- **零业务公理微内核（Zero-Opinion Microkernel）** —— [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean) 中**不硬编码任何一条业务规则**，全部能力拆分为 **20 个状态完全隔离的原子插件**，通过 `use:` 自由拼接。
+- **零公理核心组合元定理** —— 全部 **96 条 Lean 4 机器检查定理（0 `sorry`）**中，微内核 3 条主组合定理（`microStep_veto_enforced`、`microStep_projects_slot`、`microTrace_projects_to_slot`）更是**零公理依赖**（纯构造类型论证明）—— 任意插件组合都会自动继承每个被选插件的多步轨迹安全定理，绝不互相干扰。
+- **第三方 MCP 能力分级 + 通用时序原语 + 子 Agent 权限衰减** —— 通过 `tool_capabilities:` 分级治理外部 MCP（读 `.env` 后自动封死 Slack/GitHub 等外发 MCP，堵死跨 MCP 泄密侧信道）；通过 `flow/action-quota`（动作配额）与 `flow/prerequisite`（通用 Past-LTL 里程碑门禁）支持任意多步时序规则；通过 `spawn-session` 派生子 Agent 并数学保证绝不突破父目录锁、绝不洗白污点。
+- **沙盘模拟、PR 证明卡与 CI 防降级门禁** —— 上线前用 `simulate` / `repl` 微秒级演练规则；跑完用 `report --format md|html` 生成经 Lean 4 验真的执行证明卡贴入 PR；CI 用 `policy-diff` 自动拦下任何偷偷削弱 `AGENTS.md` 的改动。
 - **Fail-Closed Rust 信任根（TCB）边界** —— 即便目标文件尚未创建也通过 OS `realpath` 消解软链逃逸、消除 `..`、拦截 URL userinfo 欺骗（`https://allowed.com@evil.com`）、剥离 SQL 注释并识别多语句 SQL、自动防自篡改 `AGENTS.md`，且对未识别工具默认拒绝。
 - **证明驱动自修复（Proof-Guided Repair）** —— 拦截 MCP 工具调用时返回结构化 `isError: true` 响应，精确告知违背的 Lean 定理名、错误码、所需审批令牌与修复建议，引导 Agent 自我修正而非盲目重试。
 
@@ -48,7 +48,7 @@ Lean 4 零假设微内核 (`agent-guard-kernel`) · 17 个原子带证明插件 
 
 ## 形式化安全保证与实测
 
-位于 [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean)、[`AtomicPlugins.lean`](kernel/AgentGuard/AtomicPlugins.lean)、[`Theorems.lean`](kernel/AgentGuard/Theorems.lean)、[`Plugin.lean`](kernel/AgentGuard/Plugin.lean) 与 [`FinancePlugin.lean`](kernel/AgentGuard/Examples/FinancePlugin.lean) 的全部 **90 条定理** 均通过 Lean 4（`v4.37.1`）内核检查，**零 `sorryAx`**（微内核 3 条主组合定理甚至**零公理依赖**）。
+位于 [`Microkernel.lean`](kernel/AgentGuard/Microkernel.lean)、[`AtomicPlugins.lean`](kernel/AgentGuard/AtomicPlugins.lean)、[`Theorems.lean`](kernel/AgentGuard/Theorems.lean)、[`Plugin.lean`](kernel/AgentGuard/Plugin.lean) 与 [`FinancePlugin.lean`](kernel/AgentGuard/Examples/FinancePlugin.lean) 的全部 **96 条定理** 均通过 Lean 4（`v4.37.1`）内核检查，**零 `sorryAx`**（微内核 3 条主组合定理甚至**零公理依赖**）。
 
 ### 零业务公理微内核主元定理
 
@@ -90,9 +90,11 @@ Lean 4 零假设微内核 (`agent-guard-kernel`) · 17 个原子带证明插件 
 
 | 核验项 | 结果 | 说明 |
 | :--- | :--- | :--- |
-| **Lean 4 微内核构建与证明检查** | **37 / 37 目标通过** | 零错误、零警告、**90 条定理、0 `sorryAx`**（3 条核心组合定理 **0 公理依赖**） |
-| **Rust Safe-Exec / 自然语言生成 / 编译器单测** | **25 / 25 单元测试通过** | 覆盖 `--no-verify`、`rg`/`sed`/`find`、`safe_commands`、纯 `use:` 微内核、`setup-cursor`、NIST SHA-256 |
+| **Lean 4 微内核构建与证明检查** | **37 / 37 目标通过** | 零错误、零警告、**96 条定理、0 `sorryAx`**（3 条核心组合定理 **0 公理依赖**） |
+| **Rust Safe-Exec / 防降级 / 自然语言 / 编译器单测** | **26 / 26 单元测试通过** | 覆盖 `--no-verify`、`rg`/`sed`/`find`、`safe_commands`、`tool_capabilities`、`action_quotas`、`prerequisites`、`policy-diff`、NIST SHA-256 |
+| **v1.1 全量优化端到端（`demo-v1`）** | **13 / 13 断言通过** | 验证跨 MCP 泄密阻断、高危 MCP 单次审批、动作配额、Past-LTL 前置里程碑、子 Agent 权限衰减与污点继承、`report` 证明卡、`policy-diff` |
 | **零假设微内核端到端（`demo-microkernel`）** | **13 / 13 断言通过** | 验证零强制公理调研 Agent + `coding/read-before-overwrite` 新建放行 + 人工检查点（`continue-loop`/`extend-files`/`declassify`）+ Lean 重放 |
+| **沙盘模拟器回放（`simulate`）** | **11 / 11 步骤通过** | 回放 `examples/trace.sample.json`，单步 23–87 µs |
 | **根目录 `AGENTS.md` 端到端测试（`demo`）** | **19 / 19 断言通过** | 在微内核上单次端到端判定耗时 **15–76 µs** |
 | **三层规则端到端测试（`demo-layers`）** | **10 / 10 断言通过** | 验证官方规则集防削弱、`db/readonly`、自定义规则、防重放与 `finance` 插件 |
 | **实时 Unix Socket 栅栏测试（`demo-fence`）** | **15 / 15 断言通过** | 验证跨通道 `Bash cat .env` → MCP `http_fetch` 污点拦死、按 `session_id` 多会话隔离 + SHA-256 与 Lean 重放校验 |
@@ -259,10 +261,17 @@ agent-guard-proxy syntax
 ### 4. 运行端到端对抗验证 Demo
 
 ```sh
+# v1.1 全量优化验证（第三方 MCP 分级 + 跨 MCP 防泄密 + 动作配额 + Past-LTL 前置条件 + 子 Agent 衰减 + 证明报告 + 防降级 diff）
+./proxy/target/release/agent-guard-proxy demo-v1
+
+# 策略沙盘回放与交互式 REPL
+./proxy/target/release/agent-guard-proxy simulate --trace examples/trace.sample.json
+./proxy/target/release/agent-guard-proxy repl
+
 # 零业务公理微内核验证（调研 Agent + coding/read-before-overwrite + 人工检查点 + Lean 重放）
 ./proxy/target/release/agent-guard-proxy demo-microkernel
 
-# 查看全部 17 个原子微内核插件与各自对应的 Lean 4 定理
+# 查看全部 20 个原子微内核插件与各自对应的 Lean 4 定理
 ./proxy/target/release/agent-guard-proxy list-plugins
 
 # 超长流程时序栅栏验证（explore->implement->verify->release 相位门 + lock-scope + 防死循环 + 爆炸半径 + Lean 重放）
@@ -350,7 +359,7 @@ flowchart LR
     MCP["MCP stdio 透明代理"] -->|"Unix Socket"| Daemon
     Host["操作员 / 可信宿主 CLI<br/>(phase / lock-scope / run-test / approve)"] -.->|"带外 HostEvent"| Daemon
     Contract["AGENTS.md 策略契约"] -->|"Fail-Closed 编译器"| Daemon
-    Daemon -->|"强类型动作 (NDJSON IPC)"| Kernel["Lean 4 零业务公理微内核<br/>(90 条定理, 0 sorry, 17 原子插件)"]
+    Daemon -->|"强类型动作 (NDJSON IPC)"| Kernel["Lean 4 零业务公理微内核<br/>(96 条定理, 0 sorry, 20 原子插件)"]
     Kernel -->|"Allow / Deny + 修复建议"| Daemon
     Daemon --> Audit["SHA-256 哈希链审计日志<br/>(verify-audit Lean 重放校验)"]
 ```
@@ -368,12 +377,13 @@ AgentCode/
 ├── AGENTS.md                         # 本仓库自举的形式化执行契约
 ├── examples/
 │   ├── AGENTS.custom.md              # 完整三层示例（extends + rules + plugins）
-│   └── AGENTS.research.md            # 纯微内核调研 Agent 示例（use:，零强制基础公理）
+│   ├── AGENTS.research.md            # 纯微内核调研 Agent 示例（use:，零强制基础公理）
+│   └── trace.sample.json             # `simulate` 策略回放回归脚本示例
 ├── kernel/                           # Lean 4 形式化策略内核（Lake 5.0 / Lean v4.37.1）
 │   ├── AgentGuard/
-│   │   ├── Types.lean                # CanonPath、AgentAction（含 fsCreate）、HostEvent、Policy、GuardState
+│   │   ├── Types.lean                # CanonPath、AgentAction（含 fsCreate、mcpTool）、HostEvent、Policy
 │   │   ├── Microkernel.lean          # 零业务公理状态隔离微内核 + 0 公理多步轨迹提升主定理
-│   │   ├── AtomicPlugins.lean        # 17 个原子带证明插件、独立定理与零假设组合推论
+│   │   ├── AtomicPlugins.lean        # 20 个原子带证明插件、独立定理与子 Agent 权限衰减证明
 │   │   ├── Semantics.lean            # 兼容层 baseStep、evalCustomRules、auditPolicy
 │   │   ├── Presets.lean              # 官方认证预设包与单调合并
 │   │   ├── Plugin.lean               # 第 3 层 GuardPlugin 接口与组合元定理
@@ -383,17 +393,20 @@ AgentCode/
 │   └── Main.lean                     # 原生 NDJSON 微内核守护进程（agent-guard-kernel）
 ├── proxy/                            # Rust 运行时栅栏守护进程、Hooks、MCP 代理与编译器（edition 2024）
 │   └── src/
-│       ├── agents_md.rs              # Fail-Closed AGENTS.md 解析器与冲突检测器
-│       ├── canonicalizer.rs          # 防软链路径、严格 URL、SQL 与内置工具规范化器
-│       ├── cli_ux.rs                 # 零语法 init、setup-claude --write、doctor 与 syntax 速查卡
+│       ├── agents_md.rs              # Fail-Closed AGENTS.md 解析器（use/tool_capabilities/quotas/prerequisites）
+│       ├── canonicalizer.rs          # 防软链路径、FsCreate/FsWrite、URL、SQL 与第三方 MCP 能力映射
+│       ├── cli_ux.rs                 # 零语法 init、setup-claude/setup-cursor --write、doctor 与 syntax 速查卡
 │       ├── nl_draft.rs               # 中英文自然语言规则自动形式化 + Lean 4 自动自检
-│       ├── safe_exec.rs              # Fail-Closed Safe-Exec 解析器（拦截 --no-verify、curl -d @file）
+│       ├── policy_diff.rs            # CI 单调策略防降级门禁（对比 base vs head AGENTS.md）
+│       ├── report.rs                 # 经 Lean 4 重放验真的执行证明卡生成器（Markdown / HTML）
+│       ├── sim.rs                    # 策略回放模拟器（simulate）与交互式沙盘（repl）
+│       ├── safe_exec.rs              # Fail-Closed Safe-Exec 解析器 + 可配置 safe_commands 白名单
 │       ├── audit.rs                  # 纯 Rust SHA-256 哈希链审计日志与 Lean 4 重放校验器
-│       ├── daemon.rs                 # 按工作区共享的 Unix Socket 栅栏守护进程与内核自动发现
-│       ├── hook.rs                   # Claude Code / Cursor PreToolUse Hook 处理器与 setup-claude
-│       ├── kernel_client.rs          # 常驻 Lean 4 内核 NDJSON stdio IPC 客户端
+│       ├── daemon.rs                 # 多会话与父子权限衰减 Unix Socket 栅栏守护进程
+│       ├── hook.rs                   # Claude Code / Cursor PreToolUse Hook 处理器（自动 session_id）
+│       ├── kernel_client.rs          # 常驻 Lean 4 微内核 NDJSON stdio IPC 客户端
 │       ├── mcp.rs                    # 透明 MCP JSON-RPC 2.0 代理与修复反馈
-│       └── main.rs                   # CLI（draft、phase、lock-scope、daemon、hook、proxy 等）
+│       └── main.rs                   # CLI（draft、simulate、repl、report、policy-diff、spawn-session 等）
 └── scripts/
     ├── build.sh                      # 一键 Lean 证明构建 + 签名 + Rust 单测与 Release 构建
     ├── install.sh                    # 一键安装 agent-guard-proxy + agent-guard-kernel 到本地 PATH

@@ -247,6 +247,9 @@ rules:
 | `initial_phase` | 字符串 | 可选 | 初始工作流阶段：`unrestricted` / `explore` / `implement` / `verify` / `release` | `initial_phase: explore` |
 | `lock_scope` | 列表 | 可选 | 任务作用域锁：仅允许在此目录列表内写/删文件 | `lock_scope: [src/auth]` |
 | `safe_commands` | 列表 | 可选 | 允许在 `Bash` 中直接运行的干净本地构建/测试前缀（禁止任何元字符及解释器/网络/删除命令） | `safe_commands: ["cargo check", "pytest"]` |
+| `tool_capabilities` | 列表 | 可选 | 声明第三方 MCP 能力等级（`read_only`/`local_mutate`/`external_network`/`privileged`），未声明默认拒绝 | `tool_capabilities: ["mcp__slack__post_*: external_network"]` |
+| `action_quotas` | 列表 | 可选 | 通用会话动作配额（`id: action <= N`），由 `flow/action-quota` 强制执行 | `action_quotas: ["max-mcp: mcp_tool <= 10"]` |
+| `prerequisites` | 列表 | 可选 | 通用 Past-LTL 前置里程碑门禁（`id: action requires milestone [since action]`），由 `flow/prerequisite` 执行 | `prerequisites: ["sec: git_push requires security_scan since fs_write"]` |
 | `max_modified_files` | 整数 | 可选 | 累计爆炸半径上限：整个会话最多改/删多少个不同文件（`0` 表示不限） | `max_modified_files: 15` |
 | `max_consecutive_same_file_writes` | 整数 | 可选 | 防死循环熔断阈值：同一文件最多连续改写几次（`0` 表示不限） | `max_consecutive_same_file_writes: 5` |
 | `plugins` | 列表 | 可选 | 启用编译级 Lean 4 领域插件（内置示例：`finance`） | `plugins: [finance]` |
@@ -345,15 +348,21 @@ agent-guard-proxy setup-cursor [--workspace <DIR>] [--write]
 agent-guard-proxy doctor [--workspace <DIR>]
 agent-guard-proxy syntax
 
-# 策略检查与插件 / 预设查看
+# 策略检查、沙盘模拟、防降级门禁与插件查看
 agent-guard-proxy list-plugins
 agent-guard-proxy list-presets
 agent-guard-proxy check-policy [--workspace <DIR>] [--agents-md <FILE>]
+agent-guard-proxy policy-diff --base <OLD.md> --head <NEW.md>
+agent-guard-proxy simulate --trace examples/trace.sample.json
+agent-guard-proxy repl [--workspace <DIR>]
 
-# 超长流程控制、人工检查点、多会话管理、日常运行
+# 超长流程控制、子 Agent 派生、人工检查点与执行证明报告
 agent-guard-proxy phase [--workspace <DIR>] [--session <ID>] <unrestricted|explore|implement|verify|release>
 agent-guard-proxy lock-scope [--workspace <DIR>] [--session <ID>] <PATH...>
 agent-guard-proxy unlock-scope [--workspace <DIR>] [--session <ID>]
+agent-guard-proxy spawn-session --parent <PARENT_ID> --child <CHILD_ID> [<SCOPE_PATH...>]
+agent-guard-proxy record-milestone [--session <ID>] <MILESTONE>
+agent-guard-proxy run-milestone [--session <ID>] <MILESTONE> -- <CMD...>
 agent-guard-proxy continue-loop [--workspace <DIR>] [--session <ID>]
 agent-guard-proxy extend-files [--workspace <DIR>] [--session <ID>] <EXTRA>
 agent-guard-proxy declassify [--workspace <DIR>] [--session <ID>]
@@ -365,6 +374,8 @@ agent-guard-proxy run-test [--workspace <DIR>] [--session <ID>] -- <TEST_CMD...>
 agent-guard-proxy approve [--workspace <DIR>] [--session <ID>] <APPROVAL_TAG>
 agent-guard-proxy reset [--workspace <DIR>] [--session <ID>] [--clear-audit]
 agent-guard-proxy verify-audit [--workspace <DIR>] [--session <ID>]
+agent-guard-proxy report [--workspace <DIR>] [--session <ID>] [--format md|html] [--out <FILE>]
+agent-guard-proxy demo-v1 [--workspace <DIR>]
 agent-guard-proxy demo-microkernel [--workspace <DIR>]
 agent-guard-proxy demo-long-horizon [--workspace <DIR>]
 ```

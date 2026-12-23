@@ -100,6 +100,11 @@ agent-guard-proxy unlock-scope
 agent-guard-proxy continue-loop       # Reset anti-loop consecutive rewrite streak
 agent-guard-proxy extend-files 5      # Raise blast-radius cap by +5 distinct files
 agent-guard-proxy declassify          # Clear secret taint without resetting the whole session
+agent-guard-proxy record-milestone security_scan  # Or: run-milestone security_scan -- cargo clippy
+agent-guard-proxy spawn-session --parent default --child worker-1 src/auth/jwt  # Attenuated subagent
+agent-guard-proxy report --format html --out proof.html  # Lean-4 verified execution proof card
+agent-guard-proxy policy-diff --base old.md --head new.md  # CI monotonic regression gate
+agent-guard-proxy simulate --trace examples/trace.sample.json  # Dry-run simulator (or `repl`)
 ```
 
 ### 5. Inspecting State & Verifying Tamper-Evident Audit Logs
@@ -237,6 +242,9 @@ rules:
 | `initial_phase` | string | optional | Starting phase: `unrestricted`, `explore`, `implement`, `verify`, `release` | `initial_phase: explore` |
 | `lock_scope` | list | optional | Restrict all writes/deletes to these workspace directories/files | `lock_scope: [src/auth]` |
 | `safe_commands` | list | optional | Clean local check/test prefixes allowed in `Bash` (0 shell metachars; interpreters/network/destructive verbs rejected) | `safe_commands: ["cargo check", "pytest"]` |
+| `tool_capabilities` | list | optional | Map third-party MCP tools to `read_only`, `local_mutate`, `external_network`, or `privileged` | `tool_capabilities: ["mcp__slack__post_*: external_network"]` |
+| `action_quotas` | list | optional | Per-action-class session caps (`id: action <= maxCount`) enforced by `flow/action-quota` | `action_quotas: ["max-mcp: mcp_tool <= 10"]` |
+| `prerequisites` | list | optional | Generalized Past-LTL gates (`id: action requires milestone [since action]`) enforced by `flow/prerequisite` | `prerequisites: ["sec: git_push requires security_scan since fs_write"]` |
 | `max_modified_files` | uint | optional | Blast-radius cap: max distinct modified/deleted files (`0` = unlimited) | `max_modified_files: 15` |
 | `max_consecutive_same_file_writes` | uint | optional | Anti-loop circuit breaker: max consecutive rewrites of the same file (`0` = unlimited) | `max_consecutive_same_file_writes: 5` |
 | `plugins` | list | optional | Compiled Lean 4 expert plugins (built-in example: `finance`) | `plugins: [finance]` |

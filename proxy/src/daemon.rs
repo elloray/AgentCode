@@ -1,7 +1,8 @@
 use crate::agents_md::load_policy_for_workspace;
 use crate::audit::{sha256_hex, AuditLogWriter};
 use crate::canonicalizer::{
-    canonicalize_mcp_tool_call_with_safe_commands, canonicalize_path, CanonicalAction, PolicyConfig,
+    canonicalize_mcp_tool_call_full, canonicalize_path, CanonicalAction, PolicyConfig,
+    ToolCapabilityRule,
 };
 use crate::kernel_client::{EvalResponse, KernelClient};
 use serde_json::{json, Value};
@@ -140,6 +141,7 @@ struct SessionRuntime {
     kernel: KernelClient,
     audit: AuditLogWriter,
     audit_path: PathBuf,
+    parent_session: Option<String>,
     used: bool,
 }
 
@@ -149,10 +151,28 @@ struct DaemonState {
     policy: PolicyConfig,
     plugins: Vec<String>,
     safe_commands: Vec<String>,
+    tool_capabilities: Vec<ToolCapabilityRule>,
     policy_source: String,
     socket_path: PathBuf,
     base_audit_path: PathBuf,
     sessions: BTreeMap<String, SessionRuntime>,
+}
+
+fn is_prefix_segs(pref: &[String], path: &[String]) -> bool {
+    pref.len() <= path.len() && pref.iter().zip(path.iter()).all(|(a, b)| a == b)
+}
+
+/// Rust mirror of Lean 4 `scopeIsSubset` (proven sound by `subagent_scope_attenuation_sound`).
+fn scope_is_subset(child_scopes: &[Vec<String>], parent_scopes: &[Vec<String>]) -> bool {
+    if parent_scopes.is_empty() {
+        return true;
+    }
+    if child_scopes.is_empty() {
+        return false;
+    }
+    child_scopes
+        .iter()
+        .all(|c| parent_scopes.iter().any(|p| is_prefix_segs(p, c)))
 }
 
 impl DaemonState {
@@ -167,6 +187,7 @@ impl DaemonState {
                     kernel,
                     audit,
                     audit_path: ap,
+                    parent_session: None,
                     used: false,
                 },
             );
@@ -263,6 +284,7 @@ pub fn serve_daemon(
             kernel: default_kernel,
             audit: default_audit,
             audit_path: audit_path.to_path_buf(),
+            parent_session: None,
             used: false,
         },
     );
@@ -273,6 +295,7 @@ pub fn serve_daemon(
         policy: compiled.policy,
         plugins,
         safe_commands: compiled.safe_commands,
+        tool_capabilities: compiled.tool_capabilities,
         policy_source: compiled.source_file,
         socket_path: socket_path.to_path_buf(),
         base_audit_path: audit_path.to_path_buf(),
@@ -377,6 +400,7 @@ fn handle_daemon_request(req: &Value, state: &mut DaemonState) -> (Value, bool) 
                 let st = rt.kernel.status().unwrap_or_else(|_| json!({}));
                 list.push(json!({
                     "sessionId": sid,
+                    "parentSession": rt.parent_session,
                     "used": rt.used,
                     "auditLog": rt.audit_path.display().to_string(),
                     "state": st.get("state").cloned().unwrap_or(Value::Null),
@@ -403,11 +427,12 @@ fn handle_daemon_request(req: &Value, state: &mut DaemonState) -> (Value, bool) 
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let action = canonicalize_mcp_tool_call_with_safe_commands(
+            let action = canonicalize_mcp_tool_call_full(
                 tool_name,
                 &arguments,
                 &state.workspace,
                 &state.safe_commands,
+                &state.tool_capabilities,
             );
             match state.get_or_spawn_session(&sid) {
                 Ok(rt) => {
@@ -519,6 +544,7 @@ fn handle_daemon_request(req: &Value, state: &mut DaemonState) -> (Value, bool) 
                                     None,
                                     None,
                                     None,
+                                    None,
                                 );
                             }
                             attach_session_meta(&mut resp, &sid);
@@ -596,6 +622,7 @@ fn handle_daemon_request(req: &Value, state: &mut DaemonState) -> (Value, bool) 
                                     None,
                                     None,
                                     Some(scopes),
+                                    None,
                                     None,
                                     None,
                                     None,
@@ -718,6 +745,7 @@ fn handle_daemon_request(req: &Value, state: &mut DaemonState) -> (Value, bool) 
                                     Some(extra),
                                     None,
                                     None,
+                                    None,
                                 );
                             }
                             attach_session_meta(&mut resp, &sid);
@@ -725,6 +753,191 @@ fn handle_daemon_request(req: &Value, state: &mut DaemonState) -> (Value, bool) 
                         }
                         Err(e) => (json!({"ok": false, "error": e}), false),
                     }
+                }
+                Err(e) => (json!({"ok": false, "error": e}), false),
+            }
+        }
+
+        "recordMilestone" => {
+            let Some(name) = req.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                return (json!({"ok": false, "error": "missing non-empty 'name' for recordMilestone"}), false);
+            };
+            let sid = match state.resolve_operator_session_id(req_session) {
+                Ok(s) => s,
+                Err(e) => return (json!({"ok": false, "error": e}), false),
+            };
+            match state.get_or_spawn_session(&sid) {
+                Ok(rt) => {
+                    rt.used = true;
+                    match rt.kernel.record_milestone(name) {
+                        Ok(mut resp) => {
+                            if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                let _ = rt.audit.append_full(
+                                    "host",
+                                    "recordMilestone",
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(name.to_string()),
+                                    None,
+                                    None,
+                                );
+                            }
+                            attach_session_meta(&mut resp, &sid);
+                            (resp, false)
+                        }
+                        Err(e) => (json!({"ok": false, "error": e}), false),
+                    }
+                }
+                Err(e) => (json!({"ok": false, "error": e}), false),
+            }
+        }
+
+        "spawnSubsession" => {
+            let parent_id = req
+                .get("parentSession")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_SESSION_ID)
+                .to_string();
+            let Some(child_id) = req
+                .get("childSession")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+            else {
+                return (json!({"ok": false, "error": "missing 'childSession'"}), false);
+            };
+            if child_id == parent_id {
+                return (
+                    json!({"ok": false, "error": "childSession cannot equal parentSession"}),
+                    false,
+                );
+            }
+
+            let parent_status = match state.get_or_spawn_session(&parent_id) {
+                Ok(prt) => match prt.kernel.status() {
+                    Ok(st) => st,
+                    Err(e) => return (json!({"ok": false, "error": e}), false),
+                },
+                Err(e) => return (json!({"ok": false, "error": e}), false),
+            };
+
+            let parent_phase = parent_status["state"]["phase"]
+                .as_str()
+                .unwrap_or("unrestricted")
+                .to_string();
+            let parent_scopes: Vec<Vec<String>> =
+                serde_json::from_value(parent_status["state"]["lockedScopes"].clone())
+                    .unwrap_or_default();
+            let parent_tainted = parent_status["state"]["secretTainted"]
+                .as_bool()
+                .unwrap_or(false);
+            let parent_taint_sources: Vec<Vec<String>> =
+                serde_json::from_value(parent_status["state"]["taintSources"].clone())
+                    .unwrap_or_default();
+
+            let mut requested_scopes: Vec<Vec<String>> = Vec::new();
+            if let Some(arr) = req.get("paths").and_then(|v| v.as_array()) {
+                for p_val in arr {
+                    let Some(raw) = p_val.as_str() else {
+                        return (json!({"ok": false, "error": "paths entries must be strings"}), false);
+                    };
+                    match canonicalize_path(Path::new(raw), &state.workspace) {
+                        Ok(canon) => {
+                            if !requested_scopes.contains(&canon) {
+                                requested_scopes.push(canon);
+                            }
+                        }
+                        Err(e) => {
+                            return (
+                                json!({"ok": false, "error": format!("invalid child scope '{raw}': {e}")}),
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+
+            let effective_scopes = if requested_scopes.is_empty() {
+                parent_scopes.clone()
+            } else {
+                if !scope_is_subset(&requested_scopes, &parent_scopes) {
+                    return (
+                        json!({
+                            "ok": false,
+                            "error": "Capability attenuation violated (theorem: subagent_scope_attenuation_sound): requested child lock_scope escapes parent's lockedScopes!"
+                        }),
+                        false,
+                    );
+                }
+                requested_scopes
+            };
+
+            match state.get_or_spawn_session(&child_id) {
+                Ok(crt) => {
+                    crt.parent_session = Some(parent_id.clone());
+                    crt.used = true;
+                    if parent_phase != "unrestricted" {
+                        if let Ok(r) = crt.kernel.set_phase(&parent_phase) {
+                            if r.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                let _ = crt.audit.append_full(
+                                    "host",
+                                    "setPhase",
+                                    None,
+                                    None,
+                                    Some(parent_phase.clone()),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    if !effective_scopes.is_empty() {
+                        if let Ok(r) = crt.kernel.lock_scope(&effective_scopes) {
+                            if r.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                let _ = crt.audit.append_full(
+                                    "host",
+                                    "lockScope",
+                                    None,
+                                    None,
+                                    None,
+                                    Some(effective_scopes.clone()),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    if parent_tainted {
+                        if let Some(src) = parent_taint_sources.first() {
+                            let taint_act = CanonicalAction::FsRead { path: src.clone() };
+                            let _ = eval_and_log("inherit", taint_act, &mut crt.kernel, &mut crt.audit);
+                        }
+                    }
+                    let st = crt.kernel.status().unwrap_or_else(|_| json!({}));
+                    (
+                        json!({
+                            "ok": true,
+                            "cmd": "spawnSubsession",
+                            "parentSession": parent_id,
+                            "childSession": child_id,
+                            "inheritedPhase": parent_phase,
+                            "inheritedTaint": parent_tainted,
+                            "lockedScopes": effective_scopes,
+                            "state": st.get("state").cloned().unwrap_or(Value::Null),
+                        }),
+                        false,
+                    )
                 }
                 Err(e) => (json!({"ok": false, "error": e}), false),
             }
@@ -994,6 +1207,27 @@ impl FenceClient {
         self.send_with_session(json!({
             "cmd": "extendBlastRadius",
             "extra": extra,
+        }))
+    }
+
+    pub fn record_milestone(&mut self, name: &str) -> Result<Value, String> {
+        self.send_with_session(json!({
+            "cmd": "recordMilestone",
+            "name": name,
+        }))
+    }
+
+    pub fn spawn_subsession(
+        &mut self,
+        parent: &str,
+        child: &str,
+        paths: &[String],
+    ) -> Result<Value, String> {
+        self.send_raw(&json!({
+            "cmd": "spawnSubsession",
+            "parentSession": parent,
+            "childSession": child,
+            "paths": paths,
         }))
     }
 

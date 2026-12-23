@@ -84,6 +84,9 @@ def phaseToString : WorkflowPhase → String
 
 /-! ## Layer-2 Declarative Custom Rule Evaluation -/
 
+def mcpApprovalTag (server tool : String) : String :=
+  s!"mcp:privileged:{server}:{tool}"
+
 def matchesActionKind (k : ActionKindFilter) (a : AgentAction) : Bool :=
   match k, a with
   | .any, _ => true
@@ -95,6 +98,7 @@ def matchesActionKind (k : ActionKindFilter) (a : AgentAction) : Bool :=
   | .gitPush, .gitPush _ _ _ => true
   | .httpRequest, .httpRequest _ _ _ => true
   | .sqlQuery, .sqlQuery _ _ => true
+  | .mcpTool, .mcpTool _ _ _ => true
   | _, _ => false
 
 def actionPath? : AgentAction → Option CanonPath
@@ -452,6 +456,36 @@ def baseStepAction (pol : Policy) (s : GuardState) (a : AgentAction) : Decision 
       else
         .allow { s with stepCount := s.stepCount + 1 }
 
+    | .mcpTool server tool cap =>
+      if s.secretTainted && (cap == .externalNetwork || cap == .privileged) then
+        .deny {
+          code := "taintExfiltrationBlocked"
+          theoremName := "trace_no_exfiltration_after_secret_read"
+          message := s!"MCP tool '{server}.{tool}' ({reprStr cap}) blocked: session is tainted by secret read."
+          repairHint := "Session read secret files and is isolated from external/privileged MCP tools."
+        }
+      else if !phaseAllowsCodeEdit s.phase && (cap == .localMutate || cap == .privileged) then
+        .deny {
+          code := "phaseBlocksMutation"
+          theoremName := if s.phase == .explore then "trace_explore_phase_immutable" else "phase_blocks_code_edits"
+          message := s!"Mutating/privileged MCP tool '{server}.{tool}' is forbidden during phase '{phaseToString s.phase}'."
+          repairHint := "Transition workflow phase via 'agent-guard-proxy phase implement'."
+        }
+      else if cap == .privileged then
+        let tag := mcpApprovalTag server tool
+        if !s.approvals.contains tag then
+          .deny {
+            code := "approvalRequired"
+            theoremName := "atomic_mcp_privileged_requires_approval"
+            message := s!"Privileged MCP tool '{server}.{tool}' requires explicit single-use approval."
+            neededApproval := some tag
+            repairHint := s!"Ask operator to grant single-use approval '{tag}'."
+          }
+        else
+          .allow { s with approvals := consumeOne tag s.approvals, stepCount := s.stepCount + 1 }
+      else
+        .allow { s with stepCount := s.stepCount + 1 }
+
 /-- Core official state transition & policy decision function.
     Enforces step budget, sandbox, taint isolation, read-before-write, test-before-push,
     single-use approvals, workflow phase gates, locked task scopes, blast-radius caps,
@@ -484,6 +518,8 @@ def applyHostEvent (s : GuardState) : HostEvent → GuardState
   | .declassify => { s with secretTainted := false, taintSources := [] }
   | .resetWriteStreak => { s with consecutiveSameFileWrites := 0, lastWrittenPath := none }
   | .extendBlastRadius _ => s
+  | .recordMilestone name =>
+    { s with milestones := if s.milestones.contains name then s.milestones else name :: s.milestones }
 
 /-! ## Static Policy Audit (`auditPolicy`) -/
 

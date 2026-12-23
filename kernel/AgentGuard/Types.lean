@@ -18,6 +18,14 @@ inductive WorkflowPhase where
   | release
   deriving Repr, BEq, DecidableEq
 
+/-- Capability classification for declared third-party MCP tools (`tool_capabilities:`). -/
+inductive ToolCapability where
+  | readOnly
+  | localMutate
+  | externalNetwork
+  | privileged
+  deriving Repr, BEq, DecidableEq
+
 /-- Actions proposed by an untrusted AI agent (via MCP tool calls).
     Note that privileged host events (`grantApproval`, `recordTestPass`, `setPhase`, `lockScope`)
     are deliberately excluded from this inductive type so agents cannot forge them. -/
@@ -30,6 +38,7 @@ inductive AgentAction where
   | gitPush (repo : CanonPath) (branch : String) (force : Bool)
   | httpRequest (host : String) (method : String) (hasBody : Bool)
   | sqlQuery (table : String) (destructive : Bool)
+  | mcpTool (server : String) (tool : String) (cap : ToolCapability)
   | unknown (toolName : String)
   deriving Repr, BEq, DecidableEq
 
@@ -43,9 +52,10 @@ inductive HostEvent where
   | declassify
   | resetWriteStreak
   | extendBlastRadius (extra : Nat)
+  | recordMilestone (name : String)
   deriving Repr, BEq, DecidableEq
 
-/-- Action kind matcher for Layer-2 declarative custom rules. -/
+/-- Action kind matcher for Layer-2 declarative custom rules & generalized temporal plugins. -/
 inductive ActionKindFilter where
   | any
   | fsRead
@@ -55,7 +65,25 @@ inductive ActionKindFilter where
   | gitPush
   | httpRequest
   | sqlQuery
+  | mcpTool
   deriving Repr, BEq, DecidableEq
+
+/-- Declarative per-action quota enforced by `flow/action-quota`. -/
+structure ActionQuotaSpec where
+  id : String
+  action : ActionKindFilter := .any
+  maxCount : Nat
+  deriving Repr, BEq
+
+/-- Declarative Past-LTL prerequisite enforced by `flow/prerequisite`:
+    `targetAction` requires trusted `HostEvent.recordMilestone requireMilestone`
+    since the last `invalidatedBy` action. -/
+structure PrerequisiteSpec where
+  id : String
+  targetAction : ActionKindFilter
+  requireMilestone : String
+  invalidatedBy : Option ActionKindFilter := none
+  deriving Repr, BEq
 
 /-- Decidable conjunction of predicates for Layer-2 declarative custom rules. -/
 structure RuleCondition where
@@ -123,6 +151,10 @@ structure Policy where
   usePlugins : List String := []
   /-- Optional filename extensions (e.g. `[".md", ".txt"]`) whose writes do NOT invalidate `testsPassed`. -/
   testExemptExts : List String := []
+  /-- Declarative per-action quotas enforced by `flow/action-quota`. -/
+  actionQuotas : List ActionQuotaSpec := []
+  /-- Declarative Past-LTL prerequisites enforced by `flow/prerequisite`. -/
+  prerequisites : List PrerequisiteSpec := []
   customRules : List CustomRule := []
   deriving Repr, BEq
 
@@ -139,6 +171,8 @@ structure GuardState where
   modifiedFiles : List CanonPath := []
   lastWrittenPath : Option CanonPath := none
   consecutiveSameFileWrites : Nat := 0
+  milestones : List String := []
+  actionQuotaCounts : List (String × Nat) := []
   deriving Repr, BEq
 
 def initialGuardState (pol : Policy) : GuardState := {

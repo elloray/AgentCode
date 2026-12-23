@@ -265,6 +265,15 @@ def secretTaintGuard (secretNames : List String) : AtomicGuard := {
           repairHint := "Session read secret files and is network-isolated. Ask operator to review & run 'agent-guard-proxy declassify' or start a clean session."
         }
       else .ok (.taint tainted srcs)
+    | .mcpTool server tool cap =>
+      if tainted && (cap == .externalNetwork || cap == .privileged) then
+        .error {
+          code := "taintExfiltrationBlocked"
+          theoremName := "atomic_secret_taint_blocks_external_mcp"
+          message := s!"Cross-MCP exfiltration blocked: '{server}.{tool}' ({reprStr cap}) denied while session is secret-tainted."
+          repairHint := "Session read secrets and cannot invoke external/privileged MCP tools. Run 'agent-guard-proxy declassify' after review or open a clean session."
+        }
+      else .ok (.taint tainted srcs)
     | _ => .ok (.taint tainted srcs)
   onHostSlice := fun sl ev =>
     match ev with
@@ -477,6 +486,15 @@ def phaseGateGuard (initialPhase : WorkflowPhase) : AtomicGuard := {
           repairHint := "Use read-only SELECT during explore phase, or transition to implement phase."
         }
       else .ok (.phase ph)
+    | .mcpTool server tool cap =>
+      if !phaseAllowsCodeEdit ph && (cap == .localMutate || cap == .privileged) then
+        .error {
+          code := "phaseBlocksMutation"
+          theoremName := if ph == .explore then "trace_explore_phase_immutable" else "phase_blocks_code_edits"
+          message := s!"Mutating/privileged MCP tool '{server}.{tool}' is forbidden during phase '{phaseToString ph}'."
+          repairHint := "Use read-only MCP tools during explore/verify, or transition via 'agent-guard-proxy phase implement'."
+        }
+      else .ok (.phase ph)
     | _ => .ok (.phase ph)
   onHostSlice := fun sl ev =>
     match ev with
@@ -580,6 +598,128 @@ def antiLoopGuard (maxStreak : Nat) : AtomicGuard := {
     | _ => sl
 }
 
+/-! ## 18. `guard/mcp-privileged-approval` -/
+
+def mcpPrivilegedApprovalGuard : AtomicGuard := {
+  id := "guard/mcp-privileged-approval"
+  category := "core"
+  summary := "Requires single-use human approval (`mcp:privileged:<server>:<tool>`) for declared privileged third-party MCP tools."
+  theorems := ["atomic_mcp_privileged_requires_approval"]
+  initSlice := .approvals []
+  stepSlice := fun sl a =>
+    match a with
+    | .mcpTool server tool .privileged =>
+      let toks := match sl with | .approvals t => t | _ => []
+      let tag := mcpApprovalTag server tool
+      if !toks.contains tag then
+        .error {
+          code := "approvalRequired"
+          theoremName := "atomic_mcp_privileged_requires_approval"
+          message := s!"Privileged MCP tool '{server}.{tool}' requires explicit single-use human approval."
+          neededApproval := some tag
+          repairHint := s!"Ask operator to grant single-use approval: agent-guard-proxy approve {tag}"
+        }
+      else .ok (.approvals (consumeOne tag toks))
+    | _ => .ok sl
+  onHostSlice := fun sl ev =>
+    match ev with
+    | .grantApproval tag =>
+      if tag.startsWith "mcp:privileged:" then
+        let toks := match sl with | .approvals t => t | _ => []
+        .approvals (tag :: toks)
+      else sl
+    | _ => sl
+}
+
+/-! ## 19. `flow/action-quota` (Generalized Session Rate / Count Cap!) -/
+
+def lookupQuotaCount (id : String) : List (String × Nat) → Nat
+  | [] => 0
+  | (k, v) :: rest => if k == id then v else lookupQuotaCount id rest
+
+def incQuotaCount (id : String) : List (String × Nat) → List (String × Nat)
+  | [] => [(id, 1)]
+  | (k, v) :: rest => if k == id then (k, v + 1) :: rest else (k, v) :: incQuotaCount id rest
+
+def checkAndUpdateQuotas : List ActionQuotaSpec → AgentAction → List (String × Nat) → Except Violation (List (String × Nat))
+  | [], _, cts => .ok cts
+  | q :: rest, a, cts =>
+    if matchesActionKind q.action a then
+      let cur := lookupQuotaCount q.id cts
+      if cur >= q.maxCount then
+        .error {
+          code := "actionQuotaExceeded"
+          theoremName := "atomic_action_quota_trace_bounded"
+          message := s!"[quota:{q.id}] Action quota exceeded ({cur}/{q.maxCount})."
+          repairHint := s!"Quota '{q.id}' allows at most {q.maxCount} matching actions per session."
+        }
+      else
+        checkAndUpdateQuotas rest a (incQuotaCount q.id cts)
+    else
+      checkAndUpdateQuotas rest a cts
+
+def actionQuotaGuard (quotas : List ActionQuotaSpec) : AtomicGuard := {
+  id := "flow/action-quota"
+  category := "long-horizon"
+  summary := "Generalized per-action-class session quota (`action_quotas:` in AGENTS.md)."
+  theorems := ["atomic_action_quota_trace_bounded"]
+  initSlice := .actionQuotas []
+  stepSlice := fun sl a =>
+    let cts := match sl with | .actionQuotas c => c | _ => []
+    match checkAndUpdateQuotas quotas a cts with
+    | .error v => .error v
+    | .ok nextCts => .ok (.actionQuotas nextCts)
+  onHostSlice := fun sl _ => sl
+}
+
+/-! ## 20. `flow/prerequisite` (Generalized Past-LTL Temporal Prerequisite!) -/
+
+def removeMilestone (m : String) (ms : List String) : List String :=
+  ms.filter (fun x => x != m)
+
+def checkPrerequisites (prereqs : List PrerequisiteSpec) (a : AgentAction) (ms : List String) : Except Violation (List String) :=
+  match prereqs.find? (fun p => matchesActionKind p.targetAction a && !ms.contains p.requireMilestone) with
+  | some missing =>
+    .error {
+      code := "prerequisiteMilestoneMissing"
+      theoremName := "atomic_prerequisite_trace_enforced"
+      message := s!"[prereq:{missing.id}] Action requires verified milestone '{missing.requireMilestone}' before proceeding."
+      repairHint := s!"Run verified host milestone: agent-guard-proxy record-milestone {missing.requireMilestone}"
+    }
+  | none =>
+    let invalidated := prereqs.foldl (fun acc p =>
+      match p.invalidatedBy with
+      | some inv => if matchesActionKind inv a then removeMilestone p.requireMilestone acc else acc
+      | none => acc
+    ) ms
+    .ok invalidated
+
+def prerequisiteGuard (prereqs : List PrerequisiteSpec) : AtomicGuard := {
+  id := "flow/prerequisite"
+  category := "long-horizon"
+  summary := "Generalized Past-LTL temporal gate: require HostEvent.recordMilestone M since last invalidating action."
+  theorems := ["atomic_prerequisite_trace_enforced"]
+  initSlice := .prerequisites []
+  stepSlice := fun sl a =>
+    let ms := match sl with | .prerequisites m => m | _ => []
+    match checkPrerequisites prereqs a ms with
+    | .error v => .error v
+    | .ok nextMs => .ok (.prerequisites nextMs)
+  onHostSlice := fun sl ev =>
+    match ev with
+    | .recordMilestone name =>
+      let ms := match sl with | .prerequisites m => m | _ => []
+      .prerequisites (if ms.contains name then ms else name :: ms)
+    | _ => sl
+}
+
+/-! ## Subagent Capability Attenuation (Formal Hierarchical Delegation) -/
+
+/-- True iff every child locked scope is strictly contained within parent's locked scopes
+    (or parent is unlocked). Prevents spawned subagents from widening parent boundaries! -/
+def scopeIsSubset (childScopes parentScopes : List CanonPath) : Bool :=
+  parentScopes.isEmpty || (!childScopes.isEmpty && childScopes.all (fun c => isInsideAnyScope parentScopes c))
+
 /-! ## Atomic Plugin Catalog & Zero-Opinion Assembler -/
 
 def atomicPluginCatalog : List AtomicPluginMeta := [
@@ -633,7 +773,16 @@ def atomicPluginCatalog : List AtomicPluginMeta := [
     theorems := ["atomic_blast_radius_trace_bounded"] },
   { id := "flow/anti-loop", category := "long-horizon", sliceKind := "writeLoop",
     summary := "Trip circuit breaker after N consecutive edits to the same file (human checkpoint: continue-loop).",
-    theorems := ["atomic_anti_loop_trace_bounded"] }
+    theorems := ["atomic_anti_loop_trace_bounded"] },
+  { id := "guard/mcp-privileged-approval", category := "core", sliceKind := "approvals",
+    summary := "Require single-use human approval (`mcp:privileged:<server>:<tool>`) for privileged third-party MCP tools.",
+    theorems := ["atomic_mcp_privileged_requires_approval"] },
+  { id := "flow/action-quota", category := "long-horizon", sliceKind := "actionQuotas",
+    summary := "Enforce declarative session count caps per action class (`action_quotas:`).",
+    theorems := ["atomic_action_quota_trace_bounded"] },
+  { id := "flow/prerequisite", category := "long-horizon", sliceKind := "prerequisites",
+    summary := "Enforce generalized Past-LTL prerequisites (`requireMilestone` invalidated by edits, satisfied via `record-milestone`).",
+    theorems := ["atomic_prerequisite_trace_enforced"] }
 ]
 
 def resolveAtomicPluginId (pol : Policy) (rawId : String) : Except String (List AtomicGuard) :=
@@ -655,6 +804,9 @@ def resolveAtomicPluginId (pol : Policy) (rawId : String) : Except String (List 
   | "flow/scope-lock" => .ok [scopeLockGuard pol.initialLockedScopes]
   | "flow/blast-radius" => .ok [blastRadiusGuard pol.maxModifiedFiles]
   | "flow/anti-loop" => .ok [antiLoopGuard pol.maxConsecutiveSameFileWrites]
+  | "guard/mcp-privileged-approval" => .ok [mcpPrivilegedApprovalGuard]
+  | "flow/action-quota" => .ok [actionQuotaGuard pol.actionQuotas]
+  | "flow/prerequisite" => .ok [prerequisiteGuard pol.prerequisites]
   | "bundle/research-agent" =>
     .ok [
       unknownFailClosedGuard,
@@ -735,7 +887,10 @@ def buildSlotsFromPolicy (pol : Policy) : Except String (List GuardSlot) := do
         deleteApprovalGuard,
         secretTaintGuard pol.secretNames,
         hostAllowlistGuard pol.allowedHosts,
-        destructiveSqlApprovalGuard
+        destructiveSqlApprovalGuard,
+        mcpPrivilegedApprovalGuard,
+        actionQuotaGuard pol.actionQuotas,
+        prerequisiteGuard pol.prerequisites
       ]
   pure (guards.map fun g => (g, g.initSlice))
 
@@ -820,6 +975,12 @@ theorem atomic_secret_taint_blocks_http_when_tainted (secs : List String)
       | httpRequest _ _ _ =>
         dsimp [secretTaintGuard] at hstep
         cases hstep
+      | mcpTool _ _ cap =>
+        dsimp [secretTaintGuard] at hstep
+        by_cases hc : (cap == .externalNetwork || cap == .privileged) = true
+        · simp only [hc, Bool.true_and, ↓reduceIte] at hstep; cases hstep
+        · simp only [hc, Bool.true_and] at hstep; simp at hstep; cases hstep
+          exact ih srcs rfl host method hasBody htail
       | fsWrite _ | fsCreate _ | fsDelete _ | gitRead _ _ | gitPush _ _ _ | sqlQuery _ _ | unknown _ =>
         dsimp [secretTaintGuard] at hstep
         cases hstep
@@ -880,7 +1041,7 @@ theorem atomic_readHistory_grows_only_via_fsRead (enforce allowCreate : Bool)
     by_cases hblock : (enforce && !allowCreate && !rps.contains p) = true
     · simp only [hblock, ↓reduceIte] at hstep; cases hstep
     · simp only [hblock] at hstep; simp at hstep; cases hstep; exact Or.inl hmem
-  | fsDelete _ | gitRead _ _ | gitPush _ _ _ | httpRequest _ _ _ | sqlQuery _ _ | unknown _ =>
+  | fsDelete _ | gitRead _ _ | gitPush _ _ _ | httpRequest _ _ _ | sqlQuery _ _ | mcpTool _ _ _ | unknown _ =>
     cases hstep; exact Or.inl hmem
 
 theorem atomic_readHistory_trace_from_empty (enforce allowCreate : Bool)
@@ -904,7 +1065,7 @@ theorem atomic_readHistory_trace_from_empty (enforce allowCreate : Bool)
         by_cases hb : (enforce && !allowCreate && !rps₀.contains p) = true
         · simp only [hb, ↓reduceIte] at hstep; cases hstep
         · simp only [hb] at hstep; simp at hstep; cases hstep; exact ⟨rps₀, rfl⟩
-      | fsDelete _ | gitRead _ _ | gitPush _ _ _ | httpRequest _ _ _ | sqlQuery _ _ | unknown _ =>
+      | fsDelete _ | gitRead _ _ | gitPush _ _ _ | httpRequest _ _ _ | sqlQuery _ _ | mcpTool _ _ _ | unknown _ =>
         cases hstep; exact ⟨rps₀, rfl⟩
     obtain ⟨rps₁, hrps₁⟩ := hmid
     subst hrps₁
@@ -972,6 +1133,9 @@ theorem atomic_phase_gate_explore_trace_immutable (initPh : WorkflowPhase)
       | fsRead _ | gitRead _ _ | httpRequest _ _ _ | unknown _ =>
         dsimp [phaseGateGuard] at hstep
         cases hstep; rfl
+      | mcpTool _ _ cap =>
+        dsimp [phaseGateGuard, phaseAllowsCodeEdit] at hstep
+        cases cap <;> simp at hstep <;> cases hstep <;> rfl
     obtain ⟨hw, hc, hd, hp, hs⟩ := ih hsl'.symm
     refine ⟨?_, ?_, ?_, ?_, ?_⟩
     · intro p hm; cases hm with
@@ -1014,7 +1178,7 @@ theorem atomic_scope_lock_trace_never_escaped (initSc scopes : List CanonPath)
         by_cases hb : (!scopes.isEmpty && !isInsideAnyScope scopes p) = true
         · simp only [hb, ↓reduceIte] at hstep; cases hstep
         · simp only [hb] at hstep; simp at hstep; cases hstep; rfl
-      | fsRead _ | gitRead _ _ | gitPush _ _ _ | httpRequest _ _ _ | sqlQuery _ _ | unknown _ =>
+      | fsRead _ | gitRead _ _ | gitPush _ _ _ | httpRequest _ _ _ | sqlQuery _ _ | mcpTool _ _ _ | unknown _ =>
         cases hstep; rfl
     obtain ⟨hw, hc, hd⟩ := ih hsl'.symm
     refine ⟨?_, ?_, ?_⟩
@@ -1064,7 +1228,7 @@ theorem atomic_blast_radius_trace_bounded (baseCap extra : Nat) (mods₀ : List 
             omega
           · simp only [↓reduceIte]; exact hinit
         exact ih (recordModifiedFile path mods₀) hlen rfl
-    | fsRead _ | gitRead _ _ | gitPush _ _ _ | httpRequest _ _ _ | sqlQuery _ _ | unknown _ =>
+    | fsRead _ | gitRead _ _ | gitPush _ _ _ | httpRequest _ _ _ | sqlQuery _ _ | mcpTool _ _ _ | unknown _ =>
       dsimp [blastRadiusGuard] at hstep
       cases hstep
       exact ih mods₀ hinit rfl
@@ -1094,7 +1258,7 @@ theorem atomic_anti_loop_trace_bounded (maxStreak : Nat) (lp₀ : Option CanonPa
             simp [hpos, hsame, hge] at htrip
           exact ih (some path) (st₀ + 1) (by omega) (by simp [hsame])
         · exact ih (some path) 1 (by omega) (by simp [hsame])
-    | fsRead _ | fsDelete _ | gitRead _ _ | gitPush _ _ _ | httpRequest _ _ _ | sqlQuery _ _ | unknown _ =>
+    | fsRead _ | fsDelete _ | gitRead _ _ | gitPush _ _ _ | httpRequest _ _ _ | sqlQuery _ _ | mcpTool _ _ _ | unknown _ =>
       dsimp [antiLoopGuard] at hstep
       cases hstep
       exact ih lp₀ st₀ hinit rfl
@@ -1169,5 +1333,147 @@ theorem research_agent_allows_http_after_secret_read :
       (dbReadonlyGuard, .stateless),
       (stepBudgetGuard 10, .stepCounter 2)
     ]) rfl (.nil _))⟩
+
+/-!
+## v1.1 New Theorems: Cross-MCP Exfiltration Block, Privileged MCP Approval,
+## Generalized Action Quota, Past-LTL Prerequisite & Subagent Attenuation (Zero `sorry`)
+-/
+
+/-- Theorem V1 (Cross-MCP Exfiltration Isolation):
+    When secret-tainted, `net/secret-taint` blocks externalNetwork & privileged third-party MCP tools! -/
+theorem atomic_secret_taint_blocks_external_mcp (secs : List String)
+    (srcs : List CanonPath) (server tool : String) (cap : ToolCapability)
+    (hcap : (cap == .externalNetwork || cap == .privileged) = true) :
+    ((secretTaintGuard secs).stepSlice (.taint true srcs) (.mcpTool server tool cap)).isOk = false := by
+  dsimp [secretTaintGuard]
+  simp [hcap, Except.isOk, Except.toBool]
+
+/-- Theorem V2 (Privileged MCP Approval):
+    Allowing any `.privileged` third-party MCP tool requires its single-use host approval token. -/
+theorem atomic_mcp_privileged_requires_approval (toks : List String) (sl' : PluginSlice)
+    (server tool : String)
+    (h : mcpPrivilegedApprovalGuard.stepSlice (.approvals toks) (.mcpTool server tool .privileged) = .ok sl') :
+    toks.contains (mcpApprovalTag server tool) = true := by
+  dsimp [mcpPrivilegedApprovalGuard] at h
+  cases hc : toks.contains (mcpApprovalTag server tool) <;> simp_all
+
+/-- Theorem V3 (Single-Quota Bound):
+    For any single quota `{ id, action, maxCount }`, `flow/action-quota` guarantees its count
+    never exceeds `maxCount` across ANY finite execution trace! -/
+theorem atomic_action_quota_trace_bounded (q : ActionQuotaSpec) (cts₀ : List (String × Nat))
+    (slₙ : PluginSlice) (trace : List AgentAction)
+    (hinit : lookupQuotaCount q.id cts₀ ≤ q.maxCount)
+    (htrace : GuardTrace (actionQuotaGuard [q]) (.actionQuotas cts₀) trace slₙ) :
+    ∃ ctsₙ, slₙ = .actionQuotas ctsₙ ∧ lookupQuotaCount q.id ctsₙ ≤ q.maxCount := by
+  have hinc : ∀ (k : String) (xs : List (String × Nat)),
+      lookupQuotaCount k (incQuotaCount k xs) = lookupQuotaCount k xs + 1 := by
+    intro k xs
+    induction xs with
+    | nil => simp [incQuotaCount, lookupQuotaCount]
+    | cons hd tl ih =>
+      rcases hd with ⟨k', v'⟩
+      by_cases heq : k' = k
+      · subst heq; simp [incQuotaCount, lookupQuotaCount]
+      · have hne1 : (k' == k) = false := beq_false_of_ne heq
+        simp [incQuotaCount, lookupQuotaCount, hne1, ih]
+  generalize hsl : PluginSlice.actionQuotas cts₀ = sl₀ at htrace
+  induction htrace generalizing cts₀ with
+  | nil _ => exact ⟨cts₀, hsl.symm, hinit⟩
+  | @cons sl sl' sl'' a rest hstep _ ih =>
+    subst hsl
+    dsimp [actionQuotaGuard, checkAndUpdateQuotas] at hstep
+    by_cases hm : matchesActionKind q.action a = true
+    · simp only [hm, ↓reduceIte] at hstep
+      by_cases hge : lookupQuotaCount q.id cts₀ ≥ q.maxCount
+      · simp only [hge, ↓reduceIte] at hstep; cases hstep
+      · simp only [hge, ↓reduceIte] at hstep
+        cases hstep
+        have hnext : lookupQuotaCount q.id (incQuotaCount q.id cts₀) ≤ q.maxCount := by
+          rw [hinc]; omega
+        exact ih (incQuotaCount q.id cts₀) hnext rfl
+    · simp only [hm] at hstep
+      simp at hstep
+      cases hstep
+      exact ih cts₀ hinit rfl
+
+/-- Theorem V4 (Generalized Past-LTL Prerequisite Enforcement):
+    For any single prerequisite `{ id, targetAction, requireMilestone, invalidatedBy }`,
+    if `requireMilestone ∉ ms₀`, NO action matching `targetAction` can EVER appear in ANY
+    finite agent trace until a trusted `HostEvent.recordMilestone` occurs! -/
+theorem atomic_prerequisite_trace_enforced (p : PrerequisiteSpec) (ms₀ : List String)
+    (slₙ : PluginSlice) (trace : List AgentAction)
+    (hmiss : ms₀.contains p.requireMilestone = false)
+    (htrace : GuardTrace (prerequisiteGuard [p]) (.prerequisites ms₀) trace slₙ) :
+    ∀ a, a ∈ trace → matchesActionKind p.targetAction a = false := by
+  have hfilter_pres : ∀ (m : String) (xs : List String),
+      xs.contains p.requireMilestone = false →
+      (removeMilestone m xs).contains p.requireMilestone = false := by
+    intro m xs hno
+    induction xs with
+    | nil => rfl
+    | cons x tl ih =>
+      simp only [List.contains_cons, Bool.or_eq_false_iff] at hno
+      simp only [removeMilestone, List.filter_cons]
+      split
+      · simp only [List.contains_cons, Bool.or_eq_false_iff]
+        exact ⟨hno.1, ih hno.2⟩
+      · exact ih hno.2
+  generalize hsl : PluginSlice.prerequisites ms₀ = sl₀ at htrace
+  induction htrace generalizing ms₀ with
+  | nil _ => intro _ h; cases h
+  | @cons sl sl' sl'' a rest hstep _ ih =>
+    subst hsl
+    dsimp [prerequisiteGuard, checkPrerequisites, List.find?] at hstep
+    by_cases ht : matchesActionKind p.targetAction a = true
+    · rw [ht, hmiss] at hstep
+      cases hstep
+    · have htfalse : matchesActionKind p.targetAction a = false := by
+        cases hval : matchesActionKind p.targetAction a
+        · rfl
+        · exact absurd hval ht
+      simp only [htfalse, Bool.false_and] at hstep
+      cases hstep
+      intro act hmem
+      cases hmem with
+      | head => exact htfalse
+      | tail _ htail =>
+        cases hinv : p.invalidatedBy with
+        | none => exact ih ms₀ hmiss (by simp [hinv]) act htail
+        | some invKind =>
+          by_cases hmi : matchesActionKind invKind a = true
+          · exact ih (removeMilestone p.requireMilestone ms₀)
+              (hfilter_pres p.requireMilestone ms₀ hmiss)
+              (by simp [hinv, hmi]) act htail
+          · exact ih ms₀ hmiss (by simp [hinv, hmi]) act htail
+
+/-- Helper: transitivity of segment-list path prefix. -/
+theorem isPrefixOfPath_trans : ∀ (a b c : CanonPath),
+    isPrefixOfPath a b = true → isPrefixOfPath b c = true → isPrefixOfPath a c = true
+  | [], _, _, _, _ => rfl
+  | _ :: _, [], _, h1, _ => by cases h1
+  | _ :: _, _ :: _, [], _, h2 => by cases h2
+  | x :: xs, y :: ys, z :: zs, h1, h2 => by
+    simp only [isPrefixOfPath, Bool.and_eq_true, beq_iff_eq] at h1 h2 ⊢
+    exact ⟨h1.1.trans h2.1, isPrefixOfPath_trans xs ys zs h1.2 h2.2⟩
+
+/-- Theorem V5 (Subagent Capability Attenuation Soundness):
+    If `scopeIsSubset childScopes parentScopes = true` (and `parentScopes` is non-empty),
+    then EVERY path inside `childScopes` is mathematically guaranteed to stay inside `parentScopes`!
+    Spawning a subagent can NEVER widen its parent's task scope! -/
+theorem subagent_scope_attenuation_sound (childScopes parentScopes : List CanonPath)
+    (hpne : parentScopes.isEmpty = false)
+    (hsub : scopeIsSubset childScopes parentScopes = true) :
+    ∀ p, isInsideAnyScope childScopes p = true → isInsideAnyScope parentScopes p = true := by
+  intro p hcin
+  unfold scopeIsSubset at hsub
+  simp only [hpne, Bool.false_or, Bool.and_eq_true, List.all_eq_true] at hsub
+  unfold isInsideAnyScope at hcin ⊢
+  simp only [List.any_eq_true] at hcin ⊢
+  obtain ⟨c, hcMem, hcPref⟩ := hcin
+  have hcInParent := hsub.2 c hcMem
+  unfold isInsideAnyScope at hcInParent
+  simp only [List.any_eq_true] at hcInParent
+  obtain ⟨par, hparMem, hparPref⟩ := hcInParent
+  exact ⟨par, hparMem, isPrefixOfPath_trans par c p hparPref hcPref⟩
 
 end AgentGuard

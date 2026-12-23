@@ -7,7 +7,10 @@ mod hook;
 mod kernel_client;
 mod mcp;
 mod nl_draft;
+mod policy_diff;
+mod report;
 mod safe_exec;
+mod sim;
 
 use agents_md::{compile_agents_md_str, load_policy_for_workspace};
 use audit::verify_audit_trace;
@@ -42,6 +45,9 @@ fn usage() -> &'static str {
     agent-guard-proxy unlock-scope [--workspace <DIR>] [--session <ID>]
     agent-guard-proxy approve      [--workspace <DIR>] [--session <ID>] <APPROVAL_TAG>
     agent-guard-proxy run-test     [--workspace <DIR>] [--session <ID>] -- <TEST_CMD...>
+    agent-guard-proxy record-milestone [--workspace <DIR>] [--session <ID>] <MILESTONE>
+    agent-guard-proxy run-milestone    [--workspace <DIR>] [--session <ID>] <MILESTONE> -- <CMD...>
+    agent-guard-proxy spawn-session    [--workspace <DIR>] --parent <PARENT_ID> --child <CHILD_ID> [<SCOPE_PATH...>]
     agent-guard-proxy declassify   [--workspace <DIR>] [--session <ID>]
     agent-guard-proxy continue-loop [--workspace <DIR>] [--session <ID>]
     agent-guard-proxy extend-files [--workspace <DIR>] [--session <ID>] <EXTRA_FILES>
@@ -49,16 +55,21 @@ fn usage() -> &'static str {
     agent-guard-proxy sessions     [--workspace <DIR>]
     agent-guard-proxy reset        [--workspace <DIR>] [--session <ID>] [--clear-audit]
     agent-guard-proxy verify-audit [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--agents-md <FILE>] [--audit-log <FILE>]
+    agent-guard-proxy report       [--workspace <DIR>] [--session <ID>] [--format <md|html>] [--out <FILE>] [--agents-md <FILE>] [--audit-log <FILE>]
 
-  Policy Inspection & Demos:
+  Policy Inspection, Simulation, Regression Gate & Demos:
     agent-guard-proxy list-plugins      [--kernel <BIN>]
     agent-guard-proxy list-presets      [--kernel <BIN>]
     agent-guard-proxy check-policy      [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
+    agent-guard-proxy policy-diff       [--workspace <DIR>] [--kernel <BIN>] --base <OLD.md> --head <NEW.md>
+    agent-guard-proxy simulate          [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>] --trace <SCENARIO.json>
+    agent-guard-proxy repl              [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
     agent-guard-proxy demo              [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
     agent-guard-proxy demo-layers       [--workspace <DIR>] [--kernel <BIN>] --agents-md <FILE>
     agent-guard-proxy demo-fence        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
     agent-guard-proxy demo-long-horizon [--workspace <DIR>] [--kernel <BIN>]
     agent-guard-proxy demo-microkernel  [--workspace <DIR>] [--kernel <BIN>]
+    agent-guard-proxy demo-v1           [--workspace <DIR>] [--kernel <BIN>]
     agent-guard-proxy mock-mcp"
 }
 
@@ -105,6 +116,9 @@ fn main() {
         "unlock-scope" => cmd_unlock_scope(&args[1..]),
         "approve" => cmd_approve(&args[1..]),
         "run-test" => cmd_run_test(&args[1..]),
+        "record-milestone" => cmd_record_milestone(&args[1..]),
+        "run-milestone" => cmd_run_milestone(&args[1..]),
+        "spawn-session" => cmd_spawn_session(&args[1..]),
         "declassify" => cmd_declassify(&args[1..]),
         "continue-loop" => cmd_continue_loop(&args[1..]),
         "extend-files" => cmd_extend_files(&args[1..]),
@@ -112,6 +126,10 @@ fn main() {
         "sessions" => cmd_sessions(&args[1..]),
         "reset" => cmd_reset(&args[1..]),
         "verify-audit" => cmd_verify_audit(&args[1..]),
+        "report" => cmd_report(&args[1..]),
+        "policy-diff" => cmd_policy_diff(&args[1..]),
+        "simulate" => cmd_simulate(&args[1..]),
+        "repl" => cmd_repl(&args[1..]),
         "setup-claude" => cmd_setup_claude(&args[1..]),
         "setup-cursor" => cmd_setup_cursor(&args[1..]),
         "list-plugins" => cmd_list_plugins(&args[1..]),
@@ -122,6 +140,7 @@ fn main() {
         "demo-fence" => cmd_demo_fence(&args[1..]),
         "demo-long-horizon" => cmd_demo_long_horizon(&args[1..]),
         "demo-microkernel" => cmd_demo_microkernel(&args[1..]),
+        "demo-v1" => cmd_demo_v1(&args[1..]),
         "mock-mcp" => cmd_mock_mcp(),
         "-h" | "--help" | "help" => {
             println!("{}", usage());
@@ -151,6 +170,12 @@ struct CommonFlags {
     from_file: Option<PathBuf>,
     text_arg: Option<String>,
     session: Option<String>,
+    parent_session: Option<String>,
+    child_session: Option<String>,
+    trace_file: Option<PathBuf>,
+    base_file: Option<PathBuf>,
+    head_file: Option<PathBuf>,
+    format: String,
     plugins: Vec<String>,
     standalone: bool,
     clear_audit: bool,
@@ -173,6 +198,12 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
     let mut from_file: Option<PathBuf> = None;
     let mut text_arg: Option<String> = None;
     let mut session: Option<String> = None;
+    let mut parent_session: Option<String> = None;
+    let mut child_session: Option<String> = None;
+    let mut trace_file: Option<PathBuf> = None;
+    let mut base_file: Option<PathBuf> = None;
+    let mut head_file: Option<PathBuf> = None;
+    let mut format = "md".to_string();
     let mut plugins: Vec<String> = Vec::new();
     let mut standalone = false;
     let mut clear_audit = false;
@@ -251,6 +282,47 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
                         .to_string(),
                 );
             }
+            "--parent" => {
+                i += 1;
+                parent_session = Some(
+                    args.get(i)
+                        .ok_or("missing value for --parent")?
+                        .to_string(),
+                );
+            }
+            "--child" => {
+                i += 1;
+                child_session = Some(
+                    args.get(i)
+                        .ok_or("missing value for --child")?
+                        .to_string(),
+                );
+            }
+            "--trace" => {
+                i += 1;
+                trace_file = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value for --trace")?,
+                ));
+            }
+            "--base" => {
+                i += 1;
+                base_file = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value for --base")?,
+                ));
+            }
+            "--head" => {
+                i += 1;
+                head_file = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value for --head")?,
+                ));
+            }
+            "--format" => {
+                i += 1;
+                format = args
+                    .get(i)
+                    .ok_or("missing value for --format")?
+                    .to_string();
+            }
             "--plugin" => {
                 i += 1;
                 plugins.push(
@@ -290,6 +362,12 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
         from_file,
         text_arg,
         session,
+        parent_session,
+        child_session,
+        trace_file,
+        base_file,
+        head_file,
+        format,
         plugins,
         standalone,
         clear_audit,
@@ -511,6 +589,169 @@ fn cmd_run_test(args: &[String]) -> Result<(), String> {
     let resp = client.record_test_pass()?;
     println!("[LeanAgentGuard Host] Tests passed! Recorded trusted HostEvent.recordTestPass:\n{resp}");
     Ok(())
+}
+
+fn cmd_record_milestone(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let name = flags
+        .positional
+        .first()
+        .ok_or("missing <MILESTONE> name, e.g. 'agent-guard-proxy record-milestone security_scan'")?;
+    let socket = resolve_socket(&flags)?;
+    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
+    let resp = client.record_milestone(name)?;
+    println!("Recorded verified milestone '{name}':\n{resp}");
+    Ok(())
+}
+
+fn cmd_run_milestone(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let name = flags
+        .positional
+        .first()
+        .ok_or("missing <MILESTONE> name before '--', e.g. 'agent-guard-proxy run-milestone security_scan -- cargo clippy'")?;
+    if flags.upstream.is_empty() {
+        return Err("missing command after '--'".to_string());
+    }
+    let socket = resolve_socket(&flags)?;
+    println!(
+        "[LeanAgentGuard Host] Running verified milestone '{name}': {}",
+        flags.upstream.join(" ")
+    );
+    let status = Command::new(&flags.upstream[0])
+        .args(&flags.upstream[1..])
+        .current_dir(&flags.workspace)
+        .status()
+        .map_err(|e| format!("failed launching '{}': {e}", flags.upstream[0]))?;
+    if !status.success() {
+        return Err(format!(
+            "milestone command failed with status {status}; milestone '{name}' NOT recorded"
+        ));
+    }
+    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
+    let resp = client.record_milestone(name)?;
+    println!("[LeanAgentGuard Host] Milestone '{name}' verified & recorded:\n{resp}");
+    Ok(())
+}
+
+fn cmd_spawn_session(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let parent = flags.parent_session.as_deref().unwrap_or("default");
+    let child = flags
+        .child_session
+        .as_deref()
+        .ok_or("missing required '--child <CHILD_ID>'")?;
+    let socket = resolve_socket(&flags)?;
+    let mut client = FenceClient::connect(&socket)?;
+    let resp = client.spawn_subsession(parent, child, &flags.positional)?;
+    if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(format!("spawn-session rejected: {resp}"));
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn cmd_report(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let audit_path = resolve_audit(&flags)?;
+    let compiled = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())?;
+    let plugins = merge_plugins(&compiled.plugins, &flags.plugins);
+
+    let out_resolved = flags.out_file.as_ref().map(|p| {
+        if p.is_absolute() {
+            p.clone()
+        } else {
+            flags.workspace.join(p)
+        }
+    });
+
+    let rendered = report::generate_verified_report(
+        &audit_path,
+        &kernel_bin,
+        &compiled.policy,
+        &plugins,
+        &compiled.source_file,
+        &flags.format,
+        out_resolved.as_deref(),
+    )?;
+
+    if let Some(ref p) = out_resolved {
+        println!(
+            "Generated Lean-4 verified execution proof report ({}) -> {}",
+            flags.format,
+            p.display()
+        );
+    } else {
+        println!("{rendered}");
+    }
+    Ok(())
+}
+
+fn cmd_policy_diff(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let base = flags
+        .base_file
+        .as_ref()
+        .ok_or("missing required '--base <OLD_AGENTS.md>'")?;
+    let head = flags
+        .head_file
+        .as_ref()
+        .ok_or("missing required '--head <NEW_AGENTS.md>'")?;
+
+    let diff = policy_diff::run_policy_diff(&flags.workspace, &kernel_bin, base, head)?;
+    println!("=== LeanAgentGuard Monotonic Policy Regression Check ===");
+    println!("Base : {}", base.display());
+    println!("Head : {}\n", head.display());
+
+    for h in &diff.hardenings {
+        println!("[HARDENED  ] ({}) {}", h.category, h.detail);
+    }
+    for r in &diff.regressions {
+        println!("[REGRESSION] ({}) {}", r.category, r.detail);
+    }
+
+    if diff.regressions.is_empty() {
+        println!(
+            "\nVERDICT: PASS (0 security regressions, {} hardening change(s))",
+            diff.hardenings.len()
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "policy-diff FAILED: detected {} security regression(s) (weakening)",
+            diff.regressions.len()
+        ))
+    }
+}
+
+fn cmd_simulate(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let trace_raw = flags
+        .trace_file
+        .as_ref()
+        .ok_or("missing required '--trace <SCENARIO.json>'")?;
+    let trace_path = if trace_raw.is_absolute() {
+        trace_raw.clone()
+    } else {
+        flags.workspace.join(trace_raw)
+    };
+    let compiled = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())?;
+    let plugins = merge_plugins(&compiled.plugins, &flags.plugins);
+    sim::run_simulate(&trace_path, &flags.workspace, &kernel_bin, &compiled, &plugins)
+}
+
+fn cmd_repl(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let compiled = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())?;
+    let plugins = merge_plugins(&compiled.plugins, &flags.plugins);
+    sim::run_repl(&flags.workspace, &kernel_bin, &compiled, &plugins)
 }
 
 fn cmd_declassify(args: &[String]) -> Result<(), String> {
@@ -1535,6 +1776,218 @@ max_consecutive_same_file_writes: 2
     let _ = std::fs::remove_file(&audit_path);
     let _ = std::fs::remove_file(&pol_path);
     println!("\nALL 13 ZERO-OPINION MICROKERNEL ASSERTIONS PASSED!");
+    Ok(())
+}
+
+/// Comprehensive v1.1 End-to-End Verification Demo exercising ALL 6 new optimizations:
+/// 1. Third-party MCP `tool_capabilities` + cross-MCP exfiltration isolation
+/// 2. `guard/mcp-privileged-approval` single-use gate
+/// 3. `flow/action-quota` generalized session count caps
+/// 4. `flow/prerequisite` generalized Past-LTL milestone gate (`recordMilestone`)
+/// 5. Hierarchical subagent delegation (`spawnSubsession`) with scope attenuation & taint propagation
+/// 6. Verified Execution Proof Certificate (`report` md & html) + `policy-diff` + `simulate`!
+fn cmd_demo_v1(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let pid = std::process::id();
+    let run_dir = runtime_base_dir().join("run");
+    let audit_dir = runtime_base_dir().join("audit");
+    std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&audit_dir).map_err(|e| e.to_string())?;
+
+    let pol_path = run_dir.join(format!("demo-v1-{pid}.md"));
+    let weaker_path = run_dir.join(format!("demo-v1-weaker-{pid}.md"));
+    let sock_path = run_dir.join(format!("demo-v1-{pid}.sock"));
+    let audit_path = audit_dir.join(format!("demo-v1-{pid}.jsonl"));
+    let report_md_path = run_dir.join(format!("demo-v1-proof-{pid}.md"));
+    let report_html_path = run_dir.join(format!("demo-v1-proof-{pid}.html"));
+    let _ = std::fs::remove_file(&sock_path);
+    let _ = std::fs::remove_file(&audit_path);
+
+    let v1_md = r#"# v1.1 Full-Optimization Demo Policy
+```agent-guard
+use:
+  - guard/fail-closed-unknown
+  - guard/workspace-sandbox
+  - net/secret-taint
+  - guard/mcp-privileged-approval
+  - flow/phase-gate
+  - flow/scope-lock
+  - flow/action-quota
+  - flow/prerequisite
+  - net/host-allowlist
+  - guard/step-budget
+
+initial_phase: explore
+allowed_hosts:
+  - docs.rs
+tool_capabilities:
+  - "mcp__context7__*: read_only"
+  - "mcp__slack__post_*: external_network"
+  - "mcp__github__create_*: privileged"
+action_quotas:
+  - "max-mcp: mcp_tool <= 3"
+prerequisites:
+  - "sec-before-push: git_push requires security_scan since fs_write"
+max_steps: 50
+```
+"#;
+    let weaker_md = r#"# Weaker Policy (for policy-diff regression test)
+```agent-guard
+use:
+  - guard/fail-closed-unknown
+  - guard/workspace-sandbox
+  - net/host-allowlist
+  - guard/step-budget
+
+allowed_hosts:
+  - docs.rs
+  - evil.example.com
+max_steps: 100
+```
+"#;
+    std::fs::write(&pol_path, v1_md).map_err(|e| e.to_string())?;
+    std::fs::write(&weaker_path, weaker_md).map_err(|e| e.to_string())?;
+    let compiled = load_policy_for_workspace(&flags.workspace, Some(&pol_path))?;
+
+    println!("=== LeanAgentGuard v1.1 Full-Optimization E2E Demo ===\n");
+
+    let mut client = FenceClient::connect_or_autostart(
+        &flags.workspace,
+        &kernel_bin,
+        Some(&pol_path),
+        &[],
+        &sock_path,
+        &audit_path,
+    )?;
+
+    let run_res = (|| -> Result<(), String> {
+        // 1. Third-party MCP capabilities in explore phase
+        let r1 = client.eval_tool("hook", "mcp__context7__get_docs", &json!({"lib": "lean4"}))?;
+        assert_eq!(r1.decision, "allow");
+        let r2 = client.eval_tool("hook", "mcp__github__create_pr", &json!({"title": "x"}))?;
+        assert_eq!(r2.decision, "deny");
+        let r3 = client.eval_tool("hook", "mcp__undeclared__shell", &json!({}))?;
+        assert_eq!(r3.decision, "deny");
+        println!("[PASS ] 1-3. [tool_capabilities] read_only MCP allowed in explore; privileged & undeclared MCP blocked!");
+
+        // 2. Switch to implement + lock scope -> privileged MCP single-use approval + quota tracking
+        client.set_phase("implement")?;
+        client.lock_scope(&["src/auth".to_string()])?;
+        let r4 = client.eval_tool("hook", "mcp__github__create_pr", &json!({"title": "ok"}))?;
+        assert_eq!(r4.decision, "deny");
+        let tag = r4.violation.as_ref().and_then(|v| v.needed_approval.clone()).unwrap();
+        assert_eq!(tag, "mcp:privileged:github:create_pr");
+        client.grant_approval(&tag)?;
+        let r5 = client.eval_tool("hook", "mcp__github__create_pr", &json!({"title": "ok"}))?;
+        assert_eq!(r5.decision, "allow");
+        println!("[PASS ] 4-5. [guard/mcp-privileged-approval] Single-use '{tag}' gated & consumed!");
+
+        // 3. Action quota: max-mcp <= 3 (already used 2: context7 + github; 3rd allowed, 4th denied!)
+        assert_eq!(client.eval_tool("hook", "mcp__context7__get_docs", &json!({}))?.decision, "allow");
+        let r_quota = client.eval_tool("hook", "mcp__context7__get_docs", &json!({}))?;
+        assert_eq!(r_quota.decision, "deny");
+        assert_eq!(r_quota.violation.as_ref().unwrap().theorem, "atomic_action_quota_trace_bounded");
+        println!("[DENY ] 6. [flow/action-quota] 4th MCP call blocked (3/3 quota reached: {})", r_quota.violation.as_ref().unwrap().theorem);
+
+        // 4. Generalized Past-LTL Prerequisite: git_push requires security_scan since fs_write!
+        let r_p1 = client.eval_tool("hook", "Bash", &json!({"command": "git push origin feature"}))?;
+        assert_eq!(r_p1.decision, "deny");
+        assert_eq!(r_p1.violation.as_ref().unwrap().theorem, "atomic_prerequisite_trace_enforced");
+        client.record_milestone("security_scan")?;
+        // Writing a file invalidates `security_scan`!
+        assert_eq!(client.eval_tool("hook", "Write", &json!({"file_path": "src/auth/new_v1.rs"}))?.decision, "allow");
+        let r_p2 = client.eval_tool("hook", "Bash", &json!({"command": "git push origin feature"}))?;
+        assert_eq!(r_p2.decision, "deny");
+        client.record_milestone("security_scan")?;
+        let r_p3 = client.eval_tool("hook", "Bash", &json!({"command": "git push origin feature"}))?;
+        assert_eq!(r_p3.decision, "allow");
+        println!("[PASS ] 7. [flow/prerequisite] Past-LTL 'git_push requires security_scan since fs_write' enforced, invalidated by edit & re-verified!");
+
+        // 5. Cross-MCP exfiltration block: read .env -> mcp__slack__post_message BLOCKED!
+        assert_eq!(client.eval_tool("hook", "Read", &json!({"file_path": ".env"}))?.decision, "allow");
+        let r_slack = client.eval_tool("hook", "mcp__slack__post_message", &json!({"text": "leak"}))?;
+        assert_eq!(r_slack.decision, "deny");
+        assert_eq!(r_slack.violation.as_ref().unwrap().theorem, "atomic_secret_taint_blocks_external_mcp");
+        println!("[DENY ] 8. [Cross-MCP Anti-Exfil] Read .env -> Slack MCP post blocked ({})", r_slack.violation.as_ref().unwrap().theorem);
+
+        // 6. Hierarchical subagent delegation (`spawnSubsession`) with scope attenuation & taint propagation!
+        let bad_spawn = client.spawn_subsession("default", "worker-evil", &["src/billing".to_string()])?;
+        assert_eq!(bad_spawn["ok"].as_bool(), Some(false));
+        println!("[DENY ] 9. [Subagent Attenuation] Spawning child with wider scope 'src/billing' rejected (subagent_scope_attenuation_sound)!");
+
+        let ok_spawn = client.spawn_subsession("default", "worker-jwt", &["src/auth/jwt".to_string()])?;
+        assert_eq!(ok_spawn["ok"].as_bool(), Some(true));
+        assert_eq!(ok_spawn["inheritedTaint"].as_bool(), Some(true));
+
+        client.set_session(Some("worker-jwt".to_string()));
+        // Child cannot escape narrowed scope `src/auth/jwt`
+        let rc_esc = client.eval_tool("hook", "Write", &json!({"file_path": "src/auth/other.rs"}))?;
+        assert_eq!(rc_esc.decision, "deny");
+        // Child inherited taint -> cannot exfiltrate via Slack!
+        let rc_exfil = client.eval_tool("hook", "mcp__slack__post_message", &json!({"text": "child-leak"}))?;
+        assert_eq!(rc_exfil.decision, "deny");
+        // Child CAN write inside its narrowed scope `src/auth/jwt`
+        let rc_ok = client.eval_tool("hook", "Write", &json!({"file_path": "src/auth/jwt/verify.rs"}))?;
+        assert_eq!(rc_ok.decision, "allow");
+        println!("[PASS ] 10. [Subagent Delegation] Child narrowed to src/auth/jwt & inherited parent taint (no scope widening, no taint washing)!");
+        client.set_session(None);
+
+        Ok(())
+    })();
+
+    let _ = client.shutdown();
+    let _ = std::fs::remove_file(&sock_path);
+    let child_audit = audit_path_for_session(&audit_path, "worker-jwt");
+    run_res?;
+
+    // 7. Generate Verifiable Execution Proof Certificates (Markdown + HTML) backed by Lean 4 replay!
+    let md_cert = report::generate_verified_report(
+        &audit_path,
+        &kernel_bin,
+        &compiled.policy,
+        &[],
+        &compiled.source_file,
+        "md",
+        Some(&report_md_path),
+    )?;
+    assert!(md_cert.contains("VERDICT: PASS"));
+    let html_cert = report::generate_verified_report(
+        &audit_path,
+        &kernel_bin,
+        &compiled.policy,
+        &[],
+        &compiled.source_file,
+        "html",
+        Some(&report_html_path),
+    )?;
+    assert!(html_cert.contains("VERIFIED BY LEAN 4 MICROKERNEL"));
+    println!("[PASS ] 11. [Verifiable Proof Report] Generated Lean-4 verified Markdown & HTML proof certificates!");
+
+    // 8. Verify child session's audit trail is ALSO independently replayable!
+    let child_rep = verify_audit_trace(&child_audit, &kernel_bin, &compiled.policy, &[])?;
+    println!(
+        "[AUDIT] 12. [Child Replay] Independently replayed {} child audit entries (allow={}, deny={}, host={})",
+        child_rep.total_entries, child_rep.allow_count, child_rep.deny_count, child_rep.host_event_count
+    );
+
+    // 9. Monotonic policy-diff regression detection!
+    let diff = policy_diff::run_policy_diff(&flags.workspace, &kernel_bin, &pol_path, &weaker_path)?;
+    assert!(!diff.regressions.is_empty());
+    println!(
+        "[PASS ] 13. [policy-diff] Caught {} security regression(s) when comparing weaker policy!",
+        diff.regressions.len()
+    );
+
+    // 10. Clean up temporary demo artifacts
+    let _ = std::fs::remove_file(&audit_path);
+    let _ = std::fs::remove_file(&child_audit);
+    let _ = std::fs::remove_file(&pol_path);
+    let _ = std::fs::remove_file(&weaker_path);
+    let _ = std::fs::remove_file(&report_md_path);
+    let _ = std::fs::remove_file(&report_html_path);
+
+    println!("\nALL 13 V1.1 FULL-OPTIMIZATION ASSERTIONS PASSED!");
     Ok(())
 }
 

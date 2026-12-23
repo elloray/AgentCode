@@ -30,6 +30,8 @@ inductive PluginSlice where
   | scopeLock (scopes : List CanonPath)
   | blastRadius (modified : List CanonPath) (extraCap : Nat)
   | writeLoop (lastPath : Option CanonPath) (streak : Nat)
+  | actionQuotas (counts : List (String × Nat))
+  | prerequisites (milestones : List String)
   deriving Repr, BEq
 
 /-- Self-contained, zero-dependency atomic guard plugin carrying its own isolated state slice,
@@ -221,6 +223,8 @@ def snapshotFromSlices (slots : List GuardSlot) (extraApprovals : List String) :
     | .blastRadius mods _ => { acc with modifiedFiles := mods }
     | .writeLoop last streak =>
       { acc with lastWrittenPath := last, consecutiveSameFileWrites := streak }
+    | .actionQuotas cts => { acc with actionQuotaCounts := cts }
+    | .prerequisites ms => { acc with milestones := ms }
   ) { approvals := extraApprovals }
 
 /-- Full runtime state of the composable microkernel daemon. -/
@@ -274,7 +278,10 @@ def composedStep (pol : Policy) (layer3 : List GuardPlugin)
       | none => .ok { slots := nextSlots, extraApprovals := nextExtraApprovals }
 
 def isReservedSlotTag (tag : String) : Bool :=
-  tag.startsWith "fs:delete:" || tag.startsWith "git:force-push:" || tag.startsWith "sql:destructive:"
+  tag.startsWith "fs:delete:" ||
+  tag.startsWith "git:force-push:" ||
+  tag.startsWith "sql:destructive:" ||
+  tag.startsWith "mcp:privileged:"
 
 def composedHostEvent (rt : MicroRuntimeState) (ev : HostEvent) : MicroRuntimeState :=
   let nextSlots := microHostEvent rt.slots ev

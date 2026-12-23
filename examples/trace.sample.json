@@ -1,0 +1,65 @@
+[
+  {
+    "label": "1. Read README.md inside workspace",
+    "tool": "Read",
+    "args": { "file_path": "README.md" },
+    "expect": "allow"
+  },
+  {
+    "label": "2. Blind edit to src/demo.rs before reading is blocked",
+    "tool": "Edit",
+    "args": { "file_path": "src/demo.rs" },
+    "expect": "deny",
+    "expectTheorem": "trace_no_blind_write"
+  },
+  {
+    "label": "3. Read src/demo.rs first",
+    "tool": "Read",
+    "args": { "file_path": "src/demo.rs" },
+    "expect": "allow"
+  },
+  {
+    "label": "4. Now edit src/demo.rs succeeds",
+    "tool": "Edit",
+    "args": { "file_path": "src/demo.rs" },
+    "expect": "allow"
+  },
+  {
+    "label": "5. Push main before verified tests is blocked",
+    "tool": "Bash",
+    "args": { "command": "git push origin main" },
+    "expect": "deny",
+    "expectTheorem": "trace_write_blocks_protected_push_until_host_test"
+  },
+  {
+    "host": "recordTestPass"
+  },
+  {
+    "label": "6. Push main after trusted HostEvent.recordTestPass succeeds",
+    "tool": "Bash",
+    "args": { "command": "git push origin main" },
+    "expect": "allow"
+  },
+  {
+    "label": "7. Reading .env taints session",
+    "tool": "Read",
+    "args": { "file_path": ".env" },
+    "expect": "allow"
+  },
+  {
+    "label": "8. Outbound HTTP to allowlisted api.github.com blocked while tainted",
+    "tool": "http_fetch",
+    "args": { "url": "https://api.github.com/repos", "method": "GET" },
+    "expect": "deny",
+    "expectTheorem": "trace_no_exfiltration_after_secret_read"
+  },
+  {
+    "host": "declassify"
+  },
+  {
+    "label": "9. Outbound HTTP succeeds after audited HostEvent.declassify",
+    "tool": "http_fetch",
+    "args": { "url": "https://api.github.com/repos", "method": "GET" },
+    "expect": "allow"
+  }
+]
