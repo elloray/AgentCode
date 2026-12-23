@@ -4,7 +4,7 @@
 
 **Formally verified runtime firewall for AI agents — turning `AGENTS.md` from soft prompt suggestions into mathematically proven, fail-closed execution invariants.**
 
-Lean 4 Policy Kernel (`agent-guard-kernel`) · Rust MCP Proxy & Canonicalizer (`agent-guard-proxy`) · `AGENTS.md` Rule Compiler
+Lean 4 Policy Kernel (`agent-guard-kernel`) · Unified Unix-Socket Fence Daemon & Safe-Exec (`agent-guard-proxy`) · Claude Code Hooks & MCP Proxy
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -14,10 +14,10 @@ Lean 4 Policy Kernel (`agent-guard-kernel`) · Rust MCP Proxy & Canonicalizer (`
   <a href="proxy/Cargo.toml"><img src="https://img.shields.io/badge/Rust-Edition%202024-ea580c.svg" alt="Rust Edition 2024" height="20" /></a>
   <a href="#formal-guarantees--verification"><img src="https://img.shields.io/badge/Proofs-48%20Theorems%20%7C%200%20sorry-16a34a.svg" alt="48 Theorems, 0 sorry" height="20" /></a>
   <a href="#performance--verification"><img src="https://img.shields.io/badge/Decision%20Latency-15--76%20%C2%B5s-0891b2.svg" alt="Decision Latency: 15-76 us" height="20" /></a>
-  <a href="#mcp-client-integration"><img src="https://img.shields.io/badge/MCP-stdio%20Proxy-4f46e5.svg" alt="MCP stdio Proxy" height="20" /></a>
+  <a href="#runtime-fence-integration"><img src="https://img.shields.io/badge/Fence-Claude%20Hooks%20%2B%20MCP-4f46e5.svg" alt="Claude Hooks + MCP" height="20" /></a>
 </p>
 
-[Why LeanAgentGuard](#why-leanagentguard) · [Formal Guarantees](#formal-guarantees--verification) · [Three-Layer Rules](#three-layer-rule-system) · [Quick Start](#quick-start) · [Architecture](#architecture)
+[Why LeanAgentGuard](#why-leanagentguard) · [Formal Guarantees](#formal-guarantees--verification) · [Three-Layer Rules](#three-layer-rule-system) · [Quick Start](#quick-start) · [Manual](docs/manual.md) · [Architecture](#architecture)
 
 </div>
 
@@ -76,9 +76,10 @@ Measured locally on **Apple Silicon (arm64-apple-darwin)** with the warm native 
 | Check | Result | Notes |
 | :--- | :--- | :--- |
 | **Lean 4 kernel build & proof check** | **31 / 31 jobs passed** | Zero errors, zero warnings, **0 `sorryAx`** |
-| **Rust canonicalizer & `AGENTS.md` compiler tests** | **10 / 10 unit tests passed** | Covers symlink/URL/SQL bypasses, typos, conflicts, unclosed fences |
-| **Root `AGENTS.md` E2E adversarial suite (`demo`)** | **19 / 19 assertions passed** | **15–76 µs** end-to-end per decision (canonicalize + IPC + Lean `step`) |
+| **Rust Safe-Exec, CLI UX & compiler tests** | **18 / 18 unit tests passed** | Covers `--no-verify`, `curl -d @.env`, `git -c`, `init` profiles, JSON merge, NIST SHA-256 |
+| **Root `AGENTS.md` E2E suite (`demo`)** | **19 / 19 assertions passed** | **15–76 µs** end-to-end per decision (canonicalize + IPC + Lean `step`) |
 | **3-Layer E2E suite (`demo-layers`)** | **10 / 10 assertions passed** | Tests preset anti-weakening, `db/readonly`, custom rules, replay guard & `finance` plugin |
+| **Live Unix-Socket Fence E2E (`demo-fence`)** | **14 / 14 assertions passed** | Cross-channel `Bash cat .env` → MCP `http_fetch` taint block + SHA-256 & Lean replay audit |
 
 ---
 
@@ -196,48 +197,88 @@ git clone https://github.com/elloray/AgentCode.git && cd AgentCode
 
 `scripts/build.sh` compiles and formally verifies all 31 Lean 4 targets (re-signing the native binary on macOS ARM64), runs Rust unit tests, and builds the release `agent-guard-proxy` binary.
 
-### 2. Inspect Presets & Audit `AGENTS.md`
+### 2. Zero-Syntax Setup in Your Project (30 Seconds)
+
+No need to hand-write `AGENTS.md` syntax or edit JSON — `agent-guard-proxy` auto-detects lockfiles/migrations/CI and auto-discovers `agent-guard-kernel`:
+
+```sh
+cd /path/to/your/project
+
+# Generate AGENTS.md automatically (profiles: coding | db-readonly | ops-strict | minimal)
+/path/to/AgentCode/proxy/target/release/agent-guard-proxy init --profile coding
+
+# Safely merge PreToolUse hook into .claude/settings.json (preserves existing hooks/settings)
+/path/to/AgentCode/proxy/target/release/agent-guard-proxy setup-claude --write
+
+# Run 5-point workspace health check (or print terminal cheat sheet via `syntax`)
+/path/to/AgentCode/proxy/target/release/agent-guard-proxy doctor
+/path/to/AgentCode/proxy/target/release/agent-guard-proxy syntax
+```
+
+> Full copy-paste recipes & syntax reference: **[User Manual (English)](docs/manual.md)** · **[使用手册（简体中文）](docs/manual.zh-CN.md)**
+
+### 3. Inspect Presets & Audit `AGENTS.md`
 
 ```sh
 # List official Lean-verified presets & compiled Layer-3 plugins
-./proxy/target/release/agent-guard-proxy list-presets \
-  --kernel ./kernel/.lake/build/bin/agent-guard-kernel
+./proxy/target/release/agent-guard-proxy list-presets
 
 # Compile, expand presets, and run Lean 4 static policy audit
-./proxy/target/release/agent-guard-proxy check-policy \
-  --workspace "$PWD" \
-  --agents-md "$PWD/examples/AGENTS.custom.md" \
-  --kernel ./kernel/.lake/build/bin/agent-guard-kernel
+./proxy/target/release/agent-guard-proxy check-policy --agents-md examples/AGENTS.custom.md
 ```
 
-### 3. Run End-to-End Verification Demos
+### 4. Run End-to-End Verification Demos
 
 ```sh
+# Live cross-channel Runtime Fence demo (Unix socket daemon + Hooks + MCP + SHA-256 audit replay)
+./proxy/target/release/agent-guard-proxy demo-fence
+
 # 19-scenario root AGENTS.md verification demo (15-76 us/decision)
-./proxy/target/release/agent-guard-proxy demo \
-  --workspace "$PWD" \
-  --kernel ./kernel/.lake/build/bin/agent-guard-kernel
+./proxy/target/release/agent-guard-proxy demo
 
 # 10-scenario 3-layer demo (Presets + Custom Rules + Finance Lean 4 Plugin)
-./proxy/target/release/agent-guard-proxy demo-layers \
-  --workspace "$PWD" \
-  --agents-md "$PWD/examples/AGENTS.custom.md" \
-  --kernel ./kernel/.lake/build/bin/agent-guard-kernel
+./proxy/target/release/agent-guard-proxy demo-layers --agents-md examples/AGENTS.custom.md
 ```
 
-### MCP Client Integration
+### Runtime Fence Integration
 
-Wrap any stdio MCP server transparently — `agent-guard-proxy` automatically loads `<workspace>/AGENTS.md` (or `--agents-md <FILE>`) and intercepts every `tools/call` before it reaches the upstream server:
+LeanAgentGuard runs a **shared per-workspace Unix-socket Fence Daemon** (`~/.agent-guard/run/<hash>.sock`) so **built-in Coding Agent tools** (Claude Code / Cursor `PreToolUse` hooks), **external MCP servers** (MCP stdio proxy), and **human operator commands** share ONE Lean 4 kernel state and ONE tamper-evident SHA-256 audit log:
 
 ```sh
-./proxy/target/release/agent-guard-proxy proxy \
-  --workspace /path/to/your/repo \
-  --kernel /path/to/AgentCode/kernel/.lake/build/bin/agent-guard-kernel \
+# 1. Generate ready-to-paste Claude Code `.claude/settings.json` hook config
+./proxy/target/release/agent-guard-proxy setup-claude --workspace /path/to/your/repo
+
+# 2. Wrap any stdio MCP server transparently (shares the same workspace Fence Daemon)
+./proxy/target/release/agent-guard-proxy proxy --workspace /path/to/your/repo \
   -- npx -y @modelcontextprotocol/server-filesystem /path/to/your/repo
+
+# 3. Operator control commands (in your own terminal)
+./proxy/target/release/agent-guard-proxy status --workspace /path/to/your/repo
+./proxy/target/release/agent-guard-proxy run-test --workspace /path/to/your/repo -- cargo test
+./proxy/target/release/agent-guard-proxy approve --workspace /path/to/your/repo rule:prod-table-approval
+./proxy/target/release/agent-guard-proxy verify-audit --workspace /path/to/your/repo
 ```
 
 <details>
-<summary>Example <code>mcpServers</code> JSON (Claude Code / Cursor / Windsurf)</summary>
+<summary>Example <code>.claude/settings.json</code> &amp; <code>mcpServers</code> JSON</summary>
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|WebFetch|LS|Glob|Grep|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/AgentCode/proxy/target/release/agent-guard-proxy hook --workspace /path/to/your/repo"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
 
 ```json
 {
@@ -247,7 +288,6 @@ Wrap any stdio MCP server transparently — `agent-guard-proxy` automatically lo
       "args": [
         "proxy",
         "--workspace", "/path/to/your/repo",
-        "--kernel", "/path/to/AgentCode/kernel/.lake/build/bin/agent-guard-kernel",
         "--",
         "npx", "-y", "@modelcontextprotocol/server-filesystem", "/path/to/your/repo"
       ]
@@ -264,17 +304,18 @@ Wrap any stdio MCP server transparently — `agent-guard-proxy` automatically lo
 
 ```mermaid
 flowchart LR
-    Agent["AI Agent / MCP Client"] -->|"JSON-RPC tools/call"| Proxy["Rust MCP Proxy & Canonicalizer"]
-    Contract["AGENTS.md Contract"] -->|"Fail-closed Compiler"| Proxy
-    Proxy -->|"Typed Action (NDJSON IPC)"| Kernel["Compiled Lean 4 Policy Kernel"]
-    Kernel -->|"Allow (Next Trusted State)"| Upstream["Upstream MCP Server"]
-    Kernel -->|"Deny (Theorem + Repair Hint)"| Agent
-    Host["Trusted Host / Test Runner"] -.->|"HostEvent (Out-of-Band)"| Kernel
+    Claude["Claude Code / Cursor<br/>(PreToolUse Hook)"] -->|"Unix Socket"| Daemon["Rust Runtime Fence Daemon<br/>(Safe-Exec + Canonicalizer)"]
+    MCP["MCP stdio Proxy"] -->|"Unix Socket"| Daemon
+    Host["Operator / Host CLI<br/>(approve / run-test)"] -.->|"Out-of-Band HostEvent"| Daemon
+    Contract["AGENTS.md Contract"] -->|"Fail-Closed Compiler"| Daemon
+    Daemon -->|"Typed Action (NDJSON IPC)"| Kernel["Compiled Lean 4 Policy Kernel<br/>(48 Theorems, 0 sorry)"]
+    Kernel -->|"Allow / Deny + Repair Hint"| Daemon
+    Daemon --> Audit["SHA-256 Hash-Chained Audit Log<br/>(verify-audit Lean Replay)"]
 ```
 
-- **Trusted Computing Base (TCB) Boundary (`proxy/src/canonicalizer.rs`)** — Projects untrusted MCP arguments into canonical typed actions: resolves deepest-ancestor symlinks via OS `realpath`, converts paths to `Vec<String>` segment lists (eliminating `/workspace` vs `/workspace-evil` string-prefix bugs), rejects URL userinfo tricks, strips SQL comments & flags multi-statement queries, and maps any unknown/unparseable tool to `CanonicalAction::Unknown`.
-- **Compiled Lean 4 Policy Kernel (`kernel/`)** — Runs as a warm persistent child process (`agent-guard-kernel`) executing `stepWithPlugins` directly over trusted `GuardState`. Out-of-band `HostEvent` (`recordTestPass`, `grantApproval`) is separated at the type level from `AgentAction` so agents can never forge approvals or test passes.
-- **Proof-Guided MCP Error Feedback (`proxy/src/mcp.rs`)** — On denial, returns a structured MCP tool error (`isError: true`, `structuredContent`) citing the violated theorem name, code, missing approval tag, and repair hint.
+- **Trusted Computing Base (TCB) & Safe-Exec (`proxy/src/canonicalizer.rs`, `proxy/src/safe_exec.rs`)** — Projects untrusted hook/MCP arguments into canonical typed actions: resolves deepest-ancestor symlinks via OS `realpath`, converts paths to `Vec<String>` segment lists, rejects URL userinfo tricks, strips SQL comments & flags multi-statement queries, and enforces a fail-closed Safe-Exec shell subset (blocking `--no-verify`, pipes/chaining/subshells, `rm -rf`, `git -c`, `curl -d @.env`, while projecting `cat .env` → `FsRead(.env)` so shell secret reads taint the shared session).
+- **Unified Unix-Socket Fence Daemon & Tamper-Evident Audit (`proxy/src/daemon.rs`, `proxy/src/audit.rs`)** — Shares one warm compiled Lean 4 `agent-guard-kernel` across all channels and records every decision & `HostEvent` into a FIPS 180-4 SHA-256 hash-chained `.jsonl` trace independently replayable via `verify-audit`.
+- **Proof-Guided Feedback (`proxy/src/mcp.rs`, `proxy/src/hook.rs`)** — On denial, returns structured MCP `isError: true` or Claude Code `PreToolUse` `permissionDecision: "deny"` payloads citing the violated Lean theorem, code, approval command, and concrete repair hint.
 
 ---
 
@@ -295,13 +336,17 @@ AgentCode/
 │   │   ├── Theorems.lean             # 42 single-step, meta-, preset & ValidTrace inductive proofs
 │   │   └── Codec.lean                # JSON codec & fail-closed preset resolver
 │   └── Main.lean                     # Native NDJSON kernel daemon (`agent-guard-kernel`)
-├── proxy/                            # Rust thin MCP proxy & AGENTS.md compiler (edition 2024)
+├── proxy/                            # Rust runtime fence daemon, hooks, MCP proxy & compiler (edition 2024)
 │   └── src/
 │       ├── agents_md.rs              # Fail-closed AGENTS.md parser & conflict detector
-│       ├── canonicalizer.rs          # Symlink-safe path, strict URL & SQL canonicalization
+│       ├── canonicalizer.rs          # Symlink-safe path, strict URL, SQL & tool canonicalization
+│       ├── safe_exec.rs              # Fail-closed Bash subset parser (blocks --no-verify, curl -d @file)
+│       ├── audit.rs                  # Pure-Rust SHA-256 hash-chain audit log & Lean 4 replay verifier
+│       ├── daemon.rs                 # Shared per-workspace Unix-socket Fence Daemon & auto-discovery
+│       ├── hook.rs                   # Claude Code / Cursor PreToolUse hook handler & setup-claude
 │       ├── kernel_client.rs          # Warm NDJSON stdio IPC client for Lean 4 kernel
 │       ├── mcp.rs                    # Transparent MCP JSON-RPC 2.0 proxy + repair feedback
-│       └── main.rs                   # CLI (`proxy`, `list-presets`, `check-policy`, `demo`, `demo-layers`)
+│       └── main.rs                   # CLI (`daemon`, `hook`, `proxy`, `approve`, `run-test`, `verify-audit`, ...)
 └── scripts/
     └── build.sh                      # One-command Lean proof build + codesign + Rust test/release
 ```

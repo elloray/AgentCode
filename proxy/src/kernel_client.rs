@@ -168,6 +168,10 @@ impl KernelClient {
         self.send_raw(&json!({ "cmd": "status" }))
     }
 
+    pub fn reset(&mut self) -> Result<Value, String> {
+        self.send_raw(&json!({ "cmd": "reset" }))
+    }
+
     fn send_raw(&mut self, req: &Value) -> Result<Value, String> {
         let mut line = serde_json::to_string(req)
             .map_err(|e| format!("failed to serialize kernel request: {e}"))?;

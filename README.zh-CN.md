@@ -4,7 +4,7 @@
 
 **面向 AI Agent 的形式化验证运行时防火墙 —— 将 `AGENTS.md` 从脆弱的软提示词编译为经数学证明、Fail-Closed 强制执行的运行时契约。**
 
-Lean 4 策略内核 (`agent-guard-kernel`) · Rust MCP 代理与规范化边界 (`agent-guard-proxy`) · `AGENTS.md` 规则编译器
+Lean 4 策略内核 (`agent-guard-kernel`) · 统一 Unix Socket 栅栏守护进程与 Safe-Exec (`agent-guard-proxy`) · Claude Code Hooks & MCP 透明代理
 
 [English](README.md) · **简体中文**
 
@@ -14,10 +14,10 @@ Lean 4 策略内核 (`agent-guard-kernel`) · Rust MCP 代理与规范化边界 
   <a href="proxy/Cargo.toml"><img src="https://img.shields.io/badge/Rust-Edition%202024-ea580c.svg" alt="Rust Edition 2024" height="20" /></a>
   <a href="#形式化安全保证与实测"><img src="https://img.shields.io/badge/Proofs-48%20%E6%9D%A1%E5%AE%9A%E7%90%86%20%7C%200%20sorry-16a34a.svg" alt="48 条定理, 0 sorry" height="20" /></a>
   <a href="#性能与核验实测"><img src="https://img.shields.io/badge/%E5%88%A4%E5%AE%9A%E5%BB%B6%E8%BF%9F-15--76%20%C2%B5s-0891b2.svg" alt="判定延迟: 15-76 us" height="20" /></a>
-  <a href="#mcp-客户端接入"><img src="https://img.shields.io/badge/MCP-stdio%20%E9%80%8F%E6%98%8E%E4%BB%A3%E7%90%86-4f46e5.svg" alt="MCP stdio 透明代理" height="20" /></a>
+  <a href="#运行时栅栏接入"><img src="https://img.shields.io/badge/Fence-Claude%20Hooks%20%2B%20MCP-4f46e5.svg" alt="Claude Hooks + MCP" height="20" /></a>
 </p>
 
-[为什么选 LeanAgentGuard](#为什么选-leanagentguard) · [形式化保证](#形式化安全保证与实测) · [三层规则体系](#三层规则体系) · [快速开始](#快速开始) · [系统架构](#系统架构)
+[为什么选 LeanAgentGuard](#为什么选-leanagentguard) · [形式化保证](#形式化安全保证与实测) · [三层规则体系](#三层规则体系) · [快速开始](#快速开始) · [使用手册](docs/manual.zh-CN.md) · [系统架构](#系统架构)
 
 </div>
 
@@ -76,9 +76,10 @@ Lean 4 策略内核 (`agent-guard-kernel`) · Rust MCP 代理与规范化边界 
 | 核验项 | 结果 | 说明 |
 | :--- | :--- | :--- |
 | **Lean 4 内核构建与证明检查** | **31 / 31 目标通过** | 零错误、零警告、**0 `sorryAx`** |
-| **Rust 规范化与 `AGENTS.md` 编译器单测** | **10 / 10 单元测试通过** | 覆盖软链/URL/SQL 绕过、键名拼错、标量冲突、未闭合围栏 |
-| **根目录 `AGENTS.md` 端到端对抗测试（`demo`）** | **19 / 19 断言通过** | 单次端到端判定耗时 **15–76 µs**（规范化 + IPC + Lean `step`） |
+| **Rust Safe-Exec / CLI 向导 / 编译器单测** | **18 / 18 单元测试通过** | 覆盖 `--no-verify`、`curl -d @.env`、`git -c`、`init` 模板、JSON 无损合并、NIST SHA-256 |
+| **根目录 `AGENTS.md` 端到端测试（`demo`）** | **19 / 19 断言通过** | 单次端到端判定耗时 **15–76 µs**（规范化 + IPC + Lean `step`） |
 | **三层规则端到端测试（`demo-layers`）** | **10 / 10 断言通过** | 验证官方规则集防削弱、`db/readonly`、自定义规则、防重放与 `finance` 插件 |
+| **实时 Unix Socket 栅栏测试（`demo-fence`）** | **14 / 14 断言通过** | 验证跨通道 `Bash cat .env` → MCP `http_fetch` 污点拦死 + SHA-256 与 Lean 重放校验 |
 
 ---
 
@@ -196,48 +197,88 @@ git clone https://github.com/elloray/AgentCode.git && cd AgentCode
 
 `scripts/build.sh` 会完成全部 31 个 Lean 4 目标的构建与定理核验（在 macOS ARM64 上自动重签名原生二进制）、运行 Rust 单元测试并构建 release 版 `agent-guard-proxy`。
 
-### 2. 查看官方规则集并静态体检 `AGENTS.md`
+### 2. 30 秒零语法接入你的项目（免手写配置）
+
+不需要背 `AGENTS.md` 语法，也不需要手工改 JSON —— `agent-guard-proxy` 会自动检测项目里的锁文件/迁移目录/CI 并自动发现 `agent-guard-kernel`：
+
+```sh
+cd /path/to/your/project
+
+# 自动扫描项目并生成 AGENTS.md（可选模板：coding | db-readonly | ops-strict | minimal）
+/path/to/AgentCode/proxy/target/release/agent-guard-proxy init --profile coding
+
+# 自动无损合并写入 .claude/settings.json（保留你原有的 Claude Code 配置）
+/path/to/AgentCode/proxy/target/release/agent-guard-proxy setup-claude --write
+
+# 5 项一键体检（或随时用 `syntax` 打印一屏终端语法速查卡）
+/path/to/AgentCode/proxy/target/release/agent-guard-proxy doctor
+/path/to/AgentCode/proxy/target/release/agent-guard-proxy syntax
+```
+
+> 完整大白话配方与语法速查： **[使用手册（简体中文）](docs/manual.zh-CN.md)** · **[User Manual (English)](docs/manual.md)**
+
+### 3. 查看官方规则集并静态体检 `AGENTS.md`
 
 ```sh
 # 列出官方 Lean 4 认证规则集与编译级插件
-./proxy/target/release/agent-guard-proxy list-presets \
-  --kernel ./kernel/.lake/build/bin/agent-guard-kernel
+./proxy/target/release/agent-guard-proxy list-presets
 
 # 编译展开官方规则集，并通过 Lean 4 执行静态策略审计
-./proxy/target/release/agent-guard-proxy check-policy \
-  --workspace "$PWD" \
-  --agents-md "$PWD/examples/AGENTS.custom.md" \
-  --kernel ./kernel/.lake/build/bin/agent-guard-kernel
+./proxy/target/release/agent-guard-proxy check-policy --agents-md examples/AGENTS.custom.md
 ```
 
-### 3. 运行端到端对抗验证 Demo
+### 4. 运行端到端对抗验证 Demo
 
 ```sh
+# 跨通道实时栅栏验证（Unix Socket 守护进程 + Hooks + MCP + SHA-256 离线重放审计）
+./proxy/target/release/agent-guard-proxy demo-fence
+
 # 根目录 AGENTS.md 19 项端到端验证（15-76 us/次）
-./proxy/target/release/agent-guard-proxy demo \
-  --workspace "$PWD" \
-  --kernel ./kernel/.lake/build/bin/agent-guard-kernel
+./proxy/target/release/agent-guard-proxy demo
 
 # 三层规则全量验证（官方规则集 + 自定义规则 + finance Lean 4 插件）
-./proxy/target/release/agent-guard-proxy demo-layers \
-  --workspace "$PWD" \
-  --agents-md "$PWD/examples/AGENTS.custom.md" \
-  --kernel ./kernel/.lake/build/bin/agent-guard-kernel
+./proxy/target/release/agent-guard-proxy demo-layers --agents-md examples/AGENTS.custom.md
 ```
 
-### MCP 客户端接入
+### 运行时栅栏接入
 
-透明包裹任意 stdio MCP Server —— `agent-guard-proxy` 会自动加载 `<workspace>/AGENTS.md`（或通过 `--agents-md <FILE>` 指定），在每次 `tools/call` 抵达上游服务前完成形式化校验：
+LeanAgentGuard 为每个工作区运行一个**共享 Unix Socket 栅栏守护进程**（`~/.agent-guard/run/<hash>.sock`），让 **Coding Agent 内置工具**（Claude Code / Cursor `PreToolUse` Hook）、**外部 MCP Server**（MCP stdio 透明代理）与**人工终端控制面**共享同一个 Lean 4 内核状态与同一份防篡改 SHA-256 审计日志：
 
 ```sh
-./proxy/target/release/agent-guard-proxy proxy \
-  --workspace /path/to/your/repo \
-  --kernel /path/to/AgentCode/kernel/.lake/build/bin/agent-guard-kernel \
+# 1. 一键生成可直接粘贴的 Claude Code `.claude/settings.json` Hook 配置
+./proxy/target/release/agent-guard-proxy setup-claude --workspace /path/to/your/repo
+
+# 2. 透明包裹任意 stdio MCP Server（自动接入同一个工作区栅栏守护进程）
+./proxy/target/release/agent-guard-proxy proxy --workspace /path/to/your/repo \
   -- npx -y @modelcontextprotocol/server-filesystem /path/to/your/repo
+
+# 3. 人类操作员控制命令（在独立终端运行）
+./proxy/target/release/agent-guard-proxy status --workspace /path/to/your/repo
+./proxy/target/release/agent-guard-proxy run-test --workspace /path/to/your/repo -- cargo test
+./proxy/target/release/agent-guard-proxy approve --workspace /path/to/your/repo rule:prod-table-approval
+./proxy/target/release/agent-guard-proxy verify-audit --workspace /path/to/your/repo
 ```
 
 <details>
-<summary>标准 <code>mcpServers</code> JSON 配置（Claude Code / Cursor / Windsurf）</summary>
+<summary>标准 <code>.claude/settings.json</code> 与 <code>mcpServers</code> JSON 配置</summary>
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|WebFetch|LS|Glob|Grep|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/AgentCode/proxy/target/release/agent-guard-proxy hook --workspace /path/to/your/repo"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
 
 ```json
 {
@@ -247,7 +288,6 @@ git clone https://github.com/elloray/AgentCode.git && cd AgentCode
       "args": [
         "proxy",
         "--workspace", "/path/to/your/repo",
-        "--kernel", "/path/to/AgentCode/kernel/.lake/build/bin/agent-guard-kernel",
         "--",
         "npx", "-y", "@modelcontextprotocol/server-filesystem", "/path/to/your/repo"
       ]
@@ -264,17 +304,18 @@ git clone https://github.com/elloray/AgentCode.git && cd AgentCode
 
 ```mermaid
 flowchart LR
-    Agent["AI Agent / MCP 客户端"] -->|"JSON-RPC tools/call"| Proxy["Rust MCP 代理与规范化边界"]
-    Contract["AGENTS.md 策略契约"] -->|"Fail-Closed 编译器"| Proxy
-    Proxy -->|"强类型动作 (NDJSON IPC)"| Kernel["Lean 4 原生编译策略内核"]
-    Kernel -->|"Allow (推进可信状态)"| Upstream["上游 MCP Server"]
-    Kernel -->|"Deny (违背定理 + 修复建议)"| Agent
-    Host["可信宿主 / 测试运行器"] -.->|"HostEvent (带外事件)"| Kernel
+    Claude["Claude Code / Cursor<br/>(PreToolUse Hook)"] -->|"Unix Socket"| Daemon["Rust 运行时栅栏守护进程<br/>(Safe-Exec + 规范化边界)"]
+    MCP["MCP stdio 透明代理"] -->|"Unix Socket"| Daemon
+    Host["操作员 / 可信宿主 CLI<br/>(approve / run-test)"] -.->|"带外 HostEvent"| Daemon
+    Contract["AGENTS.md 策略契约"] -->|"Fail-Closed 编译器"| Daemon
+    Daemon -->|"强类型动作 (NDJSON IPC)"| Kernel["Lean 4 原生编译策略内核<br/>(48 条定理, 0 sorry)"]
+    Kernel -->|"Allow / Deny + 修复建议"| Daemon
+    Daemon --> Audit["SHA-256 哈希链审计日志<br/>(verify-audit Lean 重放校验)"]
 ```
 
-- **信任根（TCB）规范化边界（`proxy/src/canonicalizer.rs`）** —— 将不可信 MCP 工具参数投影为强类型规范动作：通过 OS `realpath` 消解最深已存在祖先目录的软链接、把路径转为 `Vec<String>` 段列表（根除 `/workspace` 误匹配 `/workspace-evil` 的前缀漏洞）、拒绝 URL userinfo 欺骗、剥离 SQL 注释并标记多语句 SQL，并将所有未知/无法解析工具一律映射为 `CanonicalAction::Unknown`。
-- **Lean 4 原生编译策略内核（`kernel/`）** —— 以常驻子进程（`agent-guard-kernel`）运行，在可信 `GuardState` 上直接执行 `stepWithPlugins`。带外宿主事件 `HostEvent`（`recordTestPass`、`grantApproval`）在类型层面与 `AgentAction` 彻底分离，Agent 无法伪造审批或测试通过记录。
-- **证明驱动 MCP 错误反馈（`proxy/src/mcp.rs`）** —— 拦截时返回结构化 MCP 工具错误（`isError: true` 与 `structuredContent`），携带违背的定理名、错误码、缺失的审批标签与修复提示。
+- **信任根（TCB）与 Safe-Exec（`proxy/src/canonicalizer.rs`、`proxy/src/safe_exec.rs`）** —— 将不可信 Hook/MCP 参数投影为强类型规范动作：通过 OS `realpath` 消解最深祖先软链、把路径转为 `Vec<String>` 段列表、拒绝 URL userinfo 欺骗、剥离 SQL 注释并标记多语句 SQL，并执行 Fail-Closed 的 Safe-Exec 受限命令解析（堵死 `--no-verify`、管道/分号/命令替换、`rm -rf`、`git -c`、`curl -d @.env`，同时把 `cat .env` 投影为 `FsRead(.env)` 使整个共享会话永久染污）。
+- **统一 Unix Socket 栅栏守护进程与防篡改审计（`proxy/src/daemon.rs`、`proxy/src/audit.rs`）** —— 所有通道共享同一个常驻 Lean 4 `agent-guard-kernel`，并将每次判定与 `HostEvent` 写入纯 Rust FIPS 180-4 SHA-256 哈希链 `.jsonl` 轨迹，支持随时用 `verify-audit` 离线重放核验。
+- **证明驱动反馈（`proxy/src/mcp.rs`、`proxy/src/hook.rs`）** —— 拦截时返回结构化 MCP `isError: true` 或 Claude Code `PreToolUse` `permissionDecision: "deny"` 响应，明确告知违背定理、错误码、审批命令与具体修复建议。
 
 ---
 
@@ -295,13 +336,17 @@ AgentCode/
 │   │   ├── Theorems.lean             # 42 条单步、元定理、规则集与 ValidTrace 归纳证明
 │   │   └── Codec.lean                # JSON 编解码与 Fail-Closed 规则集解析器
 │   └── Main.lean                     # 原生 NDJSON 内核守护进程（agent-guard-kernel）
-├── proxy/                            # Rust 薄代理与 AGENTS.md 编译器（edition 2024）
+├── proxy/                            # Rust 运行时栅栏守护进程、Hooks、MCP 代理与编译器（edition 2024）
 │   └── src/
 │       ├── agents_md.rs              # Fail-Closed AGENTS.md 解析器与冲突检测器
-│       ├── canonicalizer.rs          # 防软链路径、严格 URL 与 SQL 规范化器
+│       ├── canonicalizer.rs          # 防软链路径、严格 URL、SQL 与内置工具规范化器
+│       ├── safe_exec.rs              # Fail-Closed Safe-Exec 解析器（拦截 --no-verify、curl -d @file）
+│       ├── audit.rs                  # 纯 Rust SHA-256 哈希链审计日志与 Lean 4 重放校验器
+│       ├── daemon.rs                 # 按工作区共享的 Unix Socket 栅栏守护进程与内核自动发现
+│       ├── hook.rs                   # Claude Code / Cursor PreToolUse Hook 处理器与 setup-claude
 │       ├── kernel_client.rs          # 常驻 Lean 4 内核 NDJSON stdio IPC 客户端
 │       ├── mcp.rs                    # 透明 MCP JSON-RPC 2.0 代理与修复反馈
-│       └── main.rs                   # CLI（proxy、list-presets、check-policy、demo、demo-layers）
+│       └── main.rs                   # CLI（daemon、hook、proxy、approve、run-test、verify-audit 等）
 └── scripts/
     └── build.sh                      # 一键 Lean 证明构建 + 签名 + Rust 单测与 Release 构建
 ```

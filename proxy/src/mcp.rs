@@ -1,4 +1,5 @@
 use crate::canonicalizer::canonicalize_mcp_tool_call;
+use crate::daemon::FenceClient;
 use crate::kernel_client::{EvalResponse, KernelClient};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -7,16 +8,49 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+/// Abstraction over either a shared workspace `FenceClient` (Unix socket daemon)
+/// or a standalone embedded `KernelClient`.
+pub trait ToolGate {
+    fn evaluate_tool(
+        &mut self,
+        tool_name: &str,
+        arguments: &Value,
+        workspace_root: &Path,
+    ) -> Result<EvalResponse, String>;
+}
+
+impl ToolGate for KernelClient {
+    fn evaluate_tool(
+        &mut self,
+        tool_name: &str,
+        arguments: &Value,
+        workspace_root: &Path,
+    ) -> Result<EvalResponse, String> {
+        let canonical = canonicalize_mcp_tool_call(tool_name, arguments, workspace_root);
+        self.evaluate(&canonical)
+    }
+}
+
+impl ToolGate for FenceClient {
+    fn evaluate_tool(
+        &mut self,
+        tool_name: &str,
+        arguments: &Value,
+        _workspace_root: &Path,
+    ) -> Result<EvalResponse, String> {
+        self.eval_tool("mcp", tool_name, arguments)
+    }
+}
+
 /// Transparent MCP JSON-RPC 2.0 stdio proxy.
 ///
 /// - Intercepts `tools/call` requests from the MCP client (agent).
-/// - Canonicalizes arguments into strong-typed `CanonicalAction`.
-/// - Queries the compiled Lean 4 policy kernel.
+/// - Evaluates via the shared workspace Fence Daemon (or standalone Lean 4 kernel).
 /// - On Allow: forwards verbatim to the upstream MCP server.
 /// - On Deny: returns a structured MCP tool error (`isError: true`) containing the violated
-///   formal theorem, reason, and proof-guided repair hint so the agent can self-correct.
-pub fn run_mcp_proxy(
-    kernel: &mut KernelClient,
+///   formal theorem, reason, required approval tag, and proof-guided repair hint.
+pub fn run_mcp_proxy<G: ToolGate>(
+    gate: &mut G,
     workspace_root: &Path,
     upstream_cmd: &[String],
 ) -> Result<(), String> {
@@ -116,19 +150,18 @@ pub fn run_mcp_proxy(
             .cloned()
             .unwrap_or_else(|| json!({}));
 
-        let canonical = canonicalize_mcp_tool_call(tool_name, &arguments, workspace_root);
-        let eval = match kernel.evaluate(&canonical) {
+        let eval = match gate.evaluate_tool(tool_name, &arguments, workspace_root) {
             Ok(ev) => ev,
             Err(e) => {
-                // Fail-closed if kernel communication fails.
+                // Fail-closed if kernel/daemon communication fails.
                 let fail_closed_resp = build_mcp_deny_response(
                     &id,
                     tool_name,
                     "kernelUnavailable",
                     "fail_closed_runtime",
-                    &format!("Lean 4 kernel error (fail-closed): {e}"),
+                    &format!("Lean 4 fence error (fail-closed): {e}"),
                     None,
-                    "Check Lean 4 kernel binary health before retrying.",
+                    "Check Lean 4 kernel / fence daemon health before retrying.",
                 );
                 write_json_line(&client_stdout, &fail_closed_resp)?;
                 continue;
@@ -201,7 +234,7 @@ fn build_mcp_deny_response(
          Reason: {message}\n\
          Repair Hint: {repair_hint}{}",
         needed_approval
-            .map(|t| format!("\nRequired Host Approval Tag: {t}"))
+            .map(|t| format!("\nApprove once via: agent-guard-proxy approve {t}"))
             .unwrap_or_default()
     );
 

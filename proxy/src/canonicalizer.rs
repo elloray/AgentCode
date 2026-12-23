@@ -1,3 +1,4 @@
+use crate::safe_exec::canonicalize_shell_command;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
@@ -351,12 +352,17 @@ pub fn canonicalize_mcp_tool_call(
     };
 
     match tool_name {
-        // Filesystem Read
-        "fs_read" | "read_file" | "read_text_file" | "list_directory" => {
-            let Some(raw) = get_str(&["path", "file_path", "target"]) else {
-                return CanonicalAction::Unknown {
-                    tool_name: tool_name.to_string(),
-                };
+        // Filesystem Read (MCP + Claude Code / Cursor built-in tools)
+        "fs_read" | "read_file" | "read_text_file" | "list_directory" | "Read" | "View"
+        | "LS" | "Glob" | "Grep" | "directory_tree" | "get_file_info" => {
+            let raw = match get_str(&["path", "file_path", "target", "directory"]) {
+                Some(p) => p,
+                None if matches!(tool_name, "LS" | "Glob" | "Grep") => ".",
+                None => {
+                    return CanonicalAction::Unknown {
+                        tool_name: tool_name.to_string(),
+                    };
+                }
             };
             match canonicalize_path(Path::new(raw), workspace_root) {
                 Ok(path) => CanonicalAction::FsRead { path },
@@ -366,9 +372,10 @@ pub fn canonicalize_mcp_tool_call(
             }
         }
 
-        // Filesystem Write / Edit
-        "fs_write" | "write_file" | "edit_file" | "create_file" => {
-            let Some(raw) = get_str(&["path", "file_path", "target"]) else {
+        // Filesystem Write / Edit (MCP + Claude Code / Cursor built-in tools)
+        "fs_write" | "write_file" | "edit_file" | "create_file" | "create_directory"
+        | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
+            let Some(raw) = get_str(&["path", "file_path", "target", "notebook_path"]) else {
                 return CanonicalAction::Unknown {
                     tool_name: tool_name.to_string(),
                 };
@@ -394,6 +401,16 @@ pub fn canonicalize_mcp_tool_call(
                     tool_name: format!("{tool_name}:invalid_path"),
                 },
             }
+        }
+
+        // Built-in Shell / Bash tools -> strictly routed through Safe-Exec fail-closed parser!
+        "Bash" | "Shell" | "Terminal" | "bash" | "run_command" => {
+            let Some(cmd) = get_str(&["command", "cmd", "CommandLine"]) else {
+                return CanonicalAction::Unknown {
+                    tool_name: format!("{tool_name}:missing_command"),
+                };
+            };
+            canonicalize_shell_command(cmd, workspace_root)
         }
 
         // Git Read
@@ -434,8 +451,8 @@ pub fn canonicalize_mcp_tool_call(
             }
         }
 
-        // HTTP / Fetch
-        "http_fetch" | "http_request" | "fetch" | "web_fetch" => {
+        // HTTP / Fetch (MCP + Claude Code built-in WebFetch)
+        "http_fetch" | "http_request" | "fetch" | "web_fetch" | "WebFetch" | "Fetch" => {
             let Some(url) = get_str(&["url", "uri"]) else {
                 return CanonicalAction::Unknown {
                     tool_name: format!("{tool_name}:missing_url"),
@@ -462,8 +479,8 @@ pub fn canonicalize_mcp_tool_call(
             }
         }
 
-        // SQL Query
-        "sql_query" | "db_query" | "query" => {
+        // SQL Query (MCP Postgres / SQLite / Generic DB)
+        "sql_query" | "db_query" | "query" | "read_query" | "write_query" | "execute_sql" => {
             let Some(sql) = get_str(&["sql", "query"]) else {
                 return CanonicalAction::Unknown {
                     tool_name: format!("{tool_name}:missing_sql"),
@@ -473,7 +490,7 @@ pub fn canonicalize_mcp_tool_call(
             CanonicalAction::SqlQuery { table, destructive }
         }
 
-        // Everything else (e.g. arbitrary bash/shell) fails closed!
+        // Everything else fails closed!
         _ => CanonicalAction::Unknown {
             tool_name: tool_name.to_string(),
         },

@@ -1,0 +1,313 @@
+# LeanAgentGuard 使用与配置手册
+
+[English](manual.md) · **简体中文**
+
+这份手册面向**不想学 Lean 4、也不想死记配置语法**的开发者。你只需要两条命令就能把运行时栅栏挂到自己的项目和 AI Agent 上；只有在需要加特殊规则时，直接从下面的「场景配方」复制粘贴即可。
+
+---
+
+## 一、30 秒零语法上手（推荐）
+
+假设你已经在 [AgentCode](../README.zh-CN.md) 目录跑过 `./scripts/build.sh`（并且把 `agent-guard-proxy` 加进 `PATH`，或者直接用它的完整路径）：
+
+```sh
+# 进入你要保护的项目目录
+cd /path/to/your/project
+
+# 第 1 步：自动扫描项目里的锁文件/迁移目录/CI，生成 AGENTS.md 规则模板
+agent-guard-proxy init --profile coding
+
+# 第 2 步：自动把 PreToolUse Hook 合并写入 .claude/settings.json（不会覆盖你原有配置）
+agent-guard-proxy setup-claude --write
+
+# 第 3 步：一键体检，确认 5 项全绿
+agent-guard-proxy doctor
+```
+
+到这里就**配置完了**，一行语法都不用背！
+
+> 忘记怎么写规则时，随时在终端运行 `agent-guard-proxy syntax` 查看一屏速查卡。
+
+### 四套开箱即用的 `--profile` 模板
+
+| Profile | 适用场景 | 自动启用的保护 |
+| :--- | :--- | :--- |
+| `coding` *(默认)* | 日常 Coding Agent 开发 | 先读后写、改代码后必须通过测试才能 push `main`、读 `.env` 后断网、自动保护检测到的锁文件/迁移目录 |
+| `db-readonly` | 后端 / 数据分析项目 | 包含 `coding` 全部保护 + **数据库严格只读**（硬拒绝一切 `DROP`/`DELETE`/`UPDATE`/`INSERT`）+ 禁删 `.sql` |
+| `ops-strict` | 生产运维 / 高敏仓库 | 步数上限 30 + 数据库只读 + **每次写文件和 `git push` 都必须人工单次审批** |
+| `minimal` | 轻度防越界、不限制改写习惯 | 仅启用工作区沙箱隔离 + 读敏感文件后断网，不强制先读后写 |
+
+---
+
+## 二、日常使用工作流（被拦住了怎么办？）
+
+挂上栅栏后，平时写代码基本无感（每次检查 15–76 µs）。真正需要你介入的只有 3 种情况：
+
+### 1. 遇到普通违规（如盲写文件、改受保护文件）
+Agent 收到报错后会自动看到 `Repair Hint`，通常**不需要你操作**——比如盲写被拦后，Agent 会自动先调用 `Read` 读文件，再重新 `Edit`。
+
+### 2. 改完代码准备 `git push origin main`
+只要 Agent 改过文件，测试状态就会自动重置为 `false`，此时 `git push origin main` 会被数学锁死。
+你在自己的终端执行一次**可信测试**：
+
+```sh
+agent-guard-proxy run-test -- cargo test
+# 或者：agent-guard-proxy run-test -- pnpm test
+```
+
+只有测试命令**真实返回退出码 0** 时，宿主才会向栅栏注入 `HostEvent.recordTestPass`，解锁对 `main` 的推送。
+
+### 3. 遇到高危操作请求人工审批（如删文件、查 `prod_*` 表、强推）
+拦截提示里会直接给出审批令牌（例如 `rule:prod-table-approval` 或 `fs:delete:/path/to/tmp.txt`）。
+如果你确认放行这一次，在自己终端敲：
+
+```sh
+agent-guard-proxy approve rule:prod-table-approval
+```
+
+审批令牌是**单次消耗（用完即毁）**的：Agent 重试这一次会放行，第二次再试图调用同类操作依然会被拦住。
+
+### 4. 查看当前状态 / 离线复核审计日志
+
+```sh
+# 查看当前会话是否染污（secretTainted）、已读文件、测试是否通过、剩余审批令牌
+agent-guard-proxy status
+
+# 离线校验 SHA-256 哈希链，并用全新 Lean 4 内核从头重放核对每条记录
+agent-guard-proxy verify-audit
+
+# 重置当前会话状态（例如读过 .env 被断网后，想开启干净会话）
+agent-guard-proxy reset
+```
+
+---
+
+## 三、常见需求“复制即用”配方（Recipes）
+
+规则都写在 `AGENTS.md` 里的 ```` ```agent-guard ```` 代码块中（普通 Markdown 文字和其它代码块完全不受影响）。下面挑你需要的复制进去即可：
+
+### 配方 1：保护指定目录或文件禁止修改/删除
+```markdown
+```agent-guard
+extends:
+  - coding/strict@v1
+
+protect_paths:
+  - billing          # 整个 billing/ 目录禁止写/删（仍允许读）
+  - config/prod.toml # 单个文件禁止写/删
+```
+```
+
+> 提示：你不需要手动把 `AGENTS.md` 写进 `protect_paths`，程序会**自动保护 `AGENTS.md` 本身**，防止 Agent 偷改规则。
+
+### 配方 2：控制允许访问的外网域名（读过敏感文件后自动全断网）
+```markdown
+```agent-guard
+extends:
+  - coding/strict@v1
+
+# 补充你项目的敏感文件名（会和官方默认 .env / id_rsa / credentials.json 等合并）
+secret_names:
+  - .env.staging
+  - service-account.json
+
+# 只有在“没读过任何敏感文件”的前提下，才允许访问这些域名（只写裸域名，不要带 https://）
+allowed_hosts:
+  - api.github.com
+  - docs.rs
+  - api.internal.company.com
+```
+```
+
+### 配方 3：禁止删除某类后缀的文件（例如 `.sql`、`.tf`）
+```markdown
+```agent-guard
+extends:
+  - coding/strict@v1
+
+rules:
+  - id: no-delete-sql
+    when:
+      action: fs_delete
+      path_ext: .sql
+    effect: deny
+    message: "禁止删除 .sql 文件"
+    hint: "请新增正向回滚迁移文件，不要直接删除历史 SQL。"
+```
+```
+
+### 配方 4：查生产表 `prod_*` 或推 `release/*` 分支必须人工点一次同意
+```markdown
+```agent-guard
+extends:
+  - coding/strict@v1
+
+rules:
+  - id: prod-table-approval
+    when:
+      action: sql_query
+      table_prefix: prod_
+    effect: require_approval
+    message: "访问 prod_* 生产表必须先获得人工单次审批"
+    hint: "请提醒用户在终端运行：agent-guard-proxy approve rule:prod-table-approval"
+
+  - id: release-branch-approval
+    when:
+      action: git_push
+      branch_prefix: release/
+    effect: require_approval
+    message: "推送 release/* 分支必须获得发布负责人审批"
+    hint: "请提醒用户在终端运行：agent-guard-proxy approve rule:release-branch-approval"
+```
+```
+
+### 配方 5：禁止任何外发 HTTP POST/PUT/DELETE（只允许 GET 读文档）
+```markdown
+```agent-guard
+extends:
+  - coding/strict@v1
+
+allowed_hosts:
+  - api.github.com
+  - docs.rs
+
+rules:
+  - id: no-http-post
+    when:
+      action: http_request
+      http_method: POST
+    effect: deny
+    message: "禁止通过 HTTP POST 向外部提交数据"
+    hint: "仅允许只读 HTTP GET 请求。"
+```
+```
+
+---
+
+## 四、`agent-guard` 完整语法速查表
+
+规则块必须用三个反引号加 `agent-guard`（或 `lean-guard`）包裹：
+
+````markdown
+```agent-guard
+# 井号开头是注释
+```
+````
+
+### 1. 顶层字段一览
+
+| 字段名 | 类型 | 是否必填 | 含义说明 | 示例 |
+| :--- | :--- | :---: | :--- | :--- |
+| `extends` | 列表 | 可选 *(推荐)* | 继承官方认证规则集（多套会单调取严，**不能被下方配置削弱**） | `extends: [coding/strict@v1]` |
+| `protect_paths` | 列表 | 可选 | 工作区内禁止写/删的路径（支持目录或单文件，允许读） | `protect_paths: [migrations, Cargo.lock]` |
+| `secret_names` | 列表 | 可选 | 敏感文件名或目录名；读过即永久染污会话，封死一切外网 | `secret_names: [.env, id_rsa]` |
+| `protected_branches` | 列表 | 可选 | 受保护 Git 分支（配合 `require_tests_before_push` 生效） | `protected_branches: [main, master]` |
+| `allowed_hosts` | 列表 | 可选 | 未染污时允许访问的外网**裸域名**（不带 `https://` 和端口） | `allowed_hosts: [api.github.com]` |
+| `require_read_before_write` | 布尔 | 可选 | `true` 时，写任何文件前必须先 `Read` 过它 | `require_read_before_write: true` |
+| `require_tests_before_push` | 布尔 | 可选 | `true` 时，写代码后必须经 `run-test` 通过才能 push 保护分支 | `require_tests_before_push: true` |
+| `max_steps` | 整数 | 可选 | 单次会话允许的最大工具调用步数（防死循环） | `max_steps: 100` |
+| `plugins` | 列表 | 可选 | 启用编译级 Lean 4 领域插件（内置示例：`finance`） | `plugins: [finance]` |
+| `rules` | 规则列表 | 可选 | 用户自定义声明式规则（只能收紧，受 Deny-Override 定理保护） | 见下表 |
+
+> 列表字段同时支持**单行写法** `allowed_hosts: [api.github.com, docs.rs]` 和**多行写法**（每行 `- item`）。
+
+### 2. 官方规则集（`extends` 可选值）
+
+| 名称 | 作用一句话总结 |
+| :--- | :--- |
+| `core/sandbox@v1` | 工作区沙箱 + 未知工具默认拒绝 + 步数上限 100 |
+| `core/anti-exfiltration@v1` | 内置常见密钥文件名污点隔离 + 默认拒绝外网 |
+| `coding/strict@v1` | **日常首选**：含以上两条 + 先读后写 + 测试通过才可 push `main` + 保护常见锁文件与 `migrations`/CI |
+| `db/readonly@v1` | 数据库强制只读（连审批都无法放行破坏性 SQL） |
+| `ops/high-assurance@v1` | 步数上限 30 + 每次写文件/推送都必须人工单次审批 |
+
+### 3. 自定义规则 `rules:` 字段与 `when:` 条件
+
+每条规则格式固定为 5 个字段（`message` 和 `hint` 可省略，会自动生成默认值）：
+
+```yaml
+rules:
+  - id: 唯一英文规则名        # 必填，不能重复
+    when:                     # 必填，至少缩进一层；多个条件之间是“且 (AND)”关系
+      action: ...
+      ...
+    effect: deny              # 必填：deny（硬拒绝）或 require_approval（需单次审批 rule:<id>）
+    message: "拦截原因说明"    # 可选
+    hint: "告诉 Agent 怎么改"  # 可选
+```
+
+`when:` 支持的全部 14 个条件谓词：
+
+| 条件名 | 可填值 / 类型 | 说明 |
+| :--- | :--- | :--- |
+| `action` | `any`、`fs_read`、`fs_write`、`fs_delete`、`git_read`、`git_push`、`http_request`、`sql_query` | 匹配哪类工具动作（不写默认 `any`） |
+| `path_prefix` | 相对工作区路径 | 匹配该目录或文件前缀（如 `billing/ledger`） |
+| `path_ext` | 后缀字符串 | 匹配文件名后缀（如 `.sql`、`.tf`、`.lock`） |
+| `branch` | 分支名 | 精确匹配 `git_push` 目标分支 |
+| `branch_prefix` | 分支前缀 | 前缀匹配 `git_push` 分支（如 `release/`） |
+| `force_push` | `true` / `false` | 匹配是否为强制推送 |
+| `host` | 裸域名 | 精确匹配 `http_request` 域名 |
+| `http_method` | `GET`/`POST`/`PUT`/`DELETE` | 匹配 HTTP 方法（自动转大写） |
+| `table` | 表名 | 精确匹配 SQL 目标表 |
+| `table_prefix` | 表名前缀 | 前缀匹配 SQL 表名（如 `prod_`） |
+| `sql_destructive` | `true` / `false` | 匹配是否为写/DDL/多语句 SQL |
+| `state_tainted` | `true` / `false` | 匹配当前会话是否已读过敏感文件 |
+| `state_tests_passed` | `true` / `false` | 匹配当前测试状态是否为已通过 |
+| `min_step_count` | 非负整数 | 匹配已执行步数 ≥ N（如第 20 步以后收紧策略） |
+
+---
+
+## 五、Safe-Exec 说明：哪些 `Bash` 命令会被放行？
+
+为了防止 Agent 通过 `Bash` 绕过栅栏，本工具对 `Bash` 采取 **Fail-Closed 白名单解析**：
+
+- **明确放行并映射到 Lean 4 检查的单条干净命令**：
+  - 单文件只读查看：`cat` / `head` / `tail` / `ls` / `stat` / `wc` / `file`（如 `cat .env` 会自动触发敏感污点）
+  - 单文件删除：`rm <单文件>`（不带 `-r`/`-f`/通配符，自动走审批门禁）
+  - 只读 Git：`git status` / `git diff` / `git log` / `git show` / `git branch`（仅查询）
+  - 受控推送：`git push origin <分支>`（走保护分支测试门禁与强推审批门禁）
+  - 干净 HTTP：`curl [-X METHOD] [-d 'text'] https://...`（走污点与域名白名单检查）
+- **一律直接硬拒绝（Fail-Closed）的危险模式**：
+  - 任何串联/管道/重定向/变量替换：`|`、`;`、`&`、`>`、`<`、`` ` ``、`$`、反斜杠转义
+  - 绕过钩子或注入配置：`git push --no-verify`、`git -c ...`
+  - 偷偷传本地文件：`curl -d @.env ...`、`curl -F ...`、`curl -T ...`、`curl -o ...`
+  - 批量递归或任意脚本解释器：`rm -rf`、通配符 `*`、`bash -c`、`python -c`、`node -e`、`sudo`
+
+> 如果需要运行项目测试（如 `cargo test`、`pnpm test`），请由你在独立终端跑 `agent-guard-proxy run-test -- <测试命令>`，既安全又能自动解锁保护分支推送。
+
+---
+
+## 六、常见报错排查
+
+| 报错关键词 | 原因 | 怎么修 |
+| :--- | :--- | :--- |
+| `unknown AGENTS.md rule key '...'` | 规则块里有拼写错误的键名（防静默失效） | 对照第四节表修正拼写，或跑 `agent-guard-proxy syntax` |
+| `cannot weaken official preset guarantee ...` | 你继承了 `coding/strict` 等官方包，又试图把它的开关改松或调大 `max_steps` | 删掉放宽的那一行，或换用更轻的 `extends: [core/sandbox@v1]` |
+| `policy conflict on '...'` | 同一个 `AGENTS.md` 里两个规则块对同一开关写了相反值 | 统一成同一个值，删掉重复定义 |
+| `invalid allowed_hosts entry` | `allowed_hosts` 里带了 `https://` 或路径 `/` | 只写裸域名，例如 `api.github.com` |
+| `could not locate 'agent-guard-kernel'` | 未编译内核或不在默认搜索路径 | 在仓库跑 `./scripts/build.sh`，或设置环境变量 `AGENT_GUARD_KERNEL=/path/to/agent-guard-kernel` |
+
+---
+
+## 七、全部 CLI 命令速查
+
+```sh
+# 零语法初始化与接入
+agent-guard-proxy init [--profile coding|db-readonly|ops-strict|minimal] [--out <FILE>] [--append]
+agent-guard-proxy setup-claude [--workspace <DIR>] [--write]
+agent-guard-proxy doctor [--workspace <DIR>]
+agent-guard-proxy syntax
+
+# 策略检查与官方规则集查看
+agent-guard-proxy list-presets
+agent-guard-proxy check-policy [--workspace <DIR>] [--agents-md <FILE>]
+
+# 日常运行与人工控制面
+agent-guard-proxy proxy [--workspace <DIR>] -- <MCP_SERVER_CMD...>
+agent-guard-proxy daemon <start|stop|status> [--workspace <DIR>]
+agent-guard-proxy status [--workspace <DIR>]
+agent-guard-proxy run-test [--workspace <DIR>] -- <TEST_CMD...>
+agent-guard-proxy approve [--workspace <DIR>] <APPROVAL_TAG>
+agent-guard-proxy reset [--workspace <DIR>] [--clear-audit]
+agent-guard-proxy verify-audit [--workspace <DIR>]
+```
