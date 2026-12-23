@@ -1,9 +1,12 @@
+use crate::adapters::extract_mcp_jsonrpc_response;
 use crate::canonicalizer::canonicalize_mcp_tool_call;
 use crate::kernel_client::{EvalResponse, KernelClient};
+use crate::protocol;
 use crate::store::FenceStore;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -50,17 +53,123 @@ impl ToolGate for FenceStore {
     }
 }
 
-/// Transparent MCP JSON-RPC 2.0 stdio proxy.
-///
-/// - Intercepts `tools/call` requests from the MCP client (agent).
-/// - Evaluates via the shared workspace Fence Daemon (or standalone Lean 4 kernel).
-/// - On Allow: forwards verbatim to the upstream MCP server.
-/// - On Deny: returns a structured MCP tool error (`isError: true`) containing the violated
-///   formal theorem, reason, required approval tag, and proof-guided repair hint.
+/// Optional Universal Protocol Engine context for bidirectional MCP interception:
+/// - Upstream `tools/call` requests run `protocol::pre_check` (O(1) Lean `FastState`).
+/// - Downstream JSON-RPC responses run `protocol::post_commit` BEFORE forwarding to client,
+///   guaranteeing zero race conditions when extracting return values (e.g. `new_page` -> `pageId`).
+#[derive(Debug, Clone)]
+pub struct ProtocolMcpContext {
+    pub workspace: PathBuf,
+    pub kernel_bin: PathBuf,
+    pub agents_md: Option<PathBuf>,
+    pub session: Option<String>,
+    pub observe: bool,
+    /// When true (workspace has ```` ```agent-protocol ```` but NO legacy ```` ```agent-guard ````),
+    /// skip legacy Coding-only defaults so arbitrary browser/WorkAgent MCP tools are never
+    /// falsely rejected as unknown tools.
+    pub pure_protocol_mode: bool,
+    pub agent_id: Option<String>,
+    pub wait_approval_secs: Option<u64>,
+}
+
+fn virtual_guard_tool_defs() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "guard_status",
+            "description": "Read-only LeanAgentGuard introspection tool: inspect your current Lean 4 protocol state summary, active prerequisites, pending checks, and tracked files without modifying state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "guard_checklist",
+            "description": "Read-only LeanAgentGuard introspection tool: inspect a structured per-rule checklist of every active formal rule and its current Lean 4 FastState before planning risky actions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
+fn handle_virtual_guard_tool(id: &Value, tool_name: &str, pctx: &ProtocolMcpContext) -> Value {
+    let res = if tool_name == "guard_checklist" {
+        protocol::checklist_summary(
+            &pctx.workspace,
+            &pctx.kernel_bin,
+            pctx.agents_md.as_deref(),
+            pctx.session.as_deref(),
+        )
+    } else {
+        protocol::status_summary(
+            &pctx.workspace,
+            &pctx.kernel_bin,
+            pctx.agents_md.as_deref(),
+            pctx.session.as_deref(),
+        )
+    };
+    match res {
+        Ok(val) => {
+            let pretty = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "isError": false,
+                    "content": [{"type": "text", "text": pretty}],
+                    "structuredContent": val
+                }
+            })
+        }
+        Err(e) => build_mcp_deny_response(
+            id,
+            tool_name,
+            "guardIntrospectionError",
+            "fail_closed_runtime",
+            &e,
+            None,
+            "Verify AGENTS.md syntax via 'agent-guard-proxy check-protocol'.",
+        ),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingMcpCall {
+    tool_name: String,
+    arguments: Value,
+    tool_use_id: String,
+}
+
+fn jsonrpc_id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::Null => None,
+        Value::String(s) => Some(format!("s:{s}")),
+        Value::Number(n) => Some(format!("n:{n}")),
+        other => Some(other.to_string()),
+    }
+}
+
+/// Transparent MCP JSON-RPC 2.0 stdio proxy (legacy compatibility wrapper).
+#[allow(dead_code)]
 pub fn run_mcp_proxy<G: ToolGate>(
     gate: &mut G,
     workspace_root: &Path,
     upstream_cmd: &[String],
+) -> Result<(), String> {
+    run_mcp_proxy_with_protocol(gate, workspace_root, upstream_cmd, None)
+}
+
+/// Bidirectional transparent MCP JSON-RPC 2.0 stdio proxy supporting BOTH:
+/// 1. Universal Formal Protocol (`pre_check` on requests + `post_commit` on responses before forward)
+/// 2. Legacy `ToolGate` (`FenceStore` / `KernelClient`) when legacy ```` ```agent-guard ```` rules exist.
+pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
+    gate: &mut G,
+    workspace_root: &Path,
+    upstream_cmd: &[String],
+    proto_ctx: Option<ProtocolMcpContext>,
 ) -> Result<(), String> {
     if upstream_cmd.is_empty() {
         return Err("upstream MCP server command cannot be empty".to_string());
@@ -85,8 +194,14 @@ pub fn run_mcp_proxy<G: ToolGate>(
 
     let client_stdout = Arc::new(Mutex::new(std::io::stdout()));
     let client_stdout_bg = Arc::clone(&client_stdout);
+    let pending_calls: Arc<Mutex<HashMap<String, PendingMcpCall>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let pending_bg = Arc::clone(&pending_calls);
+    let list_req_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let list_req_bg = Arc::clone(&list_req_ids);
+    let proto_bg = proto_ctx.clone();
 
-    // Background forwarder: upstream stdout -> client stdout
+    // Background forwarder: upstream stdout -> Virtual Tool Injection / Protocol Post-Commit -> client stdout
     let reader_handle = thread::spawn(move || {
         let mut reader = BufReader::new(up_stdout);
         let mut line = String::new();
@@ -95,8 +210,72 @@ pub fn run_mcp_proxy<G: ToolGate>(
             match reader.read_line(&mut line) {
                 Ok(0) => break,
                 Ok(_) => {
+                    let mut out_line: Option<String> = None;
+                    if let Some(ref pctx) = proto_bg {
+                        if let Ok(mut msg) = serde_json::from_str::<Value>(line.trim()) {
+                            if let Some(id_key) = msg.get("id").and_then(jsonrpc_id_key) {
+                                // 1. Inject read-only `guard_status` & `guard_checklist` into `tools/list`
+                                let was_list = list_req_bg
+                                    .lock()
+                                    .ok()
+                                    .map(|mut set| set.remove(&id_key))
+                                    .unwrap_or(false);
+                                if was_list {
+                                    if let Some(tools) = msg
+                                        .get_mut("result")
+                                        .and_then(|r| r.get_mut("tools"))
+                                        .and_then(|t| t.as_array_mut())
+                                    {
+                                        for vdef in virtual_guard_tool_defs() {
+                                            let vname = vdef["name"].as_str().unwrap_or("");
+                                            if !tools.iter().any(|t| t["name"].as_str() == Some(vname)) {
+                                                tools.push(vdef);
+                                            }
+                                        }
+                                        if let Ok(mut s) = serde_json::to_string(&msg) {
+                                            s.push('\n');
+                                            out_line = Some(s);
+                                        }
+                                    }
+                                }
+
+                                // 2. Race-free Protocol Post-Commit on `tools/call` responses
+                                let matched = pending_bg
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut map| map.remove(&id_key));
+                                if let Some(pending) = matched {
+                                    let (ok, resp_val) = extract_mcp_jsonrpc_response(&msg);
+                                    let commit_payload = if ok {
+                                        resp_val
+                                    } else {
+                                        Some(json!({"isError": true, "raw": resp_val}))
+                                    };
+                                    if let Err(e) = protocol::post_commit_ex(
+                                        &pctx.workspace,
+                                        &pctx.kernel_bin,
+                                        pctx.agents_md.as_deref(),
+                                        pctx.session.as_deref(),
+                                        &pending.tool_name,
+                                        &pending.arguments,
+                                        commit_payload.as_ref(),
+                                        protocol::CallContext {
+                                            tool_use_id: Some(&pending.tool_use_id),
+                                            cwd: None,
+                                            agent_id: pctx.agent_id.as_deref(),
+                                            wait_approval_secs: None,
+                                        },
+                                    ) {
+                                        eprintln!("[LeanAgentGuard MCP] protocol post-commit warning: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if let Ok(mut out) = client_stdout_bg.lock() {
-                        let _ = out.write_all(line.as_bytes());
+                        let bytes = out_line.as_deref().unwrap_or(&line).as_bytes();
+                        let _ = out.write_all(bytes);
                         let _ = out.flush();
                     }
                 }
@@ -105,10 +284,11 @@ pub fn run_mcp_proxy<G: ToolGate>(
         }
     });
 
-    // Main loop: client stdin -> Lean 4 Gate -> upstream stdin (or immediate structured deny)
+    // Main loop: client stdin -> Protocol Pre-Check + Legacy Gate -> upstream stdin
     let client_stdin = std::io::stdin();
     let mut reader = BufReader::new(client_stdin.lock());
     let mut line = String::new();
+    let mut call_counter: u64 = 0;
 
     loop {
         line.clear();
@@ -136,7 +316,15 @@ pub fn run_mcp_proxy<G: ToolGate>(
             }
         };
 
-        let is_tool_call = msg.get("method").and_then(|m| m.as_str()) == Some("tools/call");
+        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        if method == "tools/list" && proto_ctx.is_some() {
+            if let Some(id_key) = msg.get("id").and_then(jsonrpc_id_key) {
+                if let Ok(mut set) = list_req_ids.lock() {
+                    set.insert(id_key);
+                }
+            }
+        }
+        let is_tool_call = method == "tools/call";
         if !is_tool_call {
             up_stdin
                 .write_all(line.as_bytes())
@@ -158,55 +346,149 @@ pub fn run_mcp_proxy<G: ToolGate>(
             .cloned()
             .unwrap_or_else(|| json!({}));
 
-        let eval = match gate.evaluate_tool(tool_name, &arguments, workspace_root) {
-            Ok(ev) => ev,
-            Err(e) => {
-                // Fail-closed if kernel/daemon communication fails.
-                let fail_closed_resp = build_mcp_deny_response(
-                    &id,
-                    tool_name,
-                    "kernelUnavailable",
-                    "fail_closed_runtime",
-                    &format!("Lean 4 fence error (fail-closed): {e}"),
-                    None,
-                    "Check Lean 4 kernel / fence daemon health before retrying.",
-                );
-                write_json_line(&client_stdout, &fail_closed_resp)?;
+        // 0. Handle read-only Virtual MCP Introspection tools locally (never forward upstream!)
+        if matches!(tool_name, "guard_status" | "guard_checklist") {
+            if let Some(ref pctx) = proto_ctx {
+                let vresp = handle_virtual_guard_tool(&id, tool_name, pctx);
+                write_json_line(&client_stdout, &vresp)?;
                 continue;
             }
-        };
-
-        if eval.decision == "allow" {
-            up_stdin
-                .write_all(line.as_bytes())
-                .map_err(|e| format!("failed forwarding allowed tool call: {e}"))?;
-            up_stdin
-                .flush()
-                .map_err(|e| format!("failed flushing allowed tool call: {e}"))?;
-        } else if gate.is_observe_mode() {
-            let thm = eval
-                .violation
-                .as_ref()
-                .map(|v| v.theorem.as_str())
-                .unwrap_or("unknown");
-            let msg = eval
-                .violation
-                .as_ref()
-                .map(|v| v.message.as_str())
-                .unwrap_or("violation observed");
-            eprintln!(
-                "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | tool={tool_name} | theorem={thm}] {msg}"
-            );
-            up_stdin
-                .write_all(line.as_bytes())
-                .map_err(|e| format!("failed forwarding observed tool call: {e}"))?;
-            up_stdin
-                .flush()
-                .map_err(|e| format!("failed flushing observed tool call: {e}"))?;
-        } else {
-            let deny_resp = format_deny_from_eval(&id, tool_name, &eval);
-            write_json_line(&client_stdout, &deny_resp)?;
         }
+
+        call_counter += 1;
+        let tool_use_id = format!("mcp-call-{call_counter}");
+
+        // 1. Universal Protocol Pre-Check (if active)
+        let mut protocol_active = false;
+        let mut skip_legacy = false;
+        if let Some(ref pctx) = proto_ctx {
+            let is_obs = pctx.observe || gate.is_observe_mode();
+            match protocol::pre_check_ex(
+                &pctx.workspace,
+                &pctx.kernel_bin,
+                pctx.agents_md.as_deref(),
+                pctx.session.as_deref(),
+                tool_name,
+                &arguments,
+                protocol::CallContext {
+                    tool_use_id: Some(&tool_use_id),
+                    cwd: None,
+                    agent_id: pctx.agent_id.as_deref(),
+                    wait_approval_secs: pctx.wait_approval_secs,
+                },
+            ) {
+                Ok(Some(dec)) => {
+                    protocol_active = true;
+                    skip_legacy = pctx.pure_protocol_mode;
+                    if !dec.allow {
+                        let ids: Vec<&str> = dec.violations.iter().map(|(i, _)| i.as_str()).collect();
+                        let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+                        let reason = format!(
+                            "Protocol rule(s) [{}] not satisfied for '{tool_name}' (log #{}).",
+                            ids.join(", "),
+                            dec.seq
+                        );
+                        if is_obs {
+                            eprintln!(
+                                "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | tool={tool_name} | theorem=checkFast_eq_allowed] {reason}"
+                            );
+                        } else {
+                            let deny_resp = build_mcp_deny_response(
+                                &id,
+                                tool_name,
+                                "protocolRuleViolated",
+                                "checkFast_eq_allowed",
+                                &reason,
+                                None,
+                                &hints.join("\n"),
+                            );
+                            write_json_line(&client_stdout, &deny_resp)?;
+                            continue;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) if !is_obs => {
+                    let deny_resp = build_mcp_deny_response(
+                        &id,
+                        tool_name,
+                        "protocolError",
+                        "fail_closed_runtime",
+                        &format!("Protocol check failed (fail-closed): {e}"),
+                        None,
+                        "Verify ```agent-protocol syntax via 'agent-guard-proxy check-protocol'.",
+                    );
+                    write_json_line(&client_stdout, &deny_resp)?;
+                    continue;
+                }
+                Err(e) => eprintln!("[LeanAgentGuard OBSERVE MODE] protocol error: {e}"),
+            }
+        }
+
+        // 2. Legacy `ToolGate` evaluation (skipped when running Pure Protocol Mode)
+        if !skip_legacy {
+            let eval = match gate.evaluate_tool(tool_name, &arguments, workspace_root) {
+                Ok(ev) => ev,
+                Err(e) => {
+                    let fail_closed_resp = build_mcp_deny_response(
+                        &id,
+                        tool_name,
+                        "kernelUnavailable",
+                        "fail_closed_runtime",
+                        &format!("Lean 4 fence error (fail-closed): {e}"),
+                        None,
+                        "Check Lean 4 kernel / fence store health before retrying.",
+                    );
+                    write_json_line(&client_stdout, &fail_closed_resp)?;
+                    continue;
+                }
+            };
+
+            if eval.decision != "allow" {
+                if gate.is_observe_mode() {
+                    let thm = eval
+                        .violation
+                        .as_ref()
+                        .map(|v| v.theorem.as_str())
+                        .unwrap_or("unknown");
+                    let vmsg = eval
+                        .violation
+                        .as_ref()
+                        .map(|v| v.message.as_str())
+                        .unwrap_or("violation observed");
+                    eprintln!(
+                        "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | tool={tool_name} | theorem={thm}] {vmsg}"
+                    );
+                } else {
+                    let deny_resp = format_deny_from_eval(&id, tool_name, &eval);
+                    write_json_line(&client_stdout, &deny_resp)?;
+                    continue;
+                }
+            }
+        }
+
+        // 3. Register pending call for race-free Post-Commit when upstream responds, then forward!
+        if protocol_active {
+            if let Some(id_key) = jsonrpc_id_key(&id) {
+                if let Ok(mut map) = pending_calls.lock() {
+                    map.insert(
+                        id_key,
+                        PendingMcpCall {
+                            tool_name: tool_name.to_string(),
+                            arguments,
+                            tool_use_id,
+                        },
+                    );
+                }
+            }
+        }
+
+        up_stdin
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("failed forwarding allowed tool call: {e}"))?;
+        up_stdin
+            .flush()
+            .map_err(|e| format!("failed flushing allowed tool call: {e}"))?;
     }
 
     drop(up_stdin);

@@ -349,4 +349,67 @@ theorem composedTrace_lifts_slot_trace (pol : Policy) (layer3 : List GuardPlugin
       GuardTrace (rt₀.slots[i]'hi).1 (rt₀.slots[i]'hi).2 trace (rtₙ.slots[i]'hiₙ).2 :=
   microTrace_projects_to_slot rt₀.slots rtₙ.slots trace i hi (composedTrace_to_microTrace htrace)
 
+private theorem evalCustomRulesReadOnly_deny_enforced
+    (rules : List CustomRule) (r : CustomRule)
+    (snap : GuardState) (a : AgentAction) (approvals : List String)
+    (hmem : r ∈ rules)
+    (heff : r.effect = .deny)
+    (hmatch : matchesRule r.condition snap a = true) :
+    (evalCustomRulesReadOnly rules snap a approvals).isOk = false := by
+  induction rules generalizing approvals with
+  | nil => cases hmem
+  | cons q rest ih =>
+    unfold evalCustomRulesReadOnly
+    cases hmem with
+    | head =>
+      simp [hmatch, heff, Except.isOk, Except.toBool]
+    | tail _ htail =>
+      split
+      · cases q.effect with
+        | deny => rfl
+        | requireApproval =>
+          dsimp
+          split
+          · rfl
+          · exact ih _ htail
+      · exact ih approvals htail
+
+/-- Microkernel Meta-Theorem K6 (Layer-2 Custom Deny Completeness on Executed `composedStep`):
+    Any matching custom `deny` rule in `pol.customRules` unconditionally blocks `composedStep`. -/
+theorem composedStep_custom_deny_enforced (pol : Policy) (layer3 : List GuardPlugin)
+    (rt : MicroRuntimeState) (a : AgentAction) (r : CustomRule)
+    (hmem : r ∈ pol.customRules)
+    (heff : r.effect = .deny)
+    (hmatch : matchesRule r.condition (snapshotFromSlices rt.slots rt.extraApprovals) a = true) :
+    (composedStep pol layer3 rt a).isOk = false := by
+  unfold composedStep
+  dsimp
+  cases microStep rt.slots a with
+  | error _ => rfl
+  | ok _ =>
+    have hdeny := evalCustomRulesReadOnly_deny_enforced pol.customRules r
+      (snapshotFromSlices rt.slots rt.extraApprovals) a rt.extraApprovals hmem heff hmatch
+    cases hc : evalCustomRulesReadOnly pol.customRules (snapshotFromSlices rt.slots rt.extraApprovals) a rt.extraApprovals with
+    | error _ => rfl
+    | ok _ => rw [hc] at hdeny; cases hdeny
+
+/-- Microkernel Meta-Theorem K7 (Layer-3 Plugin Veto Completeness on Executed `composedStep`):
+    If ANY registered Layer-3 `GuardPlugin` vetoes the pre-step snapshot, `composedStep` denies `a`. -/
+theorem composedStep_plugin_veto_enforced (pol : Policy) (layer3 : List GuardPlugin)
+    (p : GuardPlugin) (rt : MicroRuntimeState) (a : AgentAction) (v : Violation)
+    (hmem : p ∈ layer3)
+    (hcheck : p.check pol (snapshotFromSlices rt.slots rt.extraApprovals) a = some v) :
+    (composedStep pol layer3 rt a).isOk = false := by
+  unfold composedStep
+  dsimp
+  cases microStep rt.slots a with
+  | error _ => rfl
+  | ok _ =>
+    cases evalCustomRulesReadOnly pol.customRules (snapshotFromSlices rt.slots rt.extraApprovals) a rt.extraApprovals with
+    | error _ => rfl
+    | ok _ =>
+      obtain ⟨v', hv'⟩ := evalPlugins_veto_of_mem hmem hcheck
+      rw [hv']
+      rfl
+
 end AgentGuard

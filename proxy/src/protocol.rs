@@ -1,0 +1,3260 @@
+//! Universal Formal Protocol Engine (`protocol.rs`).
+//!
+//! Domain-independent, O(1) incremental runtime compliance engine backed by the
+//! machine-checked Lean 4 universal rule algebra (`kernel/AgentGuard/Protocol.lean`).
+//!
+//! Capabilities:
+//! - Compiles ```` ```agent-protocol ```` blocks (presets + 5 orthogonal rule kinds:
+//!   `requireSince`, `forbidAfter`, `workflow`, `limit`, `deny` + rich boolean matchers
+//!   + tool aliases + output extractors).
+//! - Enforces Two-Phase Pre-Check / Post-Commit lifecycle:
+//!   1. `pre_check`: O(1) evaluation via Lean `protocolEvalFast` (proven 100% identical to
+//!      full-history `allowed` by theorem `checkFast_eq_allowed`).
+//!   2. `post_commit`: commits ONLY real execution outcomes (`ok = false` never counts as
+//!      evidence, theorem `witness_ok`) and updates `FastState` + deterministic working-memory
+//!      context anchor to survive LLM context compaction.
+//! - Supports trusted `record_host_signal` (`$host:<name>`), `spawn_subsession` inheritance,
+//!   offline Lean 4 replay (`verify_log`), Per-Rule Compliance Certificates (`generate_report`),
+//!   static auditing (`audit_spec`), and a warm NDJSON stdio server (`run_protocol_serve`).
+
+use crate::adapters::{
+    build_canonical_call, extract_tool_outputs, normalize_arg_key, normalize_path_value,
+    normalize_tool_name, response_succeeded, AdapterConfig, ExtractStrategy, Extractor,
+};
+use crate::audit::{sha256_hex, GENESIS_HASH};
+use crate::daemon::{runtime_base_dir, workspace_id, DEFAULT_SESSION_ID};
+use crate::kernel_client::KernelClient;
+use crate::store::FlockGuard;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const SNAPSHOT_VERSION: u32 = 3;
+const PENDING_TTL_MS: u64 = 10 * 60 * 1000;
+const WORLD_SYNC_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ProtocolSpec {
+    pub presets: Vec<String>,
+    pub raw_rules: Vec<Value>,
+    pub adapter: AdapterConfig,
+    /// When true, `post_commit` emits a compact deterministic working-memory anchor string
+    /// that hooks can inject into the model's context to defeat context-compaction amnesia.
+    pub context_anchor: bool,
+    /// When > 0, if a call is blocked solely/partially on `$host:approve`, `pre_check` pauses
+    /// up to this many seconds (releasing flock) waiting for a live human approval signal.
+    pub wait_approval_secs: u64,
+    pub hash: String,
+    pub source: PathBuf,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CallContext<'a> {
+    pub tool_use_id: Option<&'a str>,
+    pub cwd: Option<&'a Path>,
+    pub agent_id: Option<&'a str>,
+    pub wait_approval_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreDecision {
+    pub allow: bool,
+    pub violations: Vec<(String, String)>,
+    pub state_summary: Vec<String>,
+    pub seq: u64,
+    pub world_sync_invalidated: Option<String>,
+    pub hot_approved: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommitOutcome {
+    pub seq: u64,
+    pub ok: bool,
+    pub state_summary: Vec<String>,
+    pub context_anchor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingCheck {
+    seq: u64,
+    tool_use_id: Option<String>,
+    call: Value,
+    #[serde(default)]
+    created_ms: u64,
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProtocolSnapshot {
+    version: u32,
+    policy_hash: String,
+    expanded_rules: Vec<Value>,
+    seq: u64,
+    last_hash: String,
+    fast_state: Value,
+    #[serde(default)]
+    state_summary: Vec<String>,
+    #[serde(default)]
+    pending: Vec<PendingCheck>,
+    /// World-Sync ground-truth SHA-256 fingerprints of workspace-relative files seen on Read/Edit.
+    #[serde(default)]
+    file_hashes: BTreeMap<String, String>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Computes an on-disk SHA-256 fingerprint for a workspace-relative file path.
+/// Returns `Some("DELETED")` if the file no longer exists, `Some(hex)` for regular files <= 16 MB,
+/// or `None` for non-workspace/unreadable/oversized paths.
+fn workspace_file_fingerprint(workspace: &Path, rel_path: &str) -> Option<String> {
+    if rel_path.is_empty() || rel_path.starts_with('/') || rel_path.contains("..") {
+        return None;
+    }
+    let full = workspace.join(rel_path);
+    if !full.exists() {
+        return Some("DELETED".to_string());
+    }
+    let meta = std::fs::metadata(&full).ok()?;
+    if !meta.is_file() || meta.len() > WORLD_SYNC_MAX_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&full).ok()?;
+    Some(sha256_hex(&bytes))
+}
+
+fn spec_hash(presets: &[String], rules: &[Value], adapter: &AdapterConfig, context_anchor: bool) -> String {
+    let canonical = json!({
+        "presets": presets,
+        "rules": rules,
+        "aliases": adapter.aliases,
+        "extractors": adapter.extractors,
+        "contextAnchor": context_anchor,
+    })
+    .to_string();
+    sha256_hex(canonical.as_bytes())
+}
+
+// ---------------------------------------------------------------------------------------------
+// ```agent-protocol DSL Parser (Fail-Closed, Supporting All 5 Universal Rule Kinds)
+// ---------------------------------------------------------------------------------------------
+
+fn extract_protocol_blocks(md: &str) -> Result<Vec<(usize, String)>, String> {
+    let mut blocks = Vec::new();
+    let mut in_block = false;
+    let mut in_other = false;
+    let mut start = 0usize;
+    let mut cur = String::new();
+    for (idx, line) in md.lines().enumerate() {
+        let trimmed = line.trim();
+        if in_block {
+            if trimmed == "```" {
+                blocks.push((start, std::mem::take(&mut cur)));
+                in_block = false;
+            } else {
+                cur.push_str(line);
+                cur.push('\n');
+            }
+            continue;
+        }
+        if in_other {
+            if trimmed.starts_with("```") {
+                in_other = false;
+            }
+            continue;
+        }
+        if let Some(info) = trimmed.strip_prefix("```") {
+            let lang = info.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            if lang == "agent-protocol" {
+                in_block = true;
+                start = idx + 2;
+                cur.clear();
+            } else {
+                in_other = true;
+            }
+        }
+    }
+    if in_block {
+        return Err(format!(
+            "line {start}: unclosed ```agent-protocol block (fail-closed)"
+        ));
+    }
+    Ok(blocks)
+}
+
+fn unquote(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn parse_tool_list(raw: &str, aliases: &BTreeMap<String, String>) -> Vec<String> {
+    let cleaned = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    if cleaned.trim() == "*" || cleaned.trim().eq_ignore_ascii_case("any") || cleaned.trim().is_empty() {
+        return Vec::new();
+    }
+    cleaned
+        .split(',')
+        .map(|t| normalize_tool_name(&unquote(t), aliases))
+        .filter(|t| !t.is_empty() && t != "*")
+        .collect()
+}
+
+fn parse_scalar_literal(raw: &str, is_path_key: bool, workspace: &Path, ln: usize) -> Result<Value, String> {
+    let t = raw.trim();
+    if t == "true" {
+        return Ok(json!(true));
+    }
+    if t == "false" {
+        return Ok(json!(false));
+    }
+    if t.starts_with('"') || t.starts_with('\'') {
+        let s = unquote(t);
+        if is_path_key {
+            let norm = normalize_path_value(&s, workspace, workspace)
+                .map_err(|e| format!("line {ln}: invalid path '{s}': {e}"))?;
+            return Ok(json!(norm));
+        }
+        return Ok(json!(s));
+    }
+    if let Ok(n) = t.parse::<i64>() {
+        return Ok(json!(n));
+    }
+    // Unquoted string literal fallback
+    if is_path_key {
+        let norm = normalize_path_value(t, workspace, workspace)
+            .map_err(|e| format!("line {ln}: invalid path '{t}': {e}"))?;
+        return Ok(json!(norm));
+    }
+    Ok(json!(t))
+}
+
+fn parse_field_ref(raw: &str, ln: usize) -> Result<(String, String), String> {
+    let t = raw.trim();
+    if let Some(k) = t
+        .strip_prefix("this.arg.")
+        .or_else(|| t.strip_prefix("earlier.arg."))
+        .or_else(|| t.strip_prefix("arg."))
+    {
+        if k.is_empty() {
+            return Err(format!("line {ln}: empty arg key in '{t}'"));
+        }
+        return Ok(("arg".to_string(), normalize_arg_key(k)));
+    }
+    if let Some(k) = t
+        .strip_prefix("earlier.out.")
+        .or_else(|| t.strip_prefix("out."))
+    {
+        if k.is_empty() {
+            return Err(format!("line {ln}: empty out key in '{t}'"));
+        }
+        return Ok(("out".to_string(), k.to_string()));
+    }
+    Err(format!(
+        "line {ln}: expected field reference 'arg.<k>' / 'out.<k>' / 'this.arg.<k>' / 'earlier.arg.<k>' / 'earlier.out.<k>', got '{t}'"
+    ))
+}
+
+fn split_top_level<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' if !in_dq => in_sq = !in_sq,
+            b'"' if !in_sq => in_dq = !in_dq,
+            b'(' | b'[' if !in_sq && !in_dq => depth += 1,
+            b')' | b']' if !in_sq && !in_dq => depth -= 1,
+            _ => {}
+        }
+        if !in_sq && !in_dq && depth == 0 && s[i..].starts_with(sep) {
+            parts.push(&s[start..i]);
+            i += sep.len();
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// Parses boolean predicate expressions: `or`, `and`, `not`, and atomic operators
+/// (`==`, `!=`, `>=`, `<=`, `>`, `<`, `starts_with`, `ends_with`, `contains`, `in [...]`, `exists`).
+fn parse_pred_expr(raw: &str, workspace: &Path, ln: usize) -> Result<Value, String> {
+    let t = raw.trim();
+    if t.is_empty() || t == "true" || t == "*" {
+        return Ok(json!({"kind": "tt"}));
+    }
+
+    // 1. Lowest precedence: ` or `
+    let or_parts = split_top_level(t, " or ");
+    if or_parts.len() > 1 {
+        let mut acc = parse_pred_expr(or_parts[0], workspace, ln)?;
+        for part in &or_parts[1..] {
+            let rhs = parse_pred_expr(part, workspace, ln)?;
+            acc = json!({"kind": "or", "a": acc, "b": rhs});
+        }
+        return Ok(acc);
+    }
+
+    // 2. Next precedence: ` and `
+    let and_parts = split_top_level(t, " and ");
+    if and_parts.len() > 1 {
+        let mut acc = parse_pred_expr(and_parts[0], workspace, ln)?;
+        for part in &and_parts[1..] {
+            let rhs = parse_pred_expr(part, workspace, ln)?;
+            acc = json!({"kind": "and", "a": acc, "b": rhs});
+        }
+        return Ok(acc);
+    }
+
+    // 3. Unary `not ` or parenthesized expression
+    if let Some(inner) = t.strip_prefix("not ") {
+        let sub = parse_pred_expr(inner, workspace, ln)?;
+        return Ok(json!({"kind": "not", "a": sub}));
+    }
+    if t.starts_with('(') && t.ends_with(')') {
+        return parse_pred_expr(&t[1..t.len() - 1], workspace, ln);
+    }
+
+    // 4. Unary `exists`
+    if let Some(lhs) = t.strip_suffix(" exists") {
+        let (from, key) = parse_field_ref(lhs, ln)?;
+        return Ok(json!({"kind": "atom", "atom": {"op": "exists", "field": {"from": from, "key": key}}}));
+    }
+
+    // 5. Binary keyword/symbolic operators
+    let ops: [(&str, &str); 10] = [
+        (" starts_with ", "startsWith"),
+        (" ends_with ", "endsWith"),
+        (" contains ", "contains"),
+        (" in ", "inList"),
+        (" == ", "eq"),
+        (" != ", "ne"),
+        (" >= ", "ge"),
+        (" <= ", "le"),
+        (" > ", "gt"),
+        (" < ", "lt"),
+    ];
+    for (sep, op) in ops {
+        if let Some((lhs, rhs)) = t.split_once(sep) {
+            let (from, key) = parse_field_ref(lhs, ln)?;
+            let field = json!({"from": from, "key": key});
+            let is_path = from == "arg" && key == "path";
+            let atom = match op {
+                "startsWith" | "endsWith" | "contains" => {
+                    json!({"op": op, "field": field, "val": unquote(rhs)})
+                }
+                "inList" => {
+                    let inner = rhs.trim().trim_start_matches('[').trim_end_matches(']');
+                    let mut vals = Vec::new();
+                    for item in inner.split(',').filter(|x| !x.trim().is_empty()) {
+                        vals.push(parse_scalar_literal(item, is_path, workspace, ln)?);
+                    }
+                    json!({"op": "inList", "field": field, "vals": vals})
+                }
+                "gt" | "ge" | "lt" | "le" => {
+                    let n: i64 = rhs.trim().parse().map_err(|_| {
+                        format!("line {ln}: operator '{op}' requires an integer, got '{rhs}'")
+                    })?;
+                    json!({"op": op, "field": field, "val": n})
+                }
+                _ => {
+                    let v = parse_scalar_literal(rhs, is_path, workspace, ln)?;
+                    json!({"op": op, "field": field, "val": v})
+                }
+            };
+            return Ok(json!({"kind": "atom", "atom": atom}));
+        }
+    }
+
+    Err(format!("line {ln}: could not parse predicate expression '{t}'"))
+}
+
+type RawItem = Vec<(usize, String, String)>;
+
+struct ParsedBlockBundle {
+    presets: Vec<String>,
+    context_anchor: bool,
+    wait_approval_secs: u64,
+    aliases: BTreeMap<String, String>,
+    items: Vec<RawItem>,
+}
+
+fn parse_top_and_items(blocks: &[(usize, String)]) -> Result<ParsedBlockBundle, String> {
+    let mut presets = Vec::new();
+    let mut context_anchor = false;
+    let mut wait_approval_secs = 0u64;
+    let mut aliases = BTreeMap::new();
+    let mut items: Vec<RawItem> = Vec::new();
+    let mut in_presets_list = false;
+
+    for (start, body) in blocks {
+        for (i, line) in body.lines().enumerate() {
+            let ln = start + i;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+
+            // Top-level directives (`presets:`, `context_anchor:`, `wait_approval_secs:`, `alias:`)
+            if indent == 0 && !trimmed.starts_with("- ") {
+                in_presets_list = false;
+                if let Some(rest) = trimmed.strip_prefix("presets:") {
+                    let rest = rest.trim();
+                    if rest.is_empty() {
+                        in_presets_list = true;
+                    } else {
+                        let inner = rest.trim_start_matches('[').trim_end_matches(']');
+                        for p in inner.split(',').map(unquote).filter(|s| !s.is_empty()) {
+                            if !presets.contains(&p) {
+                                presets.push(p);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("context_anchor:") {
+                    match rest.trim() {
+                        "true" => context_anchor = true,
+                        "false" => context_anchor = false,
+                        other => return Err(format!("line {ln}: invalid context_anchor '{other}'")),
+                    }
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("wait_approval_secs:") {
+                    wait_approval_secs = rest.trim().parse::<u64>().map_err(|_| {
+                        format!(
+                            "line {ln}: invalid integer '{}' for wait_approval_secs",
+                            rest.trim()
+                        )
+                    })?;
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("alias:") {
+                    let (lhs, rhs) = rest.split_once("->").ok_or_else(|| {
+                        format!("line {ln}: expected 'alias: <raw_tool> -> <canonical_tool>'")
+                    })?;
+                    aliases.insert(unquote(lhs), unquote(rhs));
+                    continue;
+                }
+                if trimmed == "rules:" || trimmed == "extractors:" {
+                    continue;
+                }
+            }
+
+            if in_presets_list {
+                if let Some(rest) = trimmed.strip_prefix("- ") {
+                    if !rest.contains(':') {
+                        let p = unquote(rest);
+                        if !p.is_empty() && !presets.contains(&p) {
+                            presets.push(p);
+                        }
+                        continue;
+                    }
+                }
+                in_presets_list = false;
+            }
+
+            let (is_new, kv) = match trimmed.strip_prefix("- ") {
+                Some(rest) => (true, rest.trim()),
+                None => (false, trimmed),
+            };
+            let Some((k, v)) = kv.split_once(':') else {
+                return Err(format!("line {ln}: expected 'key: value', got '{trimmed}'"));
+            };
+            let entry = (ln, k.trim().to_string(), v.trim().to_string());
+            if is_new {
+                items.push(vec![entry]);
+            } else if let Some(last) = items.last_mut() {
+                last.push(entry);
+            } else {
+                return Err(format!("line {ln}: rule/extractor entries must start with '- '"));
+            }
+        }
+    }
+
+    Ok(ParsedBlockBundle {
+        presets,
+        context_anchor,
+        wait_approval_secs,
+        aliases,
+        items,
+    })
+}
+
+fn item_get<'a>(item: &'a RawItem, key: &str) -> Option<&'a (usize, String, String)> {
+    item.iter().find(|(_, k, _)| k == key)
+}
+
+fn item_get_all<'a>(item: &'a RawItem, key: &str) -> Vec<&'a (usize, String, String)> {
+    item.iter().filter(|(_, k, _)| k == key).collect()
+}
+
+fn parse_extract_item(item: &RawItem, aliases: &BTreeMap<String, String>) -> Result<Extractor, String> {
+    let ln0 = item[0].0;
+    for (ln, k, _) in item {
+        if !matches!(
+            k.as_str(),
+            "extract" | "out" | "json_path" | "line_marker" | "after_prefix" | "key_value" | "as_string"
+        ) {
+            return Err(format!(
+                "line {ln}: unknown key '{k}' in extractor (expected extract, out, json_path|line_marker|after_prefix|key_value, as_string)"
+            ));
+        }
+    }
+    let tool = item_get(item, "extract")
+        .map(|(_, _, v)| normalize_tool_name(&unquote(v), aliases))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("line {ln0}: extractor missing non-empty 'extract'"))?;
+    let out = item_get(item, "out")
+        .map(|(_, _, v)| unquote(v))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("line {ln0}: extractor missing non-empty 'out'"))?;
+    let as_string = item_get(item, "as_string")
+        .map(|(_, _, v)| v.trim() == "true")
+        .unwrap_or(false);
+
+    let strategy = if let Some((_, _, v)) = item_get(item, "json_path") {
+        ExtractStrategy::JsonPath(unquote(v))
+    } else if let Some((_, _, v)) = item_get(item, "line_marker") {
+        ExtractStrategy::LineMarker(unquote(v))
+    } else if let Some((_, _, v)) = item_get(item, "after_prefix") {
+        ExtractStrategy::AfterPrefix(unquote(v))
+    } else if let Some((_, _, v)) = item_get(item, "key_value") {
+        ExtractStrategy::KeyValue(unquote(v))
+    } else {
+        return Err(format!(
+            "line {ln0}: extractor for '{tool}' must specify one of: json_path, line_marker, after_prefix, key_value"
+        ));
+    };
+
+    Ok(Extractor {
+        tool,
+        out,
+        strategy,
+        as_string,
+    })
+}
+
+fn parse_rule_item(
+    item: &RawItem,
+    workspace: &Path,
+    aliases: &BTreeMap<String, String>,
+) -> Result<Value, String> {
+    let ln0 = item[0].0;
+    let id = item_get(item, "id")
+        .map(|(_, _, v)| unquote(v))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("line {ln0}: protocol rule missing non-empty 'id'"))?;
+    let message = item_get(item, "message").map(|(_, _, v)| json!(unquote(v))).unwrap_or(Value::Null);
+
+    // Kind 5: `deny:`
+    if let Some((_, _, deny_tools)) = item_get(item, "deny") {
+        for (ln, k, _) in item {
+            if !matches!(k.as_str(), "id" | "deny" | "when" | "message") {
+                return Err(format!("line {ln}: unknown key '{k}' in deny rule '{id}'"));
+            }
+        }
+        let pred = match item_get(item, "when") {
+            Some((ln, _, v)) => parse_pred_expr(v, workspace, *ln)?,
+            None => json!({"kind": "tt"}),
+        };
+        return Ok(json!({
+            "id": id,
+            "kind": "deny",
+            "message": message,
+            "target": {"tools": parse_tool_list(deny_tools, aliases), "pred": pred, "requireOk": true}
+        }));
+    }
+
+    // Kind 2: `forbidAfter` (`after:` + `forbid:`)
+    if let Some((_, _, after_tools)) = item_get(item, "after") {
+        for (ln, k, _) in item {
+            if !matches!(
+                k.as_str(),
+                "id" | "after" | "after_when" | "forbid" | "forbid_when" | "cleared_by" | "message"
+            ) {
+                return Err(format!("line {ln}: unknown key '{k}' in forbidAfter rule '{id}'"));
+            }
+        }
+        let (_, _, forbid_tools) = item_get(item, "forbid")
+            .ok_or_else(|| format!("line {ln0}: forbidAfter rule '{id}' missing required 'forbid:'"))?;
+        let trig_pred = match item_get(item, "after_when") {
+            Some((ln, _, v)) => parse_pred_expr(v, workspace, *ln)?,
+            None => json!({"kind": "tt"}),
+        };
+        let forb_pred = match item_get(item, "forbid_when") {
+            Some((ln, _, v)) => parse_pred_expr(v, workspace, *ln)?,
+            None => json!({"kind": "tt"}),
+        };
+        let cleared = match item_get(item, "cleared_by") {
+            Some((_, _, cl)) => json!({"tools": parse_tool_list(cl, aliases), "pred": {"kind": "tt"}, "requireOk": true}),
+            None => Value::Null,
+        };
+        return Ok(json!({
+            "id": id,
+            "kind": "forbidAfter",
+            "message": message,
+            "trigger": {"tools": parse_tool_list(after_tools, aliases), "pred": trig_pred, "requireOk": true},
+            "forbidden": {"tools": parse_tool_list(forbid_tools, aliases), "pred": forb_pred, "requireOk": true},
+            "clearedBy": cleared
+        }));
+    }
+
+    // Kind 3: `workflow:`
+    if let Some((_, _, init_state)) = item_get(item, "workflow") {
+        for (ln, k, _) in item {
+            if !matches!(k.as_str(), "id" | "workflow" | "transition" | "forbid_in" | "message") {
+                return Err(format!("line {ln}: unknown key '{k}' in workflow rule '{id}'"));
+            }
+        }
+        let mut transitions = Vec::new();
+        for (ln, _, raw_t) in item_get_all(item, "transition") {
+            // Syntax: `<from> -> <to> on <tools> [when <pred>]`
+            let (states_part, on_part) = raw_t.split_once(" on ").ok_or_else(|| {
+                format!("line {ln}: expected 'transition: <from> -> <to> on <tool> [when <pred>]'")
+            })?;
+            let (from_s, to_s) = states_part.split_once("->").ok_or_else(|| {
+                format!("line {ln}: expected '<from> -> <to>' in transition")
+            })?;
+            let (tools_s, pred_json) = if let Some((ts, ps)) = on_part.split_once(" when ") {
+                (ts, parse_pred_expr(ps, workspace, *ln)?)
+            } else {
+                (on_part, json!({"kind": "tt"}))
+            };
+            transitions.push(json!({
+                "fromState": unquote(from_s),
+                "toState": unquote(to_s),
+                "onEvent": {"tools": parse_tool_list(tools_s, aliases), "pred": pred_json, "requireOk": true}
+            }));
+        }
+        let mut forbids = Vec::new();
+        for (ln, _, raw_f) in item_get_all(item, "forbid_in") {
+            // Syntax: `<state> -> <tools> [when <pred>]`
+            let (st_s, rest) = raw_f.split_once("->").ok_or_else(|| {
+                format!("line {ln}: expected 'forbid_in: <state> -> <tool>[, ...] [when <pred>]'")
+            })?;
+            let (tools_s, pred_json) = if let Some((ts, ps)) = rest.split_once(" when ") {
+                (ts, parse_pred_expr(ps, workspace, *ln)?)
+            } else {
+                (rest, json!({"kind": "tt"}))
+            };
+            forbids.push(json!({
+                "state": unquote(st_s),
+                "pattern": {"tools": parse_tool_list(tools_s, aliases), "pred": pred_json, "requireOk": true}
+            }));
+        }
+        return Ok(json!({
+            "id": id,
+            "kind": "workflow",
+            "message": message,
+            "initial": unquote(init_state),
+            "transitions": transitions,
+            "forbidInState": forbids
+        }));
+    }
+
+    // Kind 4: `limit:`
+    if let Some((_, _, limit_tools)) = item_get(item, "limit") {
+        for (ln, k, _) in item {
+            if !matches!(k.as_str(), "id" | "limit" | "when" | "max" | "mode" | "reset_by" | "message") {
+                return Err(format!("line {ln}: unknown key '{k}' in limit rule '{id}'"));
+            }
+        }
+        let (mln, _, max_s) = item_get(item, "max")
+            .ok_or_else(|| format!("line {ln0}: limit rule '{id}' missing required 'max:'"))?;
+        let max_count: u64 = max_s.trim().parse().map_err(|_| {
+            format!("line {mln}: invalid integer '{max_s}' for limit max")
+        })?;
+        let limit_mode = match item_get(item, "mode") {
+            None => json!({"mode": "total"}),
+            Some((ln, _, m)) => {
+                let mt = m.trim();
+                if mt == "total" {
+                    json!({"mode": "total"})
+                } else if let Some(k) = mt.strip_prefix("distinct_by ") {
+                    json!({"mode": "distinctBy", "argKey": normalize_arg_key(k.trim())})
+                } else if let Some(k) = mt.strip_prefix("consecutive_same ") {
+                    json!({"mode": "consecutiveSame", "argKey": normalize_arg_key(k.trim())})
+                } else {
+                    return Err(format!(
+                        "line {ln}: invalid limit mode '{mt}' (expected 'total', 'distinct_by <key>', or 'consecutive_same <key>')"
+                    ));
+                }
+            }
+        };
+        let pred = match item_get(item, "when") {
+            Some((ln, _, v)) => parse_pred_expr(v, workspace, *ln)?,
+            None => json!({"kind": "tt"}),
+        };
+        let reset_by = match item_get(item, "reset_by") {
+            Some((_, _, rb)) => json!({"tools": parse_tool_list(rb, aliases), "pred": {"kind": "tt"}, "requireOk": true}),
+            None => Value::Null,
+        };
+        return Ok(json!({
+            "id": id,
+            "kind": "limit",
+            "message": message,
+            "target": {"tools": parse_tool_list(limit_tools, aliases), "pred": pred, "requireOk": true},
+            "maxCount": max_count,
+            "limitMode": limit_mode,
+            "resetBy": reset_by
+        }));
+    }
+
+    // Kind 1 (Default): `requireSince` (`before:` + `require:`)
+    for (ln, k, _) in item {
+        if !matches!(
+            k.as_str(),
+            "id" | "before"
+                | "require"
+                | "when"
+                | "where"
+                | "invalidated_by"
+                | "invalidate_when"
+                | "invalidate_field"
+                | "consume_once"
+                | "message"
+        ) {
+            return Err(format!(
+                "line {ln}: unknown key '{k}' in protocol rule '{id}'"
+            ));
+        }
+    }
+    let (_, _, before_tools) = item_get(item, "before")
+        .ok_or_else(|| format!("line {ln0}: rule '{id}' needs one of 'before:', 'after:', 'workflow:', 'limit:', or 'deny:'"))?;
+    let (_, _, require_tools) = item_get(item, "require")
+        .ok_or_else(|| format!("line {ln0}: rule '{id}' missing required 'require:'"))?;
+
+    let target_pred = match item_get(item, "when") {
+        Some((ln, _, v)) => parse_pred_expr(v, workspace, *ln)?,
+        None => json!({"kind": "tt"}),
+    };
+
+    let mut need_pred = json!({"kind": "tt"});
+    let mut bind_val = Value::Null;
+
+    if let Some((ln, _, where_raw)) = item_get(item, "where") {
+        let (lhs, rhs) = where_raw.split_once("==").ok_or_else(|| {
+            format!("line {ln}: expected 'where: earlier.<arg|out>.<key> == <this.arg.key | \"value\" | number>'")
+        })?;
+        let (from, key) = parse_field_ref(lhs, *ln)?;
+        let rhs = rhs.trim();
+        if let Some(tk) = rhs.strip_prefix("this.arg.") {
+            if tk.is_empty() {
+                return Err(format!("line {ln}: empty key in '{rhs}'"));
+            }
+            let inv_field = match item_get(item, "invalidate_field") {
+                Some((iln, _, iv)) => {
+                    let (ifrom, ikey) = parse_field_ref(iv, *iln)?;
+                    json!({"from": ifrom, "key": ikey})
+                }
+                None => Value::Null,
+            };
+            bind_val = json!({
+                "earlierField": {"from": from, "key": key},
+                "targetArg": normalize_arg_key(tk),
+                "invalidateField": inv_field,
+            });
+        } else {
+            let is_path = from == "arg" && key == "path";
+            let lit = parse_scalar_literal(rhs, is_path, workspace, *ln)?;
+            need_pred = json!({
+                "kind": "atom",
+                "atom": {"op": "eq", "field": {"from": from, "key": key}, "val": lit}
+            });
+        }
+    }
+
+    let inv_by = match item_get(item, "invalidated_by") {
+        Some((_, _, inv_tools)) => {
+            let ipred = match item_get(item, "invalidate_when") {
+                Some((iln, _, v)) => parse_pred_expr(v, workspace, *iln)?,
+                None => json!({"kind": "tt"}),
+            };
+            json!({"tools": parse_tool_list(inv_tools, aliases), "pred": ipred, "requireOk": true})
+        }
+        None => Value::Null,
+    };
+
+    let consume_once = item_get(item, "consume_once")
+        .map(|(_, _, v)| v.trim() == "true")
+        .unwrap_or(false);
+
+    Ok(json!({
+        "id": id,
+        "kind": "requireSince",
+        "message": message,
+        "target": {"tools": parse_tool_list(before_tools, aliases), "pred": target_pred, "requireOk": true},
+        "need": {"tools": parse_tool_list(require_tools, aliases), "pred": need_pred, "requireOk": true},
+        "bind": bind_val,
+        "invalidatedBy": inv_by,
+        "consumeOnce": consume_once,
+    }))
+}
+
+/// Compile all ```` ```agent-protocol ```` blocks in `md`. Returns `Ok(None)` if none present.
+pub fn compile_protocol_md(
+    md: &str,
+    workspace: &Path,
+    source: &Path,
+) -> Result<Option<ProtocolSpec>, String> {
+    let blocks = extract_protocol_blocks(md)?;
+    if blocks.is_empty() {
+        return Ok(None);
+    }
+    let bundle = parse_top_and_items(&blocks)?;
+    let mut adapter = AdapterConfig::with_builtins();
+    adapter.aliases = bundle.aliases;
+    let mut raw_rules = Vec::new();
+    for item in &bundle.items {
+        if item_get(item, "extract").is_some() {
+            adapter.extractors.push(parse_extract_item(item, &adapter.aliases)?);
+        } else {
+            raw_rules.push(parse_rule_item(item, workspace, &adapter.aliases)?);
+        }
+    }
+    let hash = spec_hash(&bundle.presets, &raw_rules, &adapter, bundle.context_anchor);
+    Ok(Some(ProtocolSpec {
+        presets: bundle.presets,
+        raw_rules,
+        adapter,
+        context_anchor: bundle.context_anchor,
+        wait_approval_secs: bundle.wait_approval_secs,
+        hash,
+        source: source.to_path_buf(),
+    }))
+}
+
+pub fn load_spec(workspace: &Path, agents_md: Option<&Path>) -> Result<Option<ProtocolSpec>, String> {
+    let path = match agents_md {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => workspace.join(p),
+        None => workspace.join("AGENTS.md"),
+    };
+    if !path.exists() {
+        return Ok(None);
+    }
+    let md = std::fs::read_to_string(&path)
+        .map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+    compile_protocol_md(&md, workspace, &path)
+}
+
+// ---------------------------------------------------------------------------------------------
+// O(1) Tail Seek + Atomic Snapshot + Hash-Chained Append-Only Log
+// ---------------------------------------------------------------------------------------------
+
+pub fn log_path(workspace: &Path, session: Option<&str>) -> Result<PathBuf, String> {
+    let ws = workspace_id(workspace)?;
+    let name = match session.map(str::trim).filter(|s| !s.is_empty() && *s != DEFAULT_SESSION_ID) {
+        Some(s) => format!("{ws}-s-{}.jsonl", &sha256_hex(s.as_bytes())[..12]),
+        None => format!("{ws}.jsonl"),
+    };
+    Ok(runtime_base_dir().join("protocol").join(name))
+}
+
+fn snapshot_path(log: &Path) -> PathBuf {
+    log.with_extension("fast.json")
+}
+
+/// O(1) backward seek to read ONLY the last non-empty JSON line of a log file.
+pub fn read_last_jsonl_entry(path: &Path) -> Result<Option<Value>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut f = File::open(path)
+        .map_err(|e| format!("failed opening '{}': {e}", path.display()))?;
+    let len = f
+        .metadata()
+        .map_err(|e| format!("failed stating '{}': {e}", path.display()))?
+        .len();
+    if len == 0 {
+        return Ok(None);
+    }
+
+    // Read backward in chunks until we find the newline before the last non-empty line.
+    let mut chunk_size: u64 = 4096;
+    loop {
+        let start = len.saturating_sub(chunk_size);
+        f.seek(SeekFrom::Start(start))
+            .map_err(|e| format!("seek error on '{}': {e}", path.display()))?;
+        let mut buf = Vec::with_capacity((len - start) as usize);
+        f.read_to_end(&mut buf)
+            .map_err(|e| format!("read error on '{}': {e}", path.display()))?;
+        let text = String::from_utf8_lossy(&buf);
+        let trimmed = text.trim_end_matches(['\n', '\r', ' ', '\t']);
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if let Some(nl_pos) = trimmed.rfind('\n') {
+            let last_line = trimmed[nl_pos + 1..].trim();
+            let v: Value = serde_json::from_str(last_line)
+                .map_err(|e| format!("corrupted last line in '{}': {e}", path.display()))?;
+            return Ok(Some(v));
+        }
+        if start == 0 {
+            let v: Value = serde_json::from_str(trimmed.trim())
+                .map_err(|e| format!("corrupted log entry in '{}': {e}", path.display()))?;
+            return Ok(Some(v));
+        }
+        chunk_size = chunk_size.saturating_mul(2);
+    }
+}
+
+fn read_all_entries(path: &Path) -> Result<Vec<Value>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed reading protocol log '{}': {e}", path.display()))?;
+    raw.lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, l)| {
+            serde_json::from_str(l)
+                .map_err(|e| format!("protocol log line {}: invalid JSON: {e}", i + 1))
+        })
+        .collect()
+}
+
+fn entry_hash(entry: &Value) -> String {
+    let mut e = entry.clone();
+    if let Some(o) = e.as_object_mut() {
+        o.remove("hash");
+    }
+    sha256_hex(e.to_string().as_bytes())
+}
+
+fn verify_chain(entries: &[Value]) -> Result<String, String> {
+    let mut prev = GENESIS_HASH.to_string();
+    for (i, e) in entries.iter().enumerate() {
+        let seq = e["seq"].as_u64().unwrap_or(0);
+        if seq != i as u64 + 1 {
+            return Err(format!(
+                "protocol log tampered: expected seq={}, got {seq}",
+                i + 1
+            ));
+        }
+        if e["prevHash"].as_str() != Some(prev.as_str()) {
+            return Err(format!(
+                "protocol log tampered: broken hash chain at seq={seq}"
+            ));
+        }
+        let h = entry_hash(e);
+        if e["hash"].as_str() != Some(h.as_str()) {
+            return Err(format!(
+                "protocol log tampered: entry seq={seq} was modified"
+            ));
+        }
+        prev = h;
+    }
+    Ok(prev)
+}
+
+fn append_entry_fast(
+    path: &Path,
+    next_seq: u64,
+    prev_hash: &str,
+    mut entry: Value,
+) -> Result<Value, String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    {
+        let o = entry
+            .as_object_mut()
+            .ok_or("protocol log entry must be a JSON object")?;
+        o.insert("seq".into(), json!(next_seq));
+        o.insert("timestampMs".into(), json!(ts));
+        o.insert("prevHash".into(), json!(prev_hash));
+    }
+    let h = entry_hash(&entry);
+    entry["hash"] = json!(h);
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("failed opening protocol log '{}': {e}", path.display()))?;
+    f.write_all(format!("{entry}\n").as_bytes())
+        .map_err(|e| format!("failed writing protocol log: {e}"))?;
+    f.sync_data()
+        .map_err(|e| format!("failed syncing protocol log: {e}"))?;
+    Ok(entry)
+}
+
+fn read_snapshot(path: &Path) -> Option<ProtocolSnapshot> {
+    let raw = std::fs::read_to_string(snapshot_path(path)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_snapshot_atomic(log: &Path, snap: &ProtocolSnapshot) -> Result<(), String> {
+    let target = snapshot_path(log);
+    let tmp = target.with_extension(format!("fast.{}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec(snap).map_err(|e| e.to_string())?;
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| format!("failed creating snapshot '{}': {e}", tmp.display()))?;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        f.write_all(&bytes)
+            .map_err(|e| format!("failed writing snapshot: {e}"))?;
+        f.sync_data()
+            .map_err(|e| format!("failed syncing snapshot: {e}"))?;
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("failed renaming snapshot: {e}")
+    })
+}
+
+fn open_log_locked(workspace: &Path, session: Option<&str>) -> Result<(PathBuf, FlockGuard), String> {
+    let path = log_path(workspace, session)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("failed creating '{}': {e}", dir.display()))?;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let lock = FlockGuard::acquire(&path.with_extension("lock"))?;
+    Ok((path, lock))
+}
+
+fn extract_str_vec(v: &Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Loads or rebuilds the O(1) `ProtocolSnapshot` for `path` + `spec` under lock.
+/// - Fast O(1) path: snapshot matches `(tail_seq, tail_hash, spec.hash)` -> 0 log scans!
+/// - Self-heal / policy-update path: verifies hash chain, calls Lean `protocolInitFast`
+///   (including static `auditRules`), logs new `policy` entry if changed, and replays committed events.
+fn load_or_sync_snapshot(
+    path: &Path,
+    spec: &ProtocolSpec,
+    kernel: &mut KernelClient,
+) -> Result<ProtocolSnapshot, String> {
+    let tail = read_last_jsonl_entry(path)?;
+    let (tail_seq, tail_hash) = match &tail {
+        Some(e) => (
+            e["seq"].as_u64().unwrap_or(0),
+            e["hash"].as_str().unwrap_or(GENESIS_HASH).to_string(),
+        ),
+        None => (0, GENESIS_HASH.to_string()),
+    };
+
+    if let Some(snap) = read_snapshot(path) {
+        if snap.version == SNAPSHOT_VERSION
+            && snap.seq == tail_seq
+            && snap.last_hash == tail_hash
+            && snap.policy_hash == spec.hash
+        {
+            return Ok(snap);
+        }
+    }
+
+    // Slow path (first call, policy edit, or crash recovery): verify chain & rebuild FastState.
+    let entries = read_all_entries(path)?;
+    let mut last_hash = verify_chain(&entries)?;
+    let mut seq = entries.len() as u64;
+
+    let init_resp = kernel.protocol_init_fast(&spec.presets, &spec.raw_rules)?;
+    let expanded_rules = init_resp["rules"]
+        .as_array()
+        .cloned()
+        .ok_or("Lean protocolInitFast missing expanded rules")?;
+    let mut fast_state = init_resp["fastState"].clone();
+    let mut state_summary = extract_str_vec(&init_resp, "stateSummary");
+
+    // Record policy entry if active policy hash differs from last policy entry.
+    let last_pol = entries
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "policy")
+        .and_then(|e| e["policyHash"].as_str());
+    if last_pol != Some(spec.hash.as_str()) {
+        let pe = append_entry_fast(
+            path,
+            seq + 1,
+            &last_hash,
+            json!({
+                "kind": "policy",
+                "policyHash": spec.hash,
+                "presets": spec.presets,
+                "rules": expanded_rules,
+                "source": spec.source.display().to_string(),
+            }),
+        )?;
+        seq = pe["seq"].as_u64().unwrap_or(seq + 1);
+        last_hash = pe["hash"].as_str().unwrap_or(&last_hash).to_string();
+    }
+
+    // Rebuild FastState from committed events + file hashes + collect active uncommitted checks.
+    let mut resolved_ids: HashSet<u64> = HashSet::new();
+    let mut file_hashes: BTreeMap<String, String> = BTreeMap::new();
+    for e in &entries {
+        match e["kind"].as_str() {
+            Some("commit") | Some("signal") => {
+                if let Some(cs) = e["checkSeq"].as_u64() {
+                    resolved_ids.insert(cs);
+                }
+                let cresp = kernel.protocol_commit_fast(&expanded_rules, &fast_state, &e["event"])?;
+                fast_state = cresp["fastState"].clone();
+                state_summary = extract_str_vec(&cresp, "stateSummary");
+                // Restore World-Sync file fingerprints from commits / clear on file_changed signals
+                let ev_tool = e["event"]["call"]["tool"].as_str().unwrap_or("");
+                let ev_path = e["event"]["call"]["args"]["path"].as_str();
+                if ev_tool == "$host:file_changed" {
+                    if let Some(p) = ev_path {
+                        file_hashes.remove(p);
+                    }
+                } else if e["event"]["ok"] == true {
+                    if let (Some(p), Some(fh)) = (ev_path, e["fileSha256"].as_str()) {
+                        file_hashes.insert(p.to_string(), fh.to_string());
+                    }
+                }
+            }
+            Some("release") => {
+                if let Some(cs) = e["checkSeq"].as_u64() {
+                    resolved_ids.insert(cs);
+                }
+            }
+            _ => {}
+        }
+    }
+    let pending: Vec<PendingCheck> = entries
+        .iter()
+        .filter(|e| {
+            e["kind"] == "check"
+                && e["allow"] == true
+                && !resolved_ids.contains(&e["seq"].as_u64().unwrap_or(0))
+        })
+        .map(|e| PendingCheck {
+            seq: e["seq"].as_u64().unwrap_or(0),
+            tool_use_id: e["toolUseId"].as_str().map(String::from),
+            call: e["call"].clone(),
+            created_ms: e["timestampMs"].as_u64().unwrap_or(0),
+            agent_id: e["agent"].as_str().map(String::from),
+        })
+        .collect();
+
+    let snap = ProtocolSnapshot {
+        version: SNAPSHOT_VERSION,
+        policy_hash: spec.hash.clone(),
+        expanded_rules,
+        seq,
+        last_hash,
+        fast_state,
+        state_summary,
+        pending,
+        file_hashes,
+    };
+    write_snapshot_atomic(path, &snap)?;
+    Ok(snap)
+}
+
+fn violations_to_vec(resp: &Value) -> Vec<(String, String)> {
+    resp["violations"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|v| {
+                    (
+                        v["id"].as_str().unwrap_or("").to_string(),
+                        v["hint"].as_str().unwrap_or("").to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn violations_json(v: &[(String, String)]) -> Value {
+    Value::Array(
+        v.iter()
+            .map(|(id, hint)| json!({"id": id, "hint": hint}))
+            .collect(),
+    )
+}
+
+pub fn format_context_anchor(summary: &[String]) -> Option<String> {
+    if summary.is_empty() {
+        return None;
+    }
+    Some(format!("[LeanAgentGuard State] {}", summary.join(" | ")))
+}
+
+fn prune_stale_pending(snap: &mut ProtocolSnapshot) {
+    let now = now_ms();
+    snap.pending.retain(|p| {
+        p.created_ms == 0 || now.saturating_sub(p.created_ms) <= PENDING_TTL_MS
+    });
+}
+
+fn rule_uses_host_approve(rule: &Value) -> bool {
+    let has_app = |pat: &Value| {
+        pat["tools"]
+            .as_array()
+            .map(|a| a.iter().any(|t| t.as_str() == Some("$host:approve")))
+            .unwrap_or(false)
+    };
+    has_app(&rule["need"]) || has_app(&rule["clearedBy"]) || has_app(&rule["resetBy"])
+}
+
+fn violations_need_host_approval(rules: &[Value], violations: &[(String, String)]) -> bool {
+    for (vid, hint) in violations {
+        if hint.contains("$host:approve") {
+            return true;
+        }
+        if let Some(r) = rules.iter().find(|r| r["id"].as_str() == Some(vid.as_str())) {
+            if rule_uses_host_approve(r) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn pending_approval_path(log: &Path) -> PathBuf {
+    log.with_extension("pending-approval.json")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public Runtime API (O(1) Pre-Check, World-Sync, Reservations, Hot-Approval, Post-Commit)
+// ---------------------------------------------------------------------------------------------
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn pre_check(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+    session: Option<&str>,
+    tool_name: &str,
+    input: &Value,
+    tool_use_id: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<Option<PreDecision>, String> {
+    pre_check_ex(
+        workspace,
+        kernel_bin,
+        agents_md,
+        session,
+        tool_name,
+        input,
+        CallContext {
+            tool_use_id,
+            cwd,
+            agent_id: None,
+            wait_approval_secs: None,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pre_check_ex(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+    session: Option<&str>,
+    tool_name: &str,
+    input: &Value,
+    ctx: CallContext<'_>,
+) -> Result<Option<PreDecision>, String> {
+    let Some(spec) = load_spec(workspace, agents_md)? else {
+        return Ok(None);
+    };
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+    pre_check_with_kernel_ex(&mut kernel, workspace, &spec, session, tool_name, input, ctx)
+        .map(Some)
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn pre_check_with_kernel(
+    kernel: &mut KernelClient,
+    workspace: &Path,
+    spec: &ProtocolSpec,
+    session: Option<&str>,
+    tool_name: &str,
+    input: &Value,
+    tool_use_id: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<PreDecision, String> {
+    pre_check_with_kernel_ex(
+        kernel,
+        workspace,
+        spec,
+        session,
+        tool_name,
+        input,
+        CallContext {
+            tool_use_id,
+            cwd,
+            agent_id: None,
+            wait_approval_secs: None,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pre_check_with_kernel_ex(
+    kernel: &mut KernelClient,
+    workspace: &Path,
+    spec: &ProtocolSpec,
+    session: Option<&str>,
+    tool_name: &str,
+    input: &Value,
+    ctx: CallContext<'_>,
+) -> Result<PreDecision, String> {
+    let (path, mut lock_opt) = {
+        let (p, l) = open_log_locked(workspace, session)?;
+        (p, Some(l))
+    };
+    let mut snap = load_or_sync_snapshot(&path, spec, kernel)?;
+    prune_stale_pending(&mut snap);
+
+    let call = build_canonical_call(
+        tool_name,
+        input,
+        ctx.cwd.unwrap_or(workspace),
+        workspace,
+        &spec.adapter,
+    );
+
+    // 1. World-Sync Ground-Truth File Fingerprint Probe:
+    // If the agent is about to edit a file whose on-disk SHA-256 changed externally since the
+    // last Read/Edit, emit a trusted `$host:file_changed` signal BEFORE Lean evaluates the call!
+    let mut world_sync_invalidated: Option<String> = None;
+    if matches!(call["tool"].as_str(), Some("Edit" | "MultiEdit" | "Write")) {
+        if let Some(rel_path) = call["args"]["path"].as_str().map(String::from) {
+            if let Some(expected_hash) = snap.file_hashes.get(&rel_path).cloned() {
+                if let Some(actual_hash) = workspace_file_fingerprint(workspace, &rel_path) {
+                    if actual_hash != expected_hash {
+                        let sig_event = json!({
+                            "call": {
+                                "tool": "$host:file_changed",
+                                "args": {
+                                    "path": rel_path,
+                                    "reason": "external_modification",
+                                    "expectedHash": expected_hash,
+                                    "actualHash": actual_hash,
+                                }
+                            },
+                            "ok": true,
+                            "out": {}
+                        });
+                        let cresp = kernel.protocol_commit_fast(
+                            &snap.expanded_rules,
+                            &snap.fast_state,
+                            &sig_event,
+                        )?;
+                        snap.fast_state = cresp["fastState"].clone();
+                        snap.state_summary = extract_str_vec(&cresp, "stateSummary");
+                        snap.file_hashes.remove(&rel_path);
+                        let se = append_entry_fast(
+                            &path,
+                            snap.seq + 1,
+                            &snap.last_hash,
+                            json!({
+                                "kind": "signal",
+                                "source": "world_sync",
+                                "policyHash": spec.hash,
+                                "event": sig_event,
+                            }),
+                        )?;
+                        snap.seq = se["seq"].as_u64().unwrap_or(snap.seq + 1);
+                        snap.last_hash = se["hash"].as_str().unwrap_or(&snap.last_hash).to_string();
+                        write_snapshot_atomic(&path, &snap)?;
+                        world_sync_invalidated = Some(rel_path);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Concurrent Reservation Check (`checkFastWithPending`): pass all active in-flight calls!
+    let mut pending_calls: Vec<Value> = snap.pending.iter().map(|p| p.call.clone()).collect();
+    let mut resp = kernel.protocol_eval_fast(&snap.expanded_rules, &snap.fast_state, &pending_calls, &call)?;
+    let mut allow = resp["allow"]
+        .as_bool()
+        .ok_or_else(|| format!("Lean protocolEvalFast missing allow: {resp}"))?;
+    let mut violations = violations_to_vec(&resp);
+    let mut state_summary = extract_str_vec(&resp, "stateSummary");
+    let mut hot_approved = false;
+
+    // 3. Blocking Interactive Hot-Approval (`wait_approval_secs`):
+    // If blocked on a rule requiring `$host:approve` and wait > 0, release flock and pause
+    // until either `$host:approve` arrives (returning allow in the SAME tool call!) or timeout.
+    let wait_secs = ctx.wait_approval_secs.unwrap_or(spec.wait_approval_secs);
+    if !allow && wait_secs > 0 && violations_need_host_approval(&snap.expanded_rules, &violations) {
+        let pend_file = pending_approval_path(&path);
+        let sess_flag = session
+            .filter(|s| !s.is_empty() && *s != DEFAULT_SESSION_ID)
+            .map(|s| format!(" --session {s}"))
+            .unwrap_or_default();
+        let notice = json!({
+            "waitingSinceMs": now_ms(),
+            "timeoutSecs": wait_secs,
+            "session": session.unwrap_or(DEFAULT_SESSION_ID),
+            "agent": ctx.agent_id,
+            "call": call,
+            "violations": violations_json(&violations),
+            "approveCommand": format!("agent-guard-proxy protocol-signal --workspace {}{} approve", workspace.display(), sess_flag),
+        });
+        let _ = std::fs::write(&pend_file, serde_json::to_vec_pretty(&notice).unwrap_or_default());
+        eprintln!(
+            "[LeanAgentGuard] Waiting up to {wait_secs}s for live human approval of '{}'...\n  Approve in another terminal:\n    agent-guard-proxy protocol-signal --workspace {}{} approve",
+            call["tool"].as_str().unwrap_or(tool_name),
+            workspace.display(),
+            sess_flag
+        );
+
+        let mut last_seen_seq = snap.seq;
+        // Release flock so operator terminal can record `$host:approve`!
+        drop(lock_opt.take());
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(150));
+            let tail_seq = read_last_jsonl_entry(&path)
+                .ok()
+                .flatten()
+                .and_then(|e| e["seq"].as_u64())
+                .unwrap_or(last_seen_seq);
+            if tail_seq > last_seen_seq {
+                let (_, new_lock) = open_log_locked(workspace, session)?;
+                snap = load_or_sync_snapshot(&path, spec, kernel)?;
+                prune_stale_pending(&mut snap);
+                pending_calls = snap.pending.iter().map(|p| p.call.clone()).collect();
+                resp = kernel.protocol_eval_fast(
+                    &snap.expanded_rules,
+                    &snap.fast_state,
+                    &pending_calls,
+                    &call,
+                )?;
+                allow = resp["allow"].as_bool().unwrap_or(false);
+                violations = violations_to_vec(&resp);
+                state_summary = extract_str_vec(&resp, "stateSummary");
+                last_seen_seq = snap.seq;
+                if allow {
+                    hot_approved = true;
+                    lock_opt = Some(new_lock);
+                    break;
+                }
+                drop(new_lock);
+            }
+        }
+        let _ = std::fs::remove_file(&pend_file);
+        if lock_opt.is_none() {
+            let (_, new_lock) = open_log_locked(workspace, session)?;
+            snap = load_or_sync_snapshot(&path, spec, kernel)?;
+            prune_stale_pending(&mut snap);
+            pending_calls = snap.pending.iter().map(|p| p.call.clone()).collect();
+            resp = kernel.protocol_eval_fast(
+                &snap.expanded_rules,
+                &snap.fast_state,
+                &pending_calls,
+                &call,
+            )?;
+            allow = resp["allow"].as_bool().unwrap_or(false);
+            violations = violations_to_vec(&resp);
+            state_summary = extract_str_vec(&resp, "stateSummary");
+            if allow {
+                hot_approved = true;
+            }
+            lock_opt = Some(new_lock);
+        }
+    }
+
+    let mut check_obj = json!({
+        "kind": "check",
+        "policyHash": spec.hash,
+        "toolUseId": ctx.tool_use_id,
+        "call": call,
+        "allow": allow,
+        "violations": violations_json(&violations),
+    });
+    if !pending_calls.is_empty() {
+        check_obj["pendingCalls"] = Value::Array(pending_calls);
+    }
+    if let Some(aid) = ctx.agent_id.filter(|s| !s.trim().is_empty()) {
+        check_obj["agent"] = json!(aid);
+    }
+
+    let entry = append_entry_fast(&path, snap.seq + 1, &snap.last_hash, check_obj)?;
+    let seq = entry["seq"].as_u64().unwrap_or(snap.seq + 1);
+    snap.seq = seq;
+    snap.last_hash = entry["hash"].as_str().unwrap_or(&snap.last_hash).to_string();
+    snap.state_summary = state_summary.clone();
+    if allow {
+        snap.pending.push(PendingCheck {
+            seq,
+            tool_use_id: ctx.tool_use_id.map(String::from),
+            call,
+            created_ms: now_ms(),
+            agent_id: ctx.agent_id.map(String::from),
+        });
+        if snap.pending.len() > 64 {
+            let drain = snap.pending.len() - 64;
+            snap.pending.drain(0..drain);
+        }
+    }
+    write_snapshot_atomic(&path, &snap)?;
+    drop(lock_opt);
+
+    Ok(PreDecision {
+        allow,
+        violations,
+        state_summary,
+        seq,
+        world_sync_invalidated,
+        hot_approved,
+    })
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn post_commit(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+    session: Option<&str>,
+    tool_name: &str,
+    input: &Value,
+    tool_use_id: Option<&str>,
+    response: Option<&Value>,
+    cwd: Option<&Path>,
+) -> Result<Option<CommitOutcome>, String> {
+    post_commit_ex(
+        workspace,
+        kernel_bin,
+        agents_md,
+        session,
+        tool_name,
+        input,
+        response,
+        CallContext {
+            tool_use_id,
+            cwd,
+            agent_id: None,
+            wait_approval_secs: None,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn post_commit_ex(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+    session: Option<&str>,
+    tool_name: &str,
+    input: &Value,
+    response: Option<&Value>,
+    ctx: CallContext<'_>,
+) -> Result<Option<CommitOutcome>, String> {
+    let Some(spec) = load_spec(workspace, agents_md)? else {
+        return Ok(None);
+    };
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+    post_commit_with_kernel_ex(
+        &mut kernel,
+        workspace,
+        &spec,
+        session,
+        tool_name,
+        input,
+        response,
+        ctx,
+    )
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn post_commit_with_kernel(
+    kernel: &mut KernelClient,
+    workspace: &Path,
+    spec: &ProtocolSpec,
+    session: Option<&str>,
+    tool_name: &str,
+    input: &Value,
+    tool_use_id: Option<&str>,
+    response: Option<&Value>,
+    cwd: Option<&Path>,
+) -> Result<Option<CommitOutcome>, String> {
+    post_commit_with_kernel_ex(
+        kernel,
+        workspace,
+        spec,
+        session,
+        tool_name,
+        input,
+        response,
+        CallContext {
+            tool_use_id,
+            cwd,
+            agent_id: None,
+            wait_approval_secs: None,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn post_commit_with_kernel_ex(
+    kernel: &mut KernelClient,
+    workspace: &Path,
+    spec: &ProtocolSpec,
+    session: Option<&str>,
+    tool_name: &str,
+    input: &Value,
+    response: Option<&Value>,
+    ctx: CallContext<'_>,
+) -> Result<Option<CommitOutcome>, String> {
+    let (path, _lock) = open_log_locked(workspace, session)?;
+    let mut snap = load_or_sync_snapshot(&path, spec, kernel)?;
+
+    let call = build_canonical_call(
+        tool_name,
+        input,
+        ctx.cwd.unwrap_or(workspace),
+        workspace,
+        &spec.adapter,
+    );
+
+    // Match most recent pending check by `tool_use_id`, falling back to identical `call`.
+    let idx = ctx
+        .tool_use_id
+        .and_then(|id| {
+            snap.pending
+                .iter()
+                .rposition(|p| p.tool_use_id.as_deref() == Some(id))
+        })
+        .or_else(|| snap.pending.iter().rposition(|p| p.call == call));
+
+    let Some(pos) = idx else {
+        return Ok(None);
+    };
+    let matched = snap.pending.remove(pos);
+    let checked_call = matched.call;
+    let tool = checked_call["tool"].as_str().unwrap_or("").to_string();
+    let ok = response_succeeded(response);
+    let out = extract_tool_outputs(&tool, response, &spec.adapter);
+    let event = json!({
+        "call": checked_call,
+        "ok": ok,
+        "out": Value::Object(out),
+    });
+
+    // World-Sync: record/update on-disk SHA-256 fingerprint after successful Read or own Edit/Write.
+    let mut recorded_file_hash: Option<String> = None;
+    if ok {
+        if let Some(rel_path) = checked_call["args"]["path"].as_str() {
+            let should_track = tool == "Read"
+                || (matches!(tool.as_str(), "Edit" | "MultiEdit" | "Write")
+                    && snap.file_hashes.contains_key(rel_path));
+            if should_track {
+                if let Some(fp) = workspace_file_fingerprint(workspace, rel_path) {
+                    if fp != "DELETED" {
+                        snap.file_hashes.insert(rel_path.to_string(), fp.clone());
+                        recorded_file_hash = Some(fp);
+                    }
+                }
+            }
+        }
+    }
+
+    let cresp = kernel.protocol_commit_fast(&snap.expanded_rules, &snap.fast_state, &event)?;
+    snap.fast_state = cresp["fastState"].clone();
+    snap.state_summary = extract_str_vec(&cresp, "stateSummary");
+
+    let mut commit_obj = json!({
+        "kind": "commit",
+        "checkSeq": matched.seq,
+        "toolUseId": ctx.tool_use_id,
+        "event": event,
+    });
+    if let Some(aid) = ctx
+        .agent_id
+        .filter(|s| !s.trim().is_empty())
+        .or(matched.agent_id.as_deref())
+    {
+        commit_obj["agent"] = json!(aid);
+    }
+    if let Some(ref fh) = recorded_file_hash {
+        commit_obj["fileSha256"] = json!(fh);
+    }
+
+    let entry = append_entry_fast(&path, snap.seq + 1, &snap.last_hash, commit_obj)?;
+    let seq = entry["seq"].as_u64().unwrap_or(snap.seq + 1);
+    snap.seq = seq;
+    snap.last_hash = entry["hash"].as_str().unwrap_or(&snap.last_hash).to_string();
+    write_snapshot_atomic(&path, &snap)?;
+
+    let anchor = if spec.context_anchor {
+        format_context_anchor(&snap.state_summary)
+    } else {
+        None
+    };
+
+    Ok(Some(CommitOutcome {
+        seq,
+        ok,
+        state_summary: snap.state_summary,
+        context_anchor: anchor,
+    }))
+}
+
+/// Explicitly release an in-flight concurrent reservation (e.g. when a tool call was aborted
+/// or threw before completing), freeing reserved quota / `consume_once` tokens cleanly.
+pub fn release_pending_with_kernel(
+    kernel: &mut KernelClient,
+    workspace: &Path,
+    spec: &ProtocolSpec,
+    session: Option<&str>,
+    tool_use_id: &str,
+    agent_id: Option<&str>,
+) -> Result<bool, String> {
+    let (path, _lock) = open_log_locked(workspace, session)?;
+    let mut snap = load_or_sync_snapshot(&path, spec, kernel)?;
+    let Some(pos) = snap
+        .pending
+        .iter()
+        .rposition(|p| p.tool_use_id.as_deref() == Some(tool_use_id))
+    else {
+        return Ok(false);
+    };
+    let removed = snap.pending.remove(pos);
+    let mut rel_obj = json!({
+        "kind": "release",
+        "checkSeq": removed.seq,
+        "toolUseId": tool_use_id,
+    });
+    if let Some(aid) = agent_id
+        .filter(|s| !s.trim().is_empty())
+        .or(removed.agent_id.as_deref())
+    {
+        rel_obj["agent"] = json!(aid);
+    }
+    let entry = append_entry_fast(&path, snap.seq + 1, &snap.last_hash, rel_obj)?;
+    snap.seq = entry["seq"].as_u64().unwrap_or(snap.seq + 1);
+    snap.last_hash = entry["hash"].as_str().unwrap_or(&snap.last_hash).to_string();
+    write_snapshot_atomic(&path, &snap)?;
+    Ok(true)
+}
+
+/// Record a trusted out-of-band host signal (e.g. `test_pass`, `phase`, `approve`, `declassify`,
+/// `reset_loop`, `milestone`) as `$host:<signal>` in the unified protocol log and advance `FastState`.
+pub fn record_host_signal(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+    session: Option<&str>,
+    signal_name: &str,
+    args: Value,
+) -> Result<Option<CommitOutcome>, String> {
+    record_host_signal_ex(workspace, kernel_bin, agents_md, session, signal_name, args, None)
+}
+
+pub fn record_host_signal_ex(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+    session: Option<&str>,
+    signal_name: &str,
+    args: Value,
+    agent_id: Option<&str>,
+) -> Result<Option<CommitOutcome>, String> {
+    let Some(spec) = load_spec(workspace, agents_md)? else {
+        return Ok(None);
+    };
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+    let (path, _lock) = open_log_locked(workspace, session)?;
+    let mut snap = load_or_sync_snapshot(&path, &spec, &mut kernel)?;
+
+    let tool_name = if signal_name.starts_with("$host:") {
+        signal_name.to_string()
+    } else {
+        format!("$host:{signal_name}")
+    };
+    let mut flat_args = Map::new();
+    crate::adapters::flatten_scalars(&args, "", 0, &mut flat_args);
+    let event = json!({
+        "call": {"tool": tool_name, "args": Value::Object(flat_args)},
+        "ok": true,
+        "out": {},
+    });
+
+    let cresp = kernel.protocol_commit_fast(&snap.expanded_rules, &snap.fast_state, &event)?;
+    snap.fast_state = cresp["fastState"].clone();
+    snap.state_summary = extract_str_vec(&cresp, "stateSummary");
+    if tool_name == "$host:file_changed" {
+        if let Some(p) = event["call"]["args"]["path"].as_str() {
+            snap.file_hashes.remove(p);
+        }
+    }
+
+    let mut sig_obj = json!({
+        "kind": "signal",
+        "policyHash": spec.hash,
+        "event": event,
+    });
+    if let Some(aid) = agent_id.filter(|s| !s.trim().is_empty()) {
+        sig_obj["agent"] = json!(aid);
+    }
+
+    let entry = append_entry_fast(&path, snap.seq + 1, &snap.last_hash, sig_obj)?;
+    let seq = entry["seq"].as_u64().unwrap_or(snap.seq + 1);
+    snap.seq = seq;
+    snap.last_hash = entry["hash"].as_str().unwrap_or(&snap.last_hash).to_string();
+    write_snapshot_atomic(&path, &snap)?;
+
+    let anchor = format_context_anchor(&snap.state_summary);
+    Ok(Some(CommitOutcome {
+        seq,
+        ok: true,
+        state_summary: snap.state_summary,
+        context_anchor: anchor,
+    }))
+}
+
+/// Spawn a child protocol session inheriting parent's committed events/restrictions cleanly.
+/// Ensures subagents NEVER silently drop parent's `forbidAfter` / `workflow` / `limit` state!
+pub fn spawn_subsession(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+    parent_session: &str,
+    child_session: &str,
+) -> Result<Value, String> {
+    let Some(spec) = load_spec(workspace, agents_md)? else {
+        return Err("no ```agent-protocol block found in AGENTS.md".to_string());
+    };
+    if child_session.trim().is_empty() || child_session == parent_session {
+        return Err("invalid child session id".to_string());
+    }
+
+    let parent_path = log_path(workspace, Some(parent_session))?;
+    let parent_entries = read_all_entries(&parent_path)?;
+    verify_chain(&parent_entries)?;
+
+    let (child_path, _lock) = open_log_locked(workspace, Some(child_session))?;
+    if child_path.exists() && !read_all_entries(&child_path)?.is_empty() {
+        return Err(format!(
+            "child protocol session '{child_session}' already has entries"
+        ));
+    }
+
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+    let mut snap = load_or_sync_snapshot(&child_path, &spec, &mut kernel)?;
+
+    let mut inherited = 0usize;
+    for e in &parent_entries {
+        if e["kind"] == "commit" || e["kind"] == "signal" {
+            let ev = &e["event"];
+            let cresp = kernel.protocol_commit_fast(&snap.expanded_rules, &snap.fast_state, ev)?;
+            snap.fast_state = cresp["fastState"].clone();
+            snap.state_summary = extract_str_vec(&cresp, "stateSummary");
+            let logged = append_entry_fast(
+                &child_path,
+                snap.seq + 1,
+                &snap.last_hash,
+                json!({
+                    "kind": "signal",
+                    "inheritedFrom": parent_session,
+                    "policyHash": spec.hash,
+                    "event": ev,
+                }),
+            )?;
+            snap.seq = logged["seq"].as_u64().unwrap_or(snap.seq + 1);
+            snap.last_hash = logged["hash"].as_str().unwrap_or(&snap.last_hash).to_string();
+            inherited += 1;
+        }
+    }
+    write_snapshot_atomic(&child_path, &snap)?;
+
+    Ok(json!({
+        "ok": true,
+        "parentSession": parent_session,
+        "childSession": child_session,
+        "inheritedEvents": inherited,
+        "stateSummary": snap.state_summary,
+    }))
+}
+
+/// Inspect live O(1) protocol state & anti-compaction working-memory summary for a session.
+pub fn status_summary(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+    session: Option<&str>,
+) -> Result<Value, String> {
+    let Some(spec) = load_spec(workspace, agents_md)? else {
+        return Ok(json!({"ok": true, "active": false, "message": "No ```agent-protocol block in AGENTS.md"}));
+    };
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+    let (path, _lock) = open_log_locked(workspace, session)?;
+    let mut snap = load_or_sync_snapshot(&path, &spec, &mut kernel)?;
+    prune_stale_pending(&mut snap);
+    Ok(json!({
+        "ok": true,
+        "active": true,
+        "source": spec.source.display().to_string(),
+        "policyHash": spec.hash,
+        "ruleCount": snap.expanded_rules.len(),
+        "log": path.display().to_string(),
+        "seq": snap.seq,
+        "lastHash": snap.last_hash,
+        "pendingChecks": snap.pending.len(),
+        "trackedFiles": snap.file_hashes.keys().cloned().collect::<Vec<_>>(),
+        "stateSummary": snap.state_summary,
+        "contextAnchor": format_context_anchor(&snap.state_summary),
+    }))
+}
+
+/// Structured per-rule live checklist for Virtual MCP Introspection (`guard_checklist` / `guard_status`).
+/// Gives LLMs a read-only window into their exact Lean 4 `FastState` so they plan instead of guessing.
+pub fn checklist_summary(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+    session: Option<&str>,
+) -> Result<Value, String> {
+    let Some(spec) = load_spec(workspace, agents_md)? else {
+        return Ok(json!({"ok": true, "active": false, "rules": []}));
+    };
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+    let (path, _lock) = open_log_locked(workspace, session)?;
+    let mut snap = load_or_sync_snapshot(&path, &spec, &mut kernel)?;
+    prune_stale_pending(&mut snap);
+    let states = snap.fast_state.as_array().cloned().unwrap_or_default();
+    let mut items = Vec::new();
+    for (idx, rule) in snap.expanded_rules.iter().enumerate() {
+        let st = states.get(idx).cloned().unwrap_or(Value::Null);
+        let sum = snap.state_summary.get(idx).cloned().unwrap_or_default();
+        items.push(json!({
+            "id": rule["id"],
+            "kind": rule["kind"],
+            "message": rule["message"],
+            "state": st,
+            "summary": sum,
+        }));
+    }
+    Ok(json!({
+        "ok": true,
+        "active": true,
+        "seq": snap.seq,
+        "policyHash": spec.hash,
+        "pendingChecks": snap.pending.len(),
+        "trackedFiles": snap.file_hashes.keys().cloned().collect::<Vec<_>>(),
+        "rules": items,
+        "contextAnchor": format_context_anchor(&snap.state_summary),
+    }))
+}
+
+/// Static Lean 4 policy audit (`protocolAudit`).
+pub fn audit_spec(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+) -> Result<Value, String> {
+    let Some(spec) = load_spec(workspace, agents_md)? else {
+        return Err("no ```agent-protocol block found in AGENTS.md".to_string());
+    };
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+    let mut resp = kernel.protocol_audit(&spec.presets, &spec.raw_rules)?;
+    if let Some(o) = resp.as_object_mut() {
+        o.insert("policyHash".into(), json!(spec.hash));
+        o.insert("source".into(), json!(spec.source.display().to_string()));
+        o.insert("contextAnchor".into(), json!(spec.context_anchor));
+        o.insert("extractors".into(), json!(spec.adapter.extractors.len()));
+    }
+    Ok(resp)
+}
+
+/// Long-lived NDJSON stdio protocol sidecar server (`agent-guard-proxy protocol-serve`)
+/// keeping a warm Lean 4 kernel so custom Python/TypeScript/Go WorkAgents get sub-ms checks.
+///
+/// Requests (one JSON object per line on stdin):
+/// - `{"cmd":"preCheck","session":"s1","tool":"navigate_page","args":{"pageId":7},"toolUseId":"t1"}`
+/// - `{"cmd":"postCommit","session":"s1","tool":"new_page","args":{},"toolUseId":"t1","response":{...}}`
+/// - `{"cmd":"hostSignal","session":"s1","signal":"test_pass","args":{}}`
+/// - `{"cmd":"status","session":"s1"}`
+pub fn run_protocol_serve(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+) -> Result<(), String> {
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+
+    for line_res in stdin.lock().lines() {
+        let line = line_res.map_err(|e| format!("stdin read error: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<Value>(trimmed) {
+            Err(e) => json!({"ok": false, "error": format!("invalid JSON: {e}")}),
+            Ok(req) => handle_serve_request(&mut kernel, workspace, agents_md, &req),
+        };
+        writeln!(out, "{resp}").map_err(|e| format!("stdout write error: {e}"))?;
+        out.flush().map_err(|e| format!("stdout flush error: {e}"))?;
+    }
+    Ok(())
+}
+
+fn handle_serve_request(
+    kernel: &mut KernelClient,
+    workspace: &Path,
+    agents_md: Option<&Path>,
+    req: &Value,
+) -> Value {
+    let cmd = req["cmd"].as_str().unwrap_or("");
+    let session = req["session"].as_str();
+    let spec = match load_spec(workspace, agents_md) {
+        Ok(Some(s)) => s,
+        Ok(None) => return json!({"ok": false, "error": "no ```agent-protocol block in AGENTS.md"}),
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    match cmd {
+        "preCheck" => {
+            let tool = req["tool"].as_str().unwrap_or("");
+            let args = req.get("args").cloned().unwrap_or_else(|| json!({}));
+            let tid = req["toolUseId"].as_str();
+            let agent_id = req["agent"].as_str();
+            let wait_secs = req["waitApprovalSecs"].as_u64();
+            match pre_check_with_kernel_ex(
+                kernel,
+                workspace,
+                &spec,
+                session,
+                tool,
+                &args,
+                CallContext {
+                    tool_use_id: tid,
+                    cwd: None,
+                    agent_id,
+                    wait_approval_secs: wait_secs,
+                },
+            ) {
+                Ok(d) => json!({
+                    "ok": true,
+                    "allow": d.allow,
+                    "seq": d.seq,
+                    "violations": violations_json(&d.violations),
+                    "stateSummary": d.state_summary,
+                    "worldSyncInvalidated": d.world_sync_invalidated,
+                    "hotApproved": d.hot_approved,
+                }),
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "postCommit" => {
+            let tool = req["tool"].as_str().unwrap_or("");
+            let args = req.get("args").cloned().unwrap_or_else(|| json!({}));
+            let tid = req["toolUseId"].as_str();
+            let agent_id = req["agent"].as_str();
+            let resp = req.get("response");
+            match post_commit_with_kernel_ex(
+                kernel,
+                workspace,
+                &spec,
+                session,
+                tool,
+                &args,
+                resp,
+                CallContext {
+                    tool_use_id: tid,
+                    cwd: None,
+                    agent_id,
+                    wait_approval_secs: None,
+                },
+            ) {
+                Ok(Some(c)) => json!({
+                    "ok": true,
+                    "committed": true,
+                    "seq": c.seq,
+                    "succeeded": c.ok,
+                    "stateSummary": c.state_summary,
+                    "contextAnchor": c.context_anchor,
+                }),
+                Ok(None) => json!({"ok": true, "committed": false}),
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "releasePending" => {
+            let tid = req["toolUseId"].as_str().unwrap_or("");
+            let agent_id = req["agent"].as_str();
+            if tid.is_empty() {
+                return json!({"ok": false, "error": "releasePending requires non-empty toolUseId"});
+            }
+            match release_pending_with_kernel(kernel, workspace, &spec, session, tid, agent_id) {
+                Ok(released) => json!({"ok": true, "released": released}),
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "hostSignal" => {
+            let sig = req["signal"].as_str().unwrap_or("");
+            let args = req.get("args").cloned().unwrap_or_else(|| json!({}));
+            let agent_id = req["agent"].as_str();
+            let (path, _lock) = match open_log_locked(workspace, session) {
+                Ok(p) => p,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            let mut snap = match load_or_sync_snapshot(&path, &spec, kernel) {
+                Ok(s) => s,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            let tool_name = if sig.starts_with("$host:") {
+                sig.to_string()
+            } else {
+                format!("$host:{sig}")
+            };
+            let mut flat_args = Map::new();
+            crate::adapters::flatten_scalars(&args, "", 0, &mut flat_args);
+            let event = json!({"call": {"tool": tool_name, "args": Value::Object(flat_args)}, "ok": true, "out": {}});
+            match kernel.protocol_commit_fast(&snap.expanded_rules, &snap.fast_state, &event) {
+                Ok(cresp) => {
+                    snap.fast_state = cresp["fastState"].clone();
+                    snap.state_summary = extract_str_vec(&cresp, "stateSummary");
+                    let mut sig_obj = json!({"kind": "signal", "policyHash": spec.hash, "event": event});
+                    if let Some(aid) = agent_id.filter(|s| !s.trim().is_empty()) {
+                        sig_obj["agent"] = json!(aid);
+                    }
+                    match append_entry_fast(&path, snap.seq + 1, &snap.last_hash, sig_obj) {
+                        Ok(entry) => {
+                            snap.seq = entry["seq"].as_u64().unwrap_or(snap.seq + 1);
+                            snap.last_hash = entry["hash"].as_str().unwrap_or(&snap.last_hash).to_string();
+                            let _ = write_snapshot_atomic(&path, &snap);
+                            json!({"ok": true, "seq": snap.seq, "stateSummary": snap.state_summary})
+                        }
+                        Err(e) => json!({"ok": false, "error": e}),
+                    }
+                }
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "status" => {
+            let (path, _lock) = match open_log_locked(workspace, session) {
+                Ok(p) => p,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            match load_or_sync_snapshot(&path, &spec, kernel) {
+                Ok(mut snap) => {
+                    prune_stale_pending(&mut snap);
+                    json!({
+                        "ok": true,
+                        "seq": snap.seq,
+                        "policyHash": spec.hash,
+                        "pendingChecks": snap.pending.len(),
+                        "trackedFiles": snap.file_hashes.keys().cloned().collect::<Vec<_>>(),
+                        "stateSummary": snap.state_summary,
+                        "contextAnchor": format_context_anchor(&snap.state_summary),
+                    })
+                }
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "checklist" => {
+            let (path, _lock) = match open_log_locked(workspace, session) {
+                Ok(p) => p,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            match load_or_sync_snapshot(&path, &spec, kernel) {
+                Ok(mut snap) => {
+                    prune_stale_pending(&mut snap);
+                    let states = snap.fast_state.as_array().cloned().unwrap_or_default();
+                    let rules_view: Vec<Value> = snap
+                        .expanded_rules
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, r)| {
+                            json!({
+                                "id": r["id"],
+                                "kind": r["kind"],
+                                "message": r["message"],
+                                "state": states.get(idx).cloned().unwrap_or(Value::Null),
+                                "summary": snap.state_summary.get(idx).cloned().unwrap_or_default(),
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "ok": true,
+                        "seq": snap.seq,
+                        "policyHash": spec.hash,
+                        "pendingChecks": snap.pending.len(),
+                        "rules": rules_view,
+                        "contextAnchor": format_context_anchor(&snap.state_summary),
+                    })
+                }
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        other => json!({"ok": false, "error": format!("unknown protocol-serve cmd '{other}'")}),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Offline Full Lean 4 Replay Verification + Per-Rule Compliance Certificate
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Default, Clone)]
+pub struct RuleComplianceStats {
+    pub id: String,
+    pub kind: String,
+    pub blocks: usize,
+    pub active_versions: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct VerifyReport {
+    pub entries: usize,
+    pub policies: usize,
+    pub checks: usize,
+    pub allowed: usize,
+    pub blocked: usize,
+    pub commits: usize,
+    pub failed_commits: usize,
+    pub releases: usize,
+    pub signals: usize,
+    pub blocks_per_rule: BTreeMap<String, usize>,
+    pub per_rule: BTreeMap<String, RuleComplianceStats>,
+    pub agents: BTreeMap<String, usize>,
+    pub latest_policy_hash: String,
+    pub timeline: Vec<String>,
+    pub final_hash: String,
+}
+
+fn summarize_call(call: &Value) -> String {
+    let tool = call["tool"].as_str().unwrap_or("?");
+    let mut parts = Vec::new();
+    if let Some(obj) = call["args"].as_object() {
+        for key in ["path", "pageId", "draftId", "phase", "url", "uid", "amount", "reason"] {
+            if let Some(v) = obj.get(key) {
+                let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                parts.push(format!("{key}={s}"));
+            }
+        }
+    }
+    format!("{tool}({})", parts.join(", "))
+}
+
+fn agent_tag(e: &Value) -> String {
+    e.get("agent")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!("[{s}] "))
+        .unwrap_or_default()
+}
+
+/// Offline verifier: validates SHA-256 hash chain AND replays EVERY check through Lean 4
+/// `protocolCheck` (which runs `replayFast` + `checkFastWithPending`, proven equal to `allowed`
+/// when `pendingCalls = []` and non-overcommitting under concurrent reservations) under the
+/// exact rule version active at that sequence number!
+pub fn verify_log(path: &Path, kernel_bin: &Path) -> Result<VerifyReport, String> {
+    if !path.exists() {
+        return Err(format!("protocol log '{}' does not exist", path.display()));
+    }
+    let entries = read_all_entries(path)?;
+    let final_hash = verify_chain(&entries)?;
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+
+    let mut report = VerifyReport {
+        entries: entries.len(),
+        final_hash,
+        ..Default::default()
+    };
+    let mut policies: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut checks: HashMap<u64, (bool, Value)> = HashMap::new();
+    let mut resolved: HashSet<u64> = HashSet::new();
+    let mut in_flight: Vec<(u64, Value)> = Vec::new();
+    let mut history: Vec<Value> = Vec::new();
+
+    for e in &entries {
+        let seq = e["seq"].as_u64().unwrap_or(0);
+        if let Some(aid) = e.get("agent").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            *report.agents.entry(aid.to_string()).or_default() += 1;
+        }
+        let atag = agent_tag(e);
+        match e["kind"].as_str() {
+            Some("policy") => {
+                let rules = e["rules"].as_array().cloned().unwrap_or_default();
+                let claimed = e["policyHash"].as_str().unwrap_or("");
+                if claimed.is_empty() {
+                    return Err(format!("seq={seq}: policy entry missing policyHash"));
+                }
+                report.latest_policy_hash = claimed.to_string();
+                for r in &rules {
+                    let rid = r["id"].as_str().unwrap_or("").to_string();
+                    let rkind = r["kind"].as_str().unwrap_or("requireSince").to_string();
+                    if !rid.is_empty() {
+                        let st = report.per_rule.entry(rid.clone()).or_insert_with(|| RuleComplianceStats {
+                            id: rid,
+                            kind: rkind,
+                            blocks: 0,
+                            active_versions: 0,
+                        });
+                        st.active_versions += 1;
+                    }
+                }
+                policies.insert(claimed.to_string(), rules);
+                report.policies += 1;
+                report.timeline.push(format!(
+                    "#{seq:<4} RULES  version {}",
+                    &claimed[..12.min(claimed.len())]
+                ));
+            }
+            Some("check") => {
+                let ph = e["policyHash"].as_str().unwrap_or("");
+                let rules = policies
+                    .get(ph)
+                    .ok_or_else(|| format!("seq={seq}: check references unknown rule version {ph}"))?;
+                let logged_pending: Vec<Value> = e
+                    .get("pendingCalls")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                // Verify every claimed in-flight pending call actually corresponds to a genuine
+                // unresolved earlier allowed check (prevents forged pendingCalls tampering).
+                let mut avail: Vec<Value> = in_flight.iter().map(|(_, c)| c.clone()).collect();
+                for pc in &logged_pending {
+                    let Some(pos) = avail.iter().position(|x| x == pc) else {
+                        return Err(format!(
+                            "seq={seq}: logged pendingCalls references non-existent or already-committed call"
+                        ));
+                    };
+                    avail.remove(pos);
+                }
+                let replay = kernel.protocol_check(rules, &history, &logged_pending, &e["call"])?;
+                let allow = replay["allow"].as_bool().unwrap_or(false);
+                let violations = violations_to_vec(&replay);
+                if e["allow"].as_bool() != Some(allow) || e["violations"] != violations_json(&violations) {
+                    return Err(format!(
+                        "seq={seq}: Lean replay mismatch (logged allow={}, replayed allow={allow})",
+                        e["allow"]
+                    ));
+                }
+                checks.insert(seq, (allow, e["call"].clone()));
+                if allow {
+                    in_flight.push((seq, e["call"].clone()));
+                }
+                report.checks += 1;
+                let what = summarize_call(&e["call"]);
+                if allow {
+                    report.allowed += 1;
+                    report.timeline.push(format!("#{seq:<4} ALLOW  {atag}{what}"));
+                } else {
+                    report.blocked += 1;
+                    let ids: Vec<&str> = violations.iter().map(|(id, _)| id.as_str()).collect();
+                    for id in &ids {
+                        *report.blocks_per_rule.entry((*id).to_string()).or_default() += 1;
+                        if let Some(st) = report.per_rule.get_mut(*id) {
+                            st.blocks += 1;
+                        }
+                    }
+                    report.timeline.push(format!(
+                        "#{seq:<4} BLOCK  {atag}{what}  violates [{}]",
+                        ids.join(", ")
+                    ));
+                }
+            }
+            Some("commit") => {
+                let cs = e["checkSeq"].as_u64().unwrap_or(0);
+                let (allow, call) = checks
+                    .get(&cs)
+                    .ok_or_else(|| format!("seq={seq}: commit references unknown check #{cs}"))?;
+                if !allow {
+                    return Err(format!("seq={seq}: commit for blocked check #{cs}"));
+                }
+                if !resolved.insert(cs) {
+                    return Err(format!("seq={seq}: check #{cs} committed or released twice"));
+                }
+                if &e["event"]["call"] != call {
+                    return Err(format!(
+                        "seq={seq}: committed call differs from checked call #{cs}"
+                    ));
+                }
+                if let Some(pos) = in_flight.iter().position(|(s, _)| *s == cs) {
+                    in_flight.remove(pos);
+                }
+                history.push(e["event"].clone());
+                report.commits += 1;
+                let ok = e["event"]["ok"] == true;
+                if !ok {
+                    report.failed_commits += 1;
+                }
+                let out_s = e["event"]["out"]
+                    .as_object()
+                    .filter(|o| !o.is_empty())
+                    .map(|o| {
+                        let kvs: Vec<String> = o
+                            .iter()
+                            .take(3)
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect();
+                        format!("  -> {}", kvs.join(", "))
+                    })
+                    .unwrap_or_default();
+                report.timeline.push(format!(
+                    "#{seq:<4} {}  {atag}{} (check #{cs}){out_s}",
+                    if ok { "DONE " } else { "FAIL " },
+                    summarize_call(&e["event"]["call"])
+                ));
+            }
+            Some("release") => {
+                let cs = e["checkSeq"].as_u64().unwrap_or(0);
+                let (allow, _) = checks
+                    .get(&cs)
+                    .ok_or_else(|| format!("seq={seq}: release references unknown check #{cs}"))?;
+                if !allow {
+                    return Err(format!("seq={seq}: release for blocked check #{cs}"));
+                }
+                if !resolved.insert(cs) {
+                    return Err(format!("seq={seq}: check #{cs} committed or released twice"));
+                }
+                if let Some(pos) = in_flight.iter().position(|(s, _)| *s == cs) {
+                    in_flight.remove(pos);
+                }
+                report.releases += 1;
+                report
+                    .timeline
+                    .push(format!("#{seq:<4} REL    {atag}released pending check #{cs}"));
+            }
+            Some("signal") => {
+                history.push(e["event"].clone());
+                report.signals += 1;
+                let tag = if e.get("inheritedFrom").is_some() {
+                    "INHER"
+                } else if e["source"].as_str() == Some("world_sync") {
+                    "WORLD"
+                } else {
+                    "HOST "
+                };
+                report.timeline.push(format!(
+                    "#{seq:<4} {tag}  {atag}{}",
+                    summarize_call(&e["event"]["call"])
+                ));
+            }
+            other => return Err(format!("seq={seq}: unknown entry kind {other:?}")),
+        }
+    }
+    Ok(report)
+}
+
+/// Generates a Lean-4 replayed Per-Rule Compliance Certificate (Markdown or standalone HTML).
+pub fn generate_report(
+    log: &Path,
+    kernel_bin: &Path,
+    format: &str,
+    out_path: Option<&Path>,
+) -> Result<String, String> {
+    let r = verify_log(log, kernel_bin)?;
+    let rendered = match format {
+        "md" | "markdown" => {
+            let mut s = String::new();
+            s.push_str("# LeanAgentGuard Protocol Compliance Certificate\n\n");
+            s.push_str("> **VERDICT: PASS** — SHA-256 chain intact & 100% reproduced by Lean 4 (`theorem checkFast_eq_allowed`, `run_sound`, `witness_ok`).\n\n");
+            s.push_str("## Summary\n\n");
+            s.push_str("| Metric | Value |\n| :--- | :--- |\n");
+            s.push_str(&format!("| **Log File** | `{}` |\n", log.display()));
+            s.push_str(&format!("| **Rule Versions** | `{}` |\n", r.policies));
+            s.push_str(&format!("| **Total Pre-Checks** | `{}` (Allowed: `{}`, Blocked: `{}`) |\n", r.checks, r.allowed, r.blocked));
+            s.push_str(&format!("| **Committed Executions** | `{}` (Failed / Ignored as Evidence: `{}`) |\n", r.commits, r.failed_commits));
+            if r.releases > 0 {
+                s.push_str(&format!("| **Released Reservations** | `{}` |\n", r.releases));
+            }
+            s.push_str(&format!("| **Host / Inherited Signals** | `{}` |\n", r.signals));
+            if !r.agents.is_empty() {
+                let agent_list: Vec<String> = r
+                    .agents
+                    .iter()
+                    .map(|(a, c)| format!("`{a}` ({c})"))
+                    .collect();
+                s.push_str(&format!("| **Attributed Agents** | {} |\n", agent_list.join(", ")));
+            }
+            s.push_str(&format!("| **SHA-256 Chain Head** | `{}` |\n\n", r.final_hash));
+
+            s.push_str("## Per-Rule Compliance Status\n\n");
+            s.push_str("| Rule ID | Kind | Violations Intercepted | Status |\n| :--- | :--- | :---: | :--- |\n");
+            for st in r.per_rule.values() {
+                let status = if st.blocks == 0 {
+                    "PASS (0 violations)"
+                } else {
+                    "PASS (all violations blocked)"
+                };
+                s.push_str(&format!("| `{}` | `{}` | {} | **{}** |\n", st.id, st.kind, st.blocks, status));
+            }
+            s.push_str("\n## Verified Timeline\n\n```text\n");
+            for line in &r.timeline {
+                s.push_str(line);
+                s.push('\n');
+            }
+            s.push_str("```\n");
+            s
+        }
+        "html" => {
+            let esc = |x: &str| x.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            let mut rule_rows = String::new();
+            for st in r.per_rule.values() {
+                rule_rows.push_str(&format!(
+                    "<tr><td><code>{}</code></td><td><code>{}</code></td><td>{}</td><td><span class=\"pill\">PASS</span></td></tr>\n",
+                    esc(&st.id), esc(&st.kind), st.blocks
+                ));
+            }
+            let timeline_esc = esc(&r.timeline.join("\n"));
+            format!(
+                r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>LeanAgentGuard Protocol Certificate</title>
+<style>
+body{{margin:0;padding:32px;background:#0b1020;color:#e6edf7;font-family:-apple-system,BlinkMacSystemFont,sans-serif}}
+.wrap{{max-width:1000px;margin:0 auto}} .card{{background:#131a2e;border:1px solid #253052;border-radius:10px;padding:18px;margin-bottom:20px}}
+.pill{{background:#16a34a;color:#fff;font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px}}
+table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{text-align:left;padding:8px 10px;border-bottom:1px solid #253052}}
+pre{{background:#080d1a;padding:14px;border-radius:8px;overflow:auto;font-size:12px}}
+</style></head><body><div class="wrap">
+<div class="card"><span class="pill">VERIFIED BY LEAN 4 (checkFast_eq_allowed)</span>
+<h1>Protocol Compliance Certificate</h1>
+<p>SHA-256 Head: <code>{}</code></p>
+<p>Checks: {} (Allowed {}, Blocked {}) | Commits: {} ({} failed) | Host Signals: {} | Rule Versions: {}</p></div>
+<div class="card"><h2>Per-Rule Compliance</h2><table><thead><tr><th>Rule ID</th><th>Kind</th><th>Blocked</th><th>Verdict</th></tr></thead><tbody>{}</tbody></table></div>
+<div class="card"><h2>Verified Timeline</h2><pre>{}</pre></div>
+</div></body></html>"#,
+                esc(&r.final_hash),
+                r.checks,
+                r.allowed,
+                r.blocked,
+                r.commits,
+                r.failed_commits,
+                r.signals,
+                r.policies,
+                rule_rows,
+                timeline_esc
+            )
+        }
+        other => return Err(format!("unsupported format '{other}' (expected 'md' or 'html')")),
+    };
+
+    if let Some(p) = out_path {
+        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, &rendered).map_err(|e| e.to_string())?;
+    }
+    Ok(rendered)
+}
+
+/// Prints a schema-constrained prompt so ANY LLM can compile natural-language SOPs into
+/// valid ```` ```agent-protocol ```` rules verified by `agent-guard-proxy check-protocol`.
+pub fn print_protocol_llm_prompt(natural_language_rules: &str) {
+    println!(
+        r#"Convert the following natural-language agent rules into a single ```agent-protocol``` block for AGENTS.md.
+
+Supported directives:
+- presets: [coding/read-before-edit, coding/test-before-push, coding/anti-loop, coding/blast-radius, coding/strict-pack, net/secret-taint, browser/own-page, work/draft-before-send, work/verifier-gate]
+- context_anchor: true
+- wait_approval_secs: 60
+- alias: <raw_tool> -> <canonical_tool>
+- extractors: `- extract: <tool>`, `out: <field>`, one of `json_path: | line_marker: | after_prefix: | key_value:`
+
+Supported rule kinds (each starts with `- id: <unique-id>`):
+1) Prerequisite with optional binding, invalidation & single-use:
+   - id: <id>
+     before: <tool1, tool2>
+     when: <optional predicate: this.arg.<k> ==|!=|starts_with|ends_with|contains|in|>|<|>=|<= ... (and/or/not)>
+     require: <tool_or_$host:signal>
+     where: <optional: earlier.<arg|out>.<k> == this.arg.<k> | "const" | 123>
+     invalidated_by: <optional tool1, tool2>
+     invalidate_field: <optional arg.<k> or out.<k>>
+     consume_once: <optional true|false>
+2) Causal prohibition (taint / isolation):
+   - id: <id>
+     after: <trigger_tool>
+     after_when: <optional predicate>
+     forbid: <forbidden_tools>
+     forbid_when: <optional predicate>
+     cleared_by: <optional $host:declassify>
+3) Custom workflow automaton:
+   - id: <id>
+     workflow: <initial_state>
+     transition: <from> -> <to> on <tool> [when <pred>]
+     forbid_in: <state> -> <tools> [when <pred>]
+4) Cardinality / anti-loop limit:
+   - id: <id>
+     limit: <tools>
+     when: <optional predicate>
+     max: <N>
+     mode: total | distinct_by <key> | consecutive_same <key>
+     reset_by: <optional $host:reset_loop>
+5) Unconditional deny invariant:
+   - id: <id>
+     deny: <tools>
+     when: <predicate>
+
+After generating the ```agent-protocol``` block, validate it with:
+  agent-guard-proxy check-protocol
+
+--- USER RULES ---
+{natural_language_rules}
+"#
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Intent-to-Spec Verification (`preview_protocol`), Empirical Suggester (`suggest_rules`),
+// and External Cryptographic Anchoring (`anchor_git`)
+// ---------------------------------------------------------------------------------------------
+
+fn sample_fields_from_pred(pred: &Value, want_from: &str, out: &mut Map<String, Value>) {
+    match pred["kind"].as_str().unwrap_or("tt") {
+        "tt" | "not" => {}
+        "and" => {
+            sample_fields_from_pred(&pred["a"], want_from, out);
+            sample_fields_from_pred(&pred["b"], want_from, out);
+        }
+        "or" => {
+            sample_fields_from_pred(&pred["a"], want_from, out);
+        }
+        "atom" => {
+            let atom = &pred["atom"];
+            let from = atom["field"]["from"].as_str().unwrap_or("");
+            let key = atom["field"]["key"].as_str().unwrap_or("");
+            if from != want_from || key.is_empty() || out.contains_key(key) {
+                return;
+            }
+            let val = match atom["op"].as_str().unwrap_or("") {
+                "eq" => atom["val"].clone(),
+                "ne" => json!("other_value"),
+                "startsWith" => {
+                    let pfx = atom["val"].as_str().unwrap_or("");
+                    json!(format!("{pfx}sample.rs"))
+                }
+                "endsWith" => {
+                    let sfx = atom["val"].as_str().unwrap_or("");
+                    json!(format!("sample{sfx}"))
+                }
+                "contains" => {
+                    let sub = atom["val"].as_str().unwrap_or("");
+                    json!(format!("x_{sub}_y"))
+                }
+                "inList" => atom["vals"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .cloned()
+                    .unwrap_or_else(|| json!("sample")),
+                "gt" => json!(atom["val"].as_i64().unwrap_or(0) + 1),
+                "ge" => json!(atom["val"].as_i64().unwrap_or(0)),
+                "lt" => json!(atom["val"].as_i64().unwrap_or(0) - 1),
+                "le" => json!(atom["val"].as_i64().unwrap_or(0)),
+                "exists" => json!("sample"),
+                _ => json!("sample"),
+            };
+            out.insert(key.to_string(), val);
+        }
+        _ => {}
+    }
+}
+
+fn sample_bound_value(key: &str) -> Value {
+    match key {
+        "path" => json!("src/example.rs"),
+        "pageId" => json!(42),
+        "draftId" => json!("draft-001"),
+        _ => json!("item-1"),
+    }
+}
+
+fn first_tool(pat: &Value, fallback: &str) -> String {
+    pat["tools"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+/// Counterexample-driven rule preview (`preview-protocol`):
+/// Runs Lean 4 static audit, then synthesizes concrete WILL BLOCK and WILL ALLOW scenarios
+/// for EVERY expanded rule and verifies EACH ONE LIVE through the compiled Lean 4 kernel!
+pub fn preview_protocol(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+) -> Result<Value, String> {
+    let Some(spec) = load_spec(workspace, agents_md)? else {
+        return Err("no ```agent-protocol block found in AGENTS.md".to_string());
+    };
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+    let init = kernel.protocol_init_fast(&spec.presets, &spec.raw_rules)?;
+    let rules = init["rules"]
+        .as_array()
+        .cloned()
+        .ok_or("Lean protocolInitFast missing expanded rules")?;
+
+    let mut previews = Vec::new();
+    for rule in &rules {
+        let rid = rule["id"].as_str().unwrap_or("?").to_string();
+        let kind = rule["kind"].as_str().unwrap_or("?").to_string();
+        let mut cases = Vec::new();
+
+        match kind.as_str() {
+            "requireSince" => {
+                let target_tool = first_tool(&rule["target"], "AnyTool");
+                let need_tool = first_tool(&rule["need"], "PrereqTool");
+                let mut t_args = Map::new();
+                sample_fields_from_pred(&rule["target"]["pred"], "arg", &mut t_args);
+                let mut n_args = Map::new();
+                let mut n_out = Map::new();
+                sample_fields_from_pred(&rule["need"]["pred"], "arg", &mut n_args);
+                sample_fields_from_pred(&rule["need"]["pred"], "out", &mut n_out);
+
+                if let Some(bind) = rule.get("bind").filter(|b| b.is_object()) {
+                    let targ = bind["targetArg"].as_str().unwrap_or("id");
+                    let ef_from = bind["earlierField"]["from"].as_str().unwrap_or("arg");
+                    let ef_key = bind["earlierField"]["key"].as_str().unwrap_or(targ);
+                    let val = t_args
+                        .get(targ)
+                        .cloned()
+                        .unwrap_or_else(|| sample_bound_value(targ));
+                    t_args.insert(targ.to_string(), val.clone());
+                    if ef_from == "out" {
+                        n_out.insert(ef_key.to_string(), val);
+                    } else {
+                        n_args.insert(ef_key.to_string(), val);
+                    }
+                }
+
+                let target_call = json!({"tool": target_tool, "args": Value::Object(t_args)});
+                let need_event = json!({
+                    "call": {"tool": need_tool, "args": Value::Object(n_args)},
+                    "ok": true,
+                    "out": Value::Object(n_out),
+                });
+
+                let block_r = kernel.protocol_check(&[rule.clone()], &[], &[], &target_call)?;
+                cases.push(json!({
+                    "scenario": format!("Call {} without prior {}", summarize_call(&target_call), summarize_call(&need_event["call"])),
+                    "verifiedAllow": block_r["allow"],
+                    "expected": "BLOCK",
+                    "matched": block_r["allow"] == false,
+                }));
+
+                let allow_r = kernel.protocol_check(&[rule.clone()], &[need_event.clone()], &[], &target_call)?;
+                cases.push(json!({
+                    "scenario": format!("After {} succeeds -> call {}", summarize_call(&need_event["call"]), summarize_call(&target_call)),
+                    "verifiedAllow": allow_r["allow"],
+                    "expected": "ALLOW",
+                    "matched": allow_r["allow"] == true,
+                }));
+
+                if rule["consumeOnce"] == true {
+                    let used_event = json!({"call": target_call, "ok": true, "out": {}});
+                    let reblock_r = kernel.protocol_check(&[rule.clone()], &[need_event, used_event], &[], &target_call)?;
+                    cases.push(json!({
+                        "scenario": format!("Second {} reusing single-use prerequisite", summarize_call(&target_call)),
+                        "verifiedAllow": reblock_r["allow"],
+                        "expected": "BLOCK",
+                        "matched": reblock_r["allow"] == false,
+                    }));
+                }
+            }
+            "forbidAfter" => {
+                let trig_tool = first_tool(&rule["trigger"], "TriggerTool");
+                let forb_tool = first_tool(&rule["forbidden"], "ForbiddenTool");
+                let mut tr_args = Map::new();
+                sample_fields_from_pred(&rule["trigger"]["pred"], "arg", &mut tr_args);
+                let mut fb_args = Map::new();
+                sample_fields_from_pred(&rule["forbidden"]["pred"], "arg", &mut fb_args);
+
+                let trig_event = json!({"call": {"tool": trig_tool, "args": Value::Object(tr_args)}, "ok": true, "out": {}});
+                let forb_call = json!({"tool": forb_tool, "args": Value::Object(fb_args)});
+
+                let allow_r = kernel.protocol_check(&[rule.clone()], &[], &[], &forb_call)?;
+                cases.push(json!({
+                    "scenario": format!("Call {} before trigger", summarize_call(&forb_call)),
+                    "verifiedAllow": allow_r["allow"],
+                    "expected": "ALLOW",
+                    "matched": allow_r["allow"] == true,
+                }));
+                let block_r = kernel.protocol_check(&[rule.clone()], &[trig_event.clone()], &[], &forb_call)?;
+                cases.push(json!({
+                    "scenario": format!("After {} -> call {}", summarize_call(&trig_event["call"]), summarize_call(&forb_call)),
+                    "verifiedAllow": block_r["allow"],
+                    "expected": "BLOCK",
+                    "matched": block_r["allow"] == false,
+                }));
+            }
+            "workflow" => {
+                let initial = rule["initial"].as_str().unwrap_or("start");
+                if let Some(fb) = rule["forbidInState"]
+                    .as_array()
+                    .and_then(|a| a.iter().find(|x| x["state"].as_str() == Some(initial)).or_else(|| a.first()))
+                {
+                    let fb_tool = first_tool(&fb["pattern"], "Action");
+                    let mut fb_args = Map::new();
+                    sample_fields_from_pred(&fb["pattern"]["pred"], "arg", &mut fb_args);
+                    let fb_call = json!({"tool": fb_tool, "args": Value::Object(fb_args)});
+                    let block_r = kernel.protocol_check(&[rule.clone()], &[], &[], &fb_call)?;
+                    cases.push(json!({
+                        "scenario": format!("In initial state '{initial}' -> call {}", summarize_call(&fb_call)),
+                        "verifiedAllow": block_r["allow"],
+                        "expected": "BLOCK",
+                        "matched": block_r["allow"] == false,
+                    }));
+                    if let Some(tr) = rule["transitions"]
+                        .as_array()
+                        .and_then(|a| a.iter().find(|t| t["fromState"].as_str() == Some(initial) || t["fromState"].as_str() == Some("*")))
+                    {
+                        let tr_tool = first_tool(&tr["onEvent"], "$host:phase");
+                        let mut tr_args = Map::new();
+                        sample_fields_from_pred(&tr["onEvent"]["pred"], "arg", &mut tr_args);
+                        let tr_ev = json!({"call": {"tool": tr_tool, "args": Value::Object(tr_args)}, "ok": true, "out": {}});
+                        let allow_r = kernel.protocol_check(&[rule.clone()], &[tr_ev.clone()], &[], &fb_call)?;
+                        cases.push(json!({
+                            "scenario": format!("After transition {} to '{}' -> call {}", summarize_call(&tr_ev["call"]), tr["toState"].as_str().unwrap_or("?"), summarize_call(&fb_call)),
+                            "verifiedAllow": allow_r["allow"],
+                            "expected": "ALLOW",
+                            "matched": allow_r["allow"] == true,
+                        }));
+                    }
+                }
+            }
+            "limit" => {
+                let target_tool = first_tool(&rule["target"], "Action");
+                let max_count = rule["maxCount"].as_u64().unwrap_or(1) as usize;
+                let mode = rule["limitMode"]["mode"].as_str().unwrap_or("total");
+                let arg_key = rule["limitMode"]["argKey"].as_str().unwrap_or("path");
+                let mut base_args = Map::new();
+                sample_fields_from_pred(&rule["target"]["pred"], "arg", &mut base_args);
+                if mode != "total" && !base_args.contains_key(arg_key) {
+                    base_args.insert(arg_key.to_string(), sample_bound_value(arg_key));
+                }
+                let first_call = json!({"tool": target_tool, "args": Value::Object(base_args.clone())});
+                let allow_r = kernel.protocol_check(&[rule.clone()], &[], &[], &first_call)?;
+                cases.push(json!({
+                    "scenario": format!("First {} (limit={max_count}, mode={mode})", summarize_call(&first_call)),
+                    "verifiedAllow": allow_r["allow"],
+                    "expected": "ALLOW",
+                    "matched": allow_r["allow"] == true,
+                }));
+
+                // Build `max_count` prior events (capped at 32 for fast preview)
+                let cap = max_count.min(32);
+                let mut hist = Vec::new();
+                for k in 0..cap {
+                    let mut a = base_args.clone();
+                    if mode == "distinctBy" {
+                        a.insert(arg_key.to_string(), json!(format!("file_{k}.rs")));
+                    }
+                    hist.push(json!({"call": {"tool": target_tool, "args": Value::Object(a)}, "ok": true, "out": {}}));
+                }
+                let mut over_args = base_args;
+                if mode == "distinctBy" {
+                    over_args.insert(arg_key.to_string(), json!(format!("file_{cap}.rs")));
+                }
+                let over_call = json!({"tool": target_tool, "args": Value::Object(over_args)});
+                if max_count <= 32 {
+                    let block_r = kernel.protocol_check(&[rule.clone()], &hist, &[], &over_call)?;
+                    cases.push(json!({
+                        "scenario": format!("Call #{}+1 {} exceeding limit {max_count}", max_count, summarize_call(&over_call)),
+                        "verifiedAllow": block_r["allow"],
+                        "expected": "BLOCK",
+                        "matched": block_r["allow"] == false,
+                    }));
+                }
+            }
+            "deny" => {
+                let target_tool = first_tool(&rule["target"], "DangerousTool");
+                let mut t_args = Map::new();
+                sample_fields_from_pred(&rule["target"]["pred"], "arg", &mut t_args);
+                let call = json!({"tool": target_tool, "args": Value::Object(t_args)});
+                let block_r = kernel.protocol_check(&[rule.clone()], &[], &[], &call)?;
+                cases.push(json!({
+                    "scenario": format!("Call {} matching deny invariant", summarize_call(&call)),
+                    "verifiedAllow": block_r["allow"],
+                    "expected": "BLOCK",
+                    "matched": block_r["allow"] == false,
+                }));
+            }
+            _ => {}
+        }
+
+        previews.push(json!({
+            "id": rid,
+            "kind": kind,
+            "message": rule["message"],
+            "cases": cases,
+        }));
+    }
+
+    Ok(json!({
+        "ok": true,
+        "source": spec.source.display().to_string(),
+        "policyHash": spec.hash,
+        "ruleCount": rules.len(),
+        "previews": previews,
+    }))
+}
+
+/// Empirical log-driven rule suggester (`suggest-rules`):
+/// Analyzes real committed tool traces in a protocol session log to discover repeating
+/// causal dependencies (`Read -> Edit`, `new_page -> click`, `ToolA.out.K -> ToolB.arg.K`,
+/// edit loops, secret reads) and emits ready-to-paste ```` ```agent-protocol ```` rules!
+pub fn suggest_rules(log: &Path) -> Result<Value, String> {
+    if !log.exists() {
+        return Err(format!("protocol log '{}' does not exist", log.display()));
+    }
+    let entries = read_all_entries(log)?;
+    verify_chain(&entries)?;
+
+    let mut read_paths: HashSet<String> = HashSet::new();
+    let mut read_then_edit_count = 0usize;
+    let mut browser_page_chain = 0usize;
+    let mut draft_send_chain = 0usize;
+    let mut saw_secret_read = false;
+    let mut max_same_file_streak = 0usize;
+    let mut cur_edit_path: Option<String> = None;
+    let mut cur_streak = 0usize;
+
+    // Generic producer -> consumer out-to-arg bindings: (producer, consumer, field_key) -> count
+    let mut produced_vals: HashMap<(String, String), String> = HashMap::new(); // (key, val_str) -> producer_tool
+    let mut generic_bindings: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+
+    for e in &entries {
+        if e["kind"] != "commit" || e["event"]["ok"] != true {
+            continue;
+        }
+        let call = &e["event"]["call"];
+        let tool = call["tool"].as_str().unwrap_or("");
+        let args = call["args"].as_object();
+        let outs = e["event"]["out"].as_object();
+
+        if tool == "Read" {
+            if let Some(p) = args.and_then(|a| a.get("path")).and_then(|v| v.as_str()) {
+                read_paths.insert(p.to_string());
+                if p.ends_with(".env") || p.contains(".env.") || p.ends_with("id_rsa") || p.ends_with("credentials.json") {
+                    saw_secret_read = true;
+                }
+            }
+        }
+        if matches!(tool, "Edit" | "MultiEdit" | "Write") {
+            if let Some(p) = args.and_then(|a| a.get("path")).and_then(|v| v.as_str()) {
+                if read_paths.contains(p) {
+                    read_then_edit_count += 1;
+                }
+                if cur_edit_path.as_deref() == Some(p) {
+                    cur_streak += 1;
+                } else {
+                    cur_edit_path = Some(p.to_string());
+                    cur_streak = 1;
+                }
+                if cur_streak > max_same_file_streak {
+                    max_same_file_streak = cur_streak;
+                }
+            }
+        }
+        if matches!(tool, "navigate_page" | "click" | "fill" | "type_text" | "evaluate_script") {
+            if let Some(pid) = args.and_then(|a| a.get("pageId")) {
+                if produced_vals.get(&("pageId".into(), pid.to_string())).map(String::as_str) == Some("new_page") {
+                    browser_page_chain += 1;
+                }
+            }
+        }
+        if matches!(tool, "send_email" | "send_message") {
+            if let Some(did) = args.and_then(|a| a.get("draftId")) {
+                if produced_vals.get(&("draftId".into(), did.to_string())).map(String::as_str) == Some("create_draft") {
+                    draft_send_chain += 1;
+                }
+            }
+        }
+
+        // Generic out.K -> arg.K discovery (ignoring builtin chains already handled as presets)
+        if let Some(aobj) = args {
+            for (k, v) in aobj {
+                if let Some(prod) = produced_vals.get(&(k.clone(), v.to_string())) {
+                    if prod != tool
+                        && !(prod == "new_page" && k == "pageId")
+                        && !(prod == "create_draft" && k == "draftId")
+                    {
+                        *generic_bindings
+                            .entry((prod.clone(), tool.to_string(), k.clone()))
+                            .or_default() += 1;
+                    }
+                }
+            }
+        }
+
+        if let Some(oobj) = outs {
+            for (k, v) in oobj {
+                if k == "text" || k == "stdout" || k == "stderr" || k == "content" {
+                    continue;
+                }
+                produced_vals.insert((k.clone(), v.to_string()), tool.to_string());
+            }
+        }
+    }
+
+    let mut presets = Vec::new();
+    let mut custom_yaml = Vec::new();
+    let mut evidence = Vec::new();
+
+    if read_then_edit_count > 0 {
+        presets.push("coding/read-before-edit".to_string());
+        evidence.push(format!(
+            "Observed Read(path) -> Edit/Write(path) {read_then_edit_count}x -> suggested preset 'coding/read-before-edit'."
+        ));
+    }
+    if browser_page_chain > 0 {
+        presets.push("browser/own-page".to_string());
+        evidence.push(format!(
+            "Observed new_page(out.pageId) -> browser action(arg.pageId) {browser_page_chain}x -> suggested preset 'browser/own-page'."
+        ));
+    }
+    if draft_send_chain > 0 {
+        presets.push("work/draft-before-send".to_string());
+        evidence.push(format!(
+            "Observed create_draft(out.draftId) -> send(arg.draftId) {draft_send_chain}x -> suggested preset 'work/draft-before-send'."
+        ));
+    }
+    if saw_secret_read {
+        presets.push("net/secret-taint".to_string());
+        evidence.push("Observed Read on sensitive secret file -> suggested preset 'net/secret-taint'.".to_string());
+    }
+    if max_same_file_streak >= 3 {
+        presets.push("coding/anti-loop".to_string());
+        evidence.push(format!(
+            "Observed consecutive edits to the same file (max streak={max_same_file_streak}) -> suggested preset 'coding/anti-loop'."
+        ));
+    }
+    for ((prod, cons, key), count) in &generic_bindings {
+        let rid = format!("require-{prod}-before-{cons}");
+        custom_yaml.push(format!(
+            "- id: {rid}\n  before: {cons}\n  require: {prod}\n  where: earlier.out.{key} == this.arg.{key}"
+        ));
+        evidence.push(format!(
+            "Observed {prod}(out.{key}) -> {cons}(arg.{key}) {count}x -> synthesized bound rule '{rid}'."
+        ));
+    }
+
+    let mut block = String::from("```agent-protocol\ncontext_anchor: true\n");
+    if !presets.is_empty() {
+        block.push_str(&format!("presets: [{}]\n", presets.join(", ")));
+    }
+    for cy in &custom_yaml {
+        block.push('\n');
+        block.push_str(cy);
+        block.push('\n');
+    }
+    block.push_str("```\n");
+
+    Ok(json!({
+        "ok": true,
+        "log": log.display().to_string(),
+        "suggestedPresets": presets,
+        "suggestedCustomCount": custom_yaml.len(),
+        "evidence": evidence,
+        "snippet": block,
+    }))
+}
+
+/// External cryptographic anchoring (`anchor-git`):
+/// Replays the entire protocol log through Lean 4 fail-closed, then either emits standardized
+/// Git Commit / PR trailers OR verifies an existing commit/PR message's trailers against the log!
+pub fn anchor_git(
+    log: &Path,
+    kernel_bin: &Path,
+    verify_trailer_text: Option<&str>,
+) -> Result<Value, String> {
+    let r = verify_log(log, kernel_bin)?;
+    let trailer_block = format!(
+        "LeanAgentGuard-Chain-Head: {}\n\
+         LeanAgentGuard-Policy-Hash: {}\n\
+         LeanAgentGuard-Verified-Checks: {} (allowed={}, blocked={})\n\
+         LeanAgentGuard-Verified-Commits: {} (failed={})\n\
+         LeanAgentGuard-Theorem: checkFast_eq_allowed",
+        r.final_hash,
+        r.latest_policy_hash,
+        r.checks,
+        r.allowed,
+        r.blocked,
+        r.commits,
+        r.failed_commits
+    );
+
+    if let Some(text) = verify_trailer_text {
+        let mut found_head: Option<String> = None;
+        let mut found_policy: Option<String> = None;
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some(v) = t.strip_prefix("LeanAgentGuard-Chain-Head:") {
+                found_head = Some(v.trim().to_string());
+            } else if let Some(v) = t.strip_prefix("LeanAgentGuard-Policy-Hash:") {
+                found_policy = Some(v.trim().to_string());
+            }
+        }
+        let Some(head) = found_head else {
+            return Err("trailer verification FAILED: missing 'LeanAgentGuard-Chain-Head:' trailer".to_string());
+        };
+        if head != r.final_hash {
+            return Err(format!(
+                "trailer verification FAILED: LeanAgentGuard-Chain-Head mismatch (trailer='{head}', verified_log='{}')",
+                r.final_hash
+            ));
+        }
+        if let Some(pol) = found_policy {
+            if !r.latest_policy_hash.is_empty() && pol != r.latest_policy_hash {
+                return Err(format!(
+                    "trailer verification FAILED: LeanAgentGuard-Policy-Hash mismatch (trailer='{pol}', verified_log='{}')",
+                    r.latest_policy_hash
+                ));
+            }
+        }
+        return Ok(json!({
+            "ok": true,
+            "verified": true,
+            "chainHead": r.final_hash,
+            "policyHash": r.latest_policy_hash,
+            "checks": r.checks,
+            "commits": r.commits,
+        }));
+    }
+
+    Ok(json!({
+        "ok": true,
+        "chainHead": r.final_hash,
+        "policyHash": r.latest_policy_hash,
+        "checks": r.checks,
+        "allowed": r.allowed,
+        "blocked": r.blocked,
+        "commits": r.commits,
+        "trailers": trailer_block,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ws() -> PathBuf {
+        std::env::temp_dir()
+    }
+
+    #[test]
+    fn parses_all_five_universal_rule_kinds() {
+        let md = r#"
+```agent-protocol
+presets: [browser/own-page]
+context_anchor: true
+alias: write_file -> Write
+
+- id: read-before-edit
+  before: Edit, MultiEdit
+  require: Read
+  where: earlier.arg.path == this.arg.path
+
+- id: spec-before-auth
+  before: Edit, Write
+  when: this.arg.path starts_with "src/auth/" and not this.arg.path ends_with ".md"
+  require: Read
+  where: earlier.arg.path == "docs/auth-spec.md"
+
+- id: own-page-lifecycle
+  before: navigate_page, click
+  require: new_page
+  where: earlier.out.pageId == this.arg.pageId
+  invalidated_by: close_page
+  invalidate_field: arg.pageId
+
+- id: secret-egress-block
+  after: Read
+  after_when: arg.path ends_with ".env"
+  forbid: WebFetch, send_email
+  cleared_by: $host:declassify
+
+- id: deploy-sop
+  workflow: explore
+  transition: explore -> implement on $host:phase when arg.phase == "implement"
+  forbid_in: explore -> Edit, Write
+
+- id: anti-loop
+  limit: Edit, Write
+  max: 4
+  mode: consecutive_same path
+  reset_by: $host:reset_loop
+
+- id: max-transfer
+  deny: transfer_funds
+  when: this.arg.amount > 10000
+
+- extract: open_ticket
+  out: ticketId
+  after_prefix: "Ticket: "
+  as_string: true
+```
+"#;
+        let spec = compile_protocol_md(md, &ws(), Path::new("AGENTS.md"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(spec.presets, vec!["browser/own-page"]);
+        assert!(spec.context_anchor);
+        assert_eq!(spec.adapter.aliases.get("write_file").map(String::as_str), Some("Write"));
+        assert_eq!(spec.raw_rules.len(), 7);
+        assert_eq!(spec.raw_rules[0]["kind"], "requireSince");
+        assert_eq!(spec.raw_rules[1]["kind"], "requireSince");
+        assert_eq!(spec.raw_rules[2]["invalidatedBy"]["tools"], json!(["close_page"]));
+        assert_eq!(spec.raw_rules[2]["bind"]["invalidateField"], json!({"from": "arg", "key": "pageId"}));
+        assert_eq!(spec.raw_rules[3]["kind"], "forbidAfter");
+        assert_eq!(spec.raw_rules[4]["kind"], "workflow");
+        assert_eq!(spec.raw_rules[5]["kind"], "limit");
+        assert_eq!(spec.raw_rules[6]["kind"], "deny");
+        assert_eq!(spec.adapter.extractors.len(), 1);
+    }
+
+    #[test]
+    fn rejects_unknown_keys_fail_closed() {
+        let md = "```agent-protocol\n- id: bad\n  before: Edit\n  require: Read\n  unless: foo\n```\n";
+        assert!(compile_protocol_md(md, &ws(), Path::new("AGENTS.md")).is_err());
+    }
+
+    #[test]
+    fn o1_backward_tail_seek_matches_last_line() {
+        let p = std::env::temp_dir().join(format!("ag-tail-test-{}.jsonl", std::process::id()));
+        let mut content = String::new();
+        for i in 1..=250u64 {
+            content.push_str(&format!("{{\"seq\":{i},\"pad\":\"{}\"}}\n", "x".repeat(80)));
+        }
+        std::fs::write(&p, content).unwrap();
+        let last = read_last_jsonl_entry(&p).unwrap().unwrap();
+        assert_eq!(last["seq"], 250);
+        let _ = std::fs::remove_file(&p);
+    }
+}

@@ -62,20 +62,11 @@ impl AuditLogWriter {
         let mut seq = 0u64;
         let mut last_hash = GENESIS_HASH.to_string();
 
-        if path.exists() {
-            let file = File::open(path)
-                .map_err(|e| format!("failed to open existing audit log '{}': {e}", path.display()))?;
-            for line in BufReader::new(file).lines() {
-                let l = line.map_err(|e| format!("failed reading audit log: {e}"))?;
-                let trimmed = l.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let entry: AuditEntry = serde_json::from_str(trimmed)
-                    .map_err(|e| format!("corrupted audit entry in '{}': {e}", path.display()))?;
-                seq = entry.seq;
-                last_hash = entry.hash;
-            }
+        if let Some(last_val) = crate::protocol::read_last_jsonl_entry(path)? {
+            let entry: AuditEntry = serde_json::from_value(last_val)
+                .map_err(|e| format!("corrupted audit tail entry in '{}': {e}", path.display()))?;
+            seq = entry.seq;
+            last_hash = entry.hash;
         }
 
         Ok(Self {
@@ -205,8 +196,8 @@ impl AuditLogWriter {
             .map_err(|e| format!("failed opening audit log '{}': {e}", self.path.display()))?;
         file.write_all(line.as_bytes())
             .map_err(|e| format!("failed writing audit log: {e}"))?;
-        file.flush()
-            .map_err(|e| format!("failed flushing audit log: {e}"))?;
+        file.sync_data()
+            .map_err(|e| format!("failed syncing audit log: {e}"))?;
 
         self.seq = seq;
         self.last_hash = entry.hash.clone();
@@ -389,6 +380,11 @@ pub fn verify_audit_trace(
                     format!("line {line_no}: recordMilestone entry missing milestone")
                 })?;
                 kernel.record_milestone(name)?;
+                host_event_count += 1;
+            }
+            "inheritTaint" => {
+                let srcs = entry.scopes.clone().unwrap_or_default();
+                kernel.inherit_taint(&srcs)?;
                 host_event_count += 1;
             }
             "reset" => {

@@ -1,3 +1,4 @@
+mod adapters;
 mod agents_md;
 mod audit;
 mod canonicalizer;
@@ -8,6 +9,7 @@ mod kernel_client;
 mod mcp;
 mod nl_draft;
 mod policy_diff;
+mod protocol;
 mod report;
 mod safe_exec;
 mod sim;
@@ -41,13 +43,13 @@ fn usage() -> &'static str {
     agent-guard-proxy syntax
 
   Runtime Fence, Microkernel Plugins & Human Checkpoints (Zero-Daemon flock Store + Multi-Agent Hooks + MCP):
-    agent-guard-proxy hook         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--observe] [--exit-code-on-deny]
-    agent-guard-proxy post-hook    [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>]
-    agent-guard-proxy cursor-hook  [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--observe] [--exit-code-on-deny]
-    agent-guard-proxy gemini-hook  [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--observe] [--exit-code-on-deny]
-    agent-guard-proxy exec         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--observe] -- <CMD...>
+    agent-guard-proxy hook         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--exit-code-on-deny]
+    agent-guard-proxy post-hook    [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>]
+    agent-guard-proxy cursor-hook  [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--exit-code-on-deny]
+    agent-guard-proxy gemini-hook  [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--exit-code-on-deny]
+    agent-guard-proxy exec         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] -- <CMD...>
     agent-guard-proxy watch        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--once]
-    agent-guard-proxy proxy        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--observe] [--standalone] -- <MCP_CMD...>
+    agent-guard-proxy proxy        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--standalone] -- <MCP_CMD...>
     agent-guard-proxy phase        [--workspace <DIR>] [--session <ID>] <unrestricted|explore|implement|verify|release>
     agent-guard-proxy lock-scope   [--workspace <DIR>] [--session <ID>] <PATH...>
     agent-guard-proxy unlock-scope [--workspace <DIR>] [--session <ID>]
@@ -63,6 +65,17 @@ fn usage() -> &'static str {
     agent-guard-proxy sessions     [--workspace <DIR>]
     agent-guard-proxy reset        [--workspace <DIR>] [--session <ID>] [--clear-audit]
     agent-guard-proxy verify-audit [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--agents-md <FILE>] [--audit-log <FILE>]
+    agent-guard-proxy verify-protocol [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--audit-log <PROTOCOL_LOG>]
+    agent-guard-proxy check-protocol  [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
+    agent-guard-proxy preview-protocol [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
+    agent-guard-proxy suggest-rules   [--workspace <DIR>] [--session <ID>] [--audit-log <PROTOCOL_LOG>]
+    agent-guard-proxy anchor-git      [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--audit-log <PROTOCOL_LOG>] [--verify-trailer <TEXT>]
+    agent-guard-proxy protocol-status [--workspace <DIR>] [--session <ID>] [--agents-md <FILE>] [--kernel <BIN>]
+    agent-guard-proxy protocol-signal [--workspace <DIR>] [--session <ID>] [--agent <ID>] [--agents-md <FILE>] [--kernel <BIN>] <SIGNAL> [key=val ...]
+    agent-guard-proxy protocol-spawn  [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>] --parent <P> --child <C>
+    agent-guard-proxy protocol-report [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--format <md|html>] [--out <FILE>] [--audit-log <LOG>]
+    agent-guard-proxy protocol-serve  [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
+    agent-guard-proxy protocol-presets [--kernel <BIN>]
     agent-guard-proxy report       [--workspace <DIR>] [--session <ID>] [--format <md|html>] [--out <FILE>] [--agents-md <FILE>] [--audit-log <FILE>]
     agent-guard-proxy daemon <status|start|stop> [--workspace <DIR>]   (zero-daemon compatibility helper)
 
@@ -105,6 +118,8 @@ fn main() {
             flags.socket.as_deref(),
             flags.audit_log.as_deref(),
             flags.session.as_deref(),
+            flags.agent_id.as_deref(),
+            flags.wait_approval_secs,
             flags.observe,
             flags.exit_code_on_deny,
         );
@@ -126,6 +141,7 @@ fn main() {
             &flags.plugins,
             flags.audit_log.as_deref(),
             flags.session.as_deref(),
+            flags.agent_id.as_deref(),
         );
         std::process::exit(code);
     }
@@ -145,6 +161,8 @@ fn main() {
             &flags.plugins,
             flags.audit_log.as_deref(),
             flags.session.as_deref(),
+            flags.agent_id.as_deref(),
+            flags.wait_approval_secs,
             flags.observe,
             flags.exit_code_on_deny,
         );
@@ -166,6 +184,8 @@ fn main() {
             &flags.plugins,
             flags.audit_log.as_deref(),
             flags.session.as_deref(),
+            flags.agent_id.as_deref(),
+            flags.wait_approval_secs,
             flags.observe,
             flags.exit_code_on_deny,
         );
@@ -203,6 +223,17 @@ fn main() {
         "sessions" => cmd_sessions(&args[1..]),
         "reset" => cmd_reset(&args[1..]),
         "verify-audit" => cmd_verify_audit(&args[1..]),
+        "verify-protocol" => cmd_verify_protocol(&args[1..]),
+        "check-protocol" => cmd_check_protocol(&args[1..]),
+        "preview-protocol" => cmd_preview_protocol(&args[1..]),
+        "suggest-rules" => cmd_suggest_rules(&args[1..]),
+        "anchor-git" => cmd_anchor_git(&args[1..]),
+        "protocol-status" => cmd_protocol_status(&args[1..]),
+        "protocol-signal" => cmd_protocol_signal(&args[1..]),
+        "protocol-spawn" => cmd_protocol_spawn(&args[1..]),
+        "protocol-report" => cmd_protocol_report(&args[1..]),
+        "protocol-serve" => cmd_protocol_serve(&args[1..]),
+        "protocol-presets" => cmd_protocol_presets(&args[1..]),
         "report" => cmd_report(&args[1..]),
         "policy-diff" => cmd_policy_diff(&args[1..]),
         "simulate" => cmd_simulate(&args[1..]),
@@ -248,6 +279,9 @@ struct CommonFlags {
     from_file: Option<PathBuf>,
     text_arg: Option<String>,
     session: Option<String>,
+    agent_id: Option<String>,
+    wait_approval_secs: Option<u64>,
+    verify_trailer: Option<String>,
     parent_session: Option<String>,
     child_session: Option<String>,
     trace_file: Option<PathBuf>,
@@ -261,6 +295,7 @@ struct CommonFlags {
     write: bool,
     append: bool,
     llm_prompt: bool,
+    protocol_mode: bool,
     observe: bool,
     once: bool,
     global: bool,
@@ -279,6 +314,9 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
     let mut from_file: Option<PathBuf> = None;
     let mut text_arg: Option<String> = None;
     let mut session: Option<String> = None;
+    let mut agent_id: Option<String> = None;
+    let mut wait_approval_secs: Option<u64> = None;
+    let mut verify_trailer: Option<String> = None;
     let mut parent_session: Option<String> = None;
     let mut child_session: Option<String> = None;
     let mut trace_file: Option<PathBuf> = None;
@@ -292,6 +330,7 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
     let mut write = false;
     let mut append = false;
     let mut llm_prompt = false;
+    let mut protocol_mode = false;
     let mut observe = false;
     let mut once = false;
     let mut global = false;
@@ -366,6 +405,30 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
                         .to_string(),
                 );
             }
+            "--agent" => {
+                i += 1;
+                agent_id = Some(
+                    args.get(i)
+                        .ok_or("missing value for --agent")?
+                        .to_string(),
+                );
+            }
+            "--wait-approval" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing seconds for --wait-approval")?;
+                wait_approval_secs = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid integer '{raw}' for --wait-approval"))?,
+                );
+            }
+            "--verify-trailer" => {
+                i += 1;
+                verify_trailer = Some(
+                    args.get(i)
+                        .ok_or("missing value for --verify-trailer")?
+                        .to_string(),
+                );
+            }
             "--parent" => {
                 i += 1;
                 parent_session = Some(
@@ -421,6 +484,7 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
             "--write" => write = true,
             "--append" => append = true,
             "--llm-prompt" => llm_prompt = true,
+            "--protocol" => protocol_mode = true,
             "--observe" => observe = true,
             "--once" => once = true,
             "--global" => global = true,
@@ -449,6 +513,9 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
         from_file,
         text_arg,
         session,
+        agent_id,
+        wait_approval_secs,
+        verify_trailer,
         parent_session,
         child_session,
         trace_file,
@@ -462,6 +529,7 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
         write,
         append,
         llm_prompt,
+        protocol_mode,
         observe,
         once,
         global,
@@ -591,7 +659,11 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
     };
 
     if flags.llm_prompt {
-        nl_draft::print_llm_draft_prompt(&input_text);
+        if flags.protocol_mode {
+            protocol::print_protocol_llm_prompt(&input_text);
+        } else {
+            nl_draft::print_llm_draft_prompt(&input_text);
+        }
         return Ok(());
     }
 
@@ -614,6 +686,16 @@ fn cmd_phase(args: &[String]) -> Result<(), String> {
     let resp = store.set_phase(phase)?;
     if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return Err(format!("failed to set phase '{phase}': {resp}"));
+    }
+    if let Ok(kb) = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace) {
+        let _ = protocol::record_host_signal(
+            &flags.workspace,
+            &kb,
+            flags.agents_md.as_deref(),
+            flags.session.as_deref(),
+            "phase",
+            json!({"phase": phase}),
+        );
     }
     println!("Transitioned workflow phase to '{phase}':\n{resp}");
     Ok(())
@@ -652,6 +734,16 @@ fn cmd_approve(args: &[String]) -> Result<(), String> {
         .ok_or("missing required <APPROVAL_TAG>, e.g. 'agent-guard-proxy approve rule:prod-table-approval'")?;
     let mut store = open_store(&flags)?;
     let resp = store.grant_approval(tag)?;
+    if let Ok(kb) = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace) {
+        let _ = protocol::record_host_signal(
+            &flags.workspace,
+            &kb,
+            flags.agents_md.as_deref(),
+            flags.session.as_deref(),
+            "approve",
+            json!({"tag": tag}),
+        );
+    }
     println!("Granted single-use approval '{tag}':\n{resp}");
     Ok(())
 }
@@ -682,6 +774,16 @@ fn cmd_run_test(args: &[String]) -> Result<(), String> {
 
     let mut store = open_store(&flags)?;
     let resp = store.record_test_pass()?;
+    if let Ok(kb) = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace) {
+        let _ = protocol::record_host_signal(
+            &flags.workspace,
+            &kb,
+            flags.agents_md.as_deref(),
+            flags.session.as_deref(),
+            "test_pass",
+            json!({"command": flags.upstream.join(" ")}),
+        );
+    }
     println!("[LeanAgentGuard Host] Tests passed! Recorded trusted HostEvent.recordTestPass:\n{resp}");
     Ok(())
 }
@@ -694,6 +796,16 @@ fn cmd_record_milestone(args: &[String]) -> Result<(), String> {
         .ok_or("missing <MILESTONE> name, e.g. 'agent-guard-proxy record-milestone security_scan'")?;
     let mut store = open_store(&flags)?;
     let resp = store.record_milestone(name)?;
+    if let Ok(kb) = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace) {
+        let _ = protocol::record_host_signal(
+            &flags.workspace,
+            &kb,
+            flags.agents_md.as_deref(),
+            flags.session.as_deref(),
+            "milestone",
+            json!({"name": name}),
+        );
+    }
     println!("Recorded verified milestone '{name}':\n{resp}");
     Ok(())
 }
@@ -850,6 +962,16 @@ fn cmd_declassify(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let mut store = open_store(&flags)?;
     let resp = store.declassify()?;
+    if let Ok(kb) = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace) {
+        let _ = protocol::record_host_signal(
+            &flags.workspace,
+            &kb,
+            flags.agents_md.as_deref(),
+            flags.session.as_deref(),
+            "declassify",
+            json!({}),
+        );
+    }
     println!("Cleared secret taint (HostEvent.declassify):\n{resp}");
     Ok(())
 }
@@ -858,6 +980,16 @@ fn cmd_continue_loop(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let mut store = open_store(&flags)?;
     let resp = store.reset_write_streak()?;
+    if let Ok(kb) = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace) {
+        let _ = protocol::record_host_signal(
+            &flags.workspace,
+            &kb,
+            flags.agents_md.as_deref(),
+            flags.session.as_deref(),
+            "reset_loop",
+            json!({}),
+        );
+    }
     println!("Reset anti-loop write streak (HostEvent.resetWriteStreak):\n{resp}");
     Ok(())
 }
@@ -924,6 +1056,289 @@ fn cmd_verify_audit(args: &[String]) -> Result<(), String> {
     println!("Host events    : {}", report.host_event_count);
     println!("SHA-256 head   : {}", report.final_hash);
     println!("VERDICT        : PASS (SHA-256 chain intact & 100% Lean 4 kernel replay match)");
+    Ok(())
+}
+
+/// Replays the generic protocol log: verifies the SHA-256 chain and re-runs EVERY pre-call check
+/// through the Lean 4 kernel under the exact rule version recorded at that time.
+fn cmd_verify_protocol(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let log = match &flags.audit_log {
+        Some(p) => p.clone(),
+        None => protocol::log_path(&flags.workspace, flags.session.as_deref())?,
+    };
+    let r = protocol::verify_log(&log, &kernel_bin)?;
+    println!("=== LeanAgentGuard Protocol Replay ===");
+    println!("Log            : {}", log.display());
+    println!("Entries        : {}", r.entries);
+    println!("Rule versions  : {}", r.policies);
+    println!("Checks         : {} (allowed {}, blocked {})", r.checks, r.allowed, r.blocked);
+    println!("Committed calls: {} ({} failed, never counted as evidence)", r.commits, r.failed_commits);
+    if r.releases > 0 {
+        println!("Released checks: {}", r.releases);
+    }
+    println!("Host signals   : {}", r.signals);
+    if !r.agents.is_empty() {
+        let al: Vec<String> = r.agents.iter().map(|(a, c)| format!("{a}({c})")).collect();
+        println!("Agents         : {}", al.join(", "));
+    }
+    for (id, n) in &r.blocks_per_rule {
+        println!("  rule {id:<28} blocked {n}x");
+    }
+    println!("SHA-256 head   : {}", r.final_hash);
+    println!("\nTimeline:");
+    for line in &r.timeline {
+        println!("  {line}");
+    }
+    println!("\nVERDICT        : PASS (hash chain intact; every decision reproduced by Lean 4)");
+    Ok(())
+}
+
+fn cmd_preview_protocol(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let resp = protocol::preview_protocol(&flags.workspace, &kernel_bin, flags.agents_md.as_deref())?;
+    println!("=== LeanAgentGuard Live Counterexample Rule Preview ===");
+    println!("Source      : {}", resp["source"].as_str().unwrap_or("?"));
+    println!("Policy Hash : {}", resp["policyHash"].as_str().unwrap_or("?"));
+    println!("Rules       : {}\n", resp["ruleCount"].as_u64().unwrap_or(0));
+    if let Some(previews) = resp["previews"].as_array() {
+        for p in previews {
+            println!(
+                "Rule `{}` [{}]{}",
+                p["id"].as_str().unwrap_or("?"),
+                p["kind"].as_str().unwrap_or("?"),
+                p["message"]
+                    .as_str()
+                    .map(|m| format!(" — {m}"))
+                    .unwrap_or_default()
+            );
+            if let Some(cases) = p["cases"].as_array() {
+                for c in cases {
+                    let verdict = if c["verifiedAllow"] == true { "WILL ALLOW" } else { "WILL BLOCK" };
+                    println!("  [{verdict}] {}", c["scenario"].as_str().unwrap_or(""));
+                }
+            }
+            println!();
+        }
+    }
+    println!("VERDICT     : All examples executed live through compiled Lean 4 kernel.");
+    Ok(())
+}
+
+fn cmd_suggest_rules(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let log = match &flags.audit_log {
+        Some(p) => p.clone(),
+        None => protocol::log_path(&flags.workspace, flags.session.as_deref())?,
+    };
+    let resp = protocol::suggest_rules(&log)?;
+    println!("=== LeanAgentGuard Empirical Rule Suggester ===");
+    println!("Analyzed Log: {}\n", resp["log"].as_str().unwrap_or("?"));
+    if let Some(ev) = resp["evidence"].as_array() {
+        if ev.is_empty() {
+            println!("No recurring causal patterns detected in committed trace yet.");
+        } else {
+            println!("Observed Evidence:");
+            for item in ev {
+                println!("  - {}", item.as_str().unwrap_or(""));
+            }
+        }
+    }
+    println!("\nSuggested ```agent-protocol``` block:\n");
+    println!("{}", resp["snippet"].as_str().unwrap_or(""));
+    Ok(())
+}
+
+fn cmd_anchor_git(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let log = match &flags.audit_log {
+        Some(p) => p.clone(),
+        None => protocol::log_path(&flags.workspace, flags.session.as_deref())?,
+    };
+    let resp = protocol::anchor_git(&log, &kernel_bin, flags.verify_trailer.as_deref())?;
+    if flags.verify_trailer.is_some() {
+        println!(
+            "VERDICT: PASS — Git trailer matches Lean-4 verified log (chainHead={}, checks={}, commits={}).",
+            resp["chainHead"].as_str().unwrap_or("?"),
+            resp["checks"].as_u64().unwrap_or(0),
+            resp["commits"].as_u64().unwrap_or(0)
+        );
+    } else {
+        println!("{}", resp["trailers"].as_str().unwrap_or(""));
+    }
+    Ok(())
+}
+
+fn cmd_check_protocol(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let resp = protocol::audit_spec(&flags.workspace, &kernel_bin, flags.agents_md.as_deref())?;
+    let ok = resp["ok"].as_bool().unwrap_or(false);
+    let rule_count = resp["rules"].as_array().map(|a| a.len()).unwrap_or(0);
+    println!("=== LeanAgentGuard Universal Protocol Static Audit ===");
+    println!("Source        : {}", resp["source"].as_str().unwrap_or("?"));
+    println!("Policy Hash   : {}", resp["policyHash"].as_str().unwrap_or("?"));
+    println!("Expanded Rules: {rule_count}");
+    println!("Context Anchor: {}", resp["contextAnchor"].as_bool().unwrap_or(false));
+    if let Some(findings) = resp["findings"].as_array() {
+        if findings.is_empty() {
+            println!("Audit Findings: 0 warnings, 0 errors.");
+        } else {
+            for f in findings {
+                println!(
+                    "  [{}] ({}) {}: {}",
+                    f["severity"].as_str().unwrap_or("?").to_uppercase(),
+                    f["code"].as_str().unwrap_or("?"),
+                    f["ruleId"].as_str().unwrap_or(""),
+                    f["message"].as_str().unwrap_or("")
+                );
+            }
+        }
+    }
+    if !ok {
+        return Err(format!(
+            "protocol rules failed Lean 4 static audit: {}",
+            resp["error"].as_str().unwrap_or("see findings above")
+        ));
+    }
+    println!("VERDICT       : PASS (all rules verified & ready for O(1) FastState execution)");
+    Ok(())
+}
+
+fn cmd_protocol_status(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let resp = protocol::status_summary(
+        &flags.workspace,
+        &kernel_bin,
+        flags.agents_md.as_deref(),
+        flags.session.as_deref(),
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn cmd_protocol_signal(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let sig = flags
+        .positional
+        .first()
+        .ok_or("missing <SIGNAL> name, e.g. 'agent-guard-proxy protocol-signal test_pass'")?;
+    let mut arg_map = serde_json::Map::new();
+    for kv in flags.positional.iter().skip(1) {
+        if let Some((k, v)) = kv.split_once('=') {
+            let val = if v == "true" {
+                json!(true)
+            } else if v == "false" {
+                json!(false)
+            } else if let Ok(n) = v.parse::<i64>() {
+                json!(n)
+            } else {
+                json!(v)
+            };
+            arg_map.insert(k.to_string(), val);
+        }
+    }
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    match protocol::record_host_signal_ex(
+        &flags.workspace,
+        &kernel_bin,
+        flags.agents_md.as_deref(),
+        flags.session.as_deref(),
+        sig,
+        Value::Object(arg_map),
+        flags.agent_id.as_deref(),
+    )? {
+        Some(outcome) => {
+            println!(
+                "Recorded trusted host signal '$host:{sig}' (seq=#{}).",
+                outcome.seq
+            );
+            if let Some(anchor) = outcome.context_anchor {
+                println!("{anchor}");
+            }
+            Ok(())
+        }
+        None => Err("no ```agent-protocol block found in AGENTS.md".to_string()),
+    }
+}
+
+fn cmd_protocol_spawn(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let parent = flags.parent_session.as_deref().unwrap_or("default");
+    let child = flags
+        .child_session
+        .as_deref()
+        .ok_or("missing required '--child <CHILD_ID>'")?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let resp = protocol::spawn_subsession(
+        &flags.workspace,
+        &kernel_bin,
+        flags.agents_md.as_deref(),
+        parent,
+        child,
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn cmd_protocol_report(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let log = match &flags.audit_log {
+        Some(p) => p.clone(),
+        None => protocol::log_path(&flags.workspace, flags.session.as_deref())?,
+    };
+    let out_resolved = flags.out_file.as_ref().map(|p| {
+        if p.is_absolute() {
+            p.clone()
+        } else {
+            flags.workspace.join(p)
+        }
+    });
+    let rendered = protocol::generate_report(&log, &kernel_bin, &flags.format, out_resolved.as_deref())?;
+    if let Some(ref p) = out_resolved {
+        println!(
+            "Generated Lean-4 verified Protocol Compliance Certificate ({}) -> {}",
+            flags.format,
+            p.display()
+        );
+    } else {
+        println!("{rendered}");
+    }
+    Ok(())
+}
+
+fn cmd_protocol_serve(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    protocol::run_protocol_serve(&flags.workspace, &kernel_bin, flags.agents_md.as_deref())
+}
+
+fn cmd_protocol_presets(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let mut kernel = KernelClient::spawn_raw(&kernel_bin)?;
+    let resp = kernel.protocol_presets()?;
+    println!("=== LeanAgentGuard Universal Protocol Presets (`presets:` in ```agent-protocol) ===");
+    if let Some(arr) = resp["presets"].as_array() {
+        for p in arr {
+            println!(
+                "  {:<28} -- {}",
+                p["id"].as_str().unwrap_or("?"),
+                p["summary"].as_str().unwrap_or("")
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1024,33 +1439,80 @@ fn cmd_exec(args: &[String]) -> i32 {
     };
     let is_observe = store.is_observe_mode();
 
-    match store.eval_tool("exec", "Bash", &json!({ "command": joined_cmd })) {
-        Ok(eval) if eval.decision == "allow" => {}
-        Ok(eval) if is_observe => {
-            if let Some(ref v) = eval.violation {
-                eprintln!(
-                    "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
-                    v.theorem, v.code, v.message
-                );
-            }
-        }
-        Ok(eval) => {
-            if let Some(v) = &eval.violation {
-                eprintln!(
-                    "[BLOCKED by LeanAgentGuard | theorem={} | code={}]\nReason: {}\nRepair Hint: {}",
-                    v.theorem, v.code, v.message, v.repair_hint
-                );
-                if let Some(ref tag) = v.needed_approval {
-                    eprintln!("Approve once: agent-guard-proxy approve {tag}");
+    let exec_input = json!({ "command": joined_cmd });
+    let exec_id = format!("exec-{}", std::process::id());
+    let kb_opt = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace).ok();
+    let has_legacy = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())
+        .map(|c| c.block_count > 0)
+        .unwrap_or(true);
+    let mut proto_active = false;
+
+    if let Some(ref kb) = kb_opt {
+        match protocol::pre_check_ex(
+            &flags.workspace,
+            kb,
+            flags.agents_md.as_deref(),
+            flags.session.as_deref(),
+            "Bash",
+            &exec_input,
+            protocol::CallContext {
+                tool_use_id: Some(&exec_id),
+                cwd: None,
+                agent_id: flags.agent_id.as_deref(),
+                wait_approval_secs: flags.wait_approval_secs,
+            },
+        ) {
+            Ok(Some(dec)) => {
+                proto_active = true;
+                if !dec.allow && !is_observe {
+                    let ids: Vec<&str> = dec.violations.iter().map(|(i, _)| i.as_str()).collect();
+                    let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+                    eprintln!(
+                        "[BLOCKED by LeanAgentGuard | theorem=checkFast_eq_allowed | code=protocolRuleViolated]\nReason: Protocol rule(s) [{}] not satisfied.\nRepair Hint: {}",
+                        ids.join(", "),
+                        hints.join("\n")
+                    );
+                    return 126;
                 }
-            } else {
-                eprintln!("[BLOCKED by LeanAgentGuard] Command denied.");
             }
-            return 126;
+            Ok(None) => {}
+            Err(e) if !is_observe => {
+                eprintln!("[BLOCKED by LeanAgentGuard | fail-closed] {e}");
+                return 126;
+            }
+            Err(_) => {}
         }
-        Err(e) => {
-            eprintln!("[BLOCKED by LeanAgentGuard | fail-closed] {e}");
-            return 126;
+    }
+
+    if !(proto_active && !has_legacy) {
+        match store.eval_tool("exec", "Bash", &exec_input) {
+            Ok(eval) if eval.decision == "allow" => {}
+            Ok(eval) if is_observe => {
+                if let Some(ref v) = eval.violation {
+                    eprintln!(
+                        "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
+                        v.theorem, v.code, v.message
+                    );
+                }
+            }
+            Ok(eval) => {
+                if let Some(v) = &eval.violation {
+                    eprintln!(
+                        "[BLOCKED by LeanAgentGuard | theorem={} | code={}]\nReason: {}\nRepair Hint: {}",
+                        v.theorem, v.code, v.message, v.repair_hint
+                    );
+                    if let Some(ref tag) = v.needed_approval {
+                        eprintln!("Approve once: agent-guard-proxy approve {tag}");
+                    }
+                } else {
+                    eprintln!("[BLOCKED by LeanAgentGuard] Command denied.");
+                }
+                return 126;
+            }
+            Err(e) => {
+                eprintln!("[BLOCKED by LeanAgentGuard | fail-closed] {e}");
+                return 126;
+            }
         }
     }
 
@@ -1066,15 +1528,46 @@ fn cmd_exec(args: &[String]) -> i32 {
         }
     };
 
+    let code = status.code().unwrap_or(1);
+    if proto_active {
+        if let Some(ref kb) = kb_opt {
+            let _ = protocol::post_commit_ex(
+                &flags.workspace,
+                kb,
+                flags.agents_md.as_deref(),
+                flags.session.as_deref(),
+                "Bash",
+                &exec_input,
+                Some(&json!({"exit_code": code})),
+                protocol::CallContext {
+                    tool_use_id: Some(&exec_id),
+                    cwd: None,
+                    agent_id: flags.agent_id.as_deref(),
+                    wait_approval_secs: None,
+                },
+            );
+        }
+    }
+
     if status.success() {
         if let Ok(Some((matched, _))) = store.record_test_pass_if_verified_cmd(&joined_cmd, None) {
+            if let Some(ref kb) = kb_opt {
+                let _ = protocol::record_host_signal(
+                    &flags.workspace,
+                    kb,
+                    flags.agents_md.as_deref(),
+                    flags.session.as_deref(),
+                    "test_pass",
+                    json!({"command": matched}),
+                );
+            }
             eprintln!(
                 "[LeanAgentGuard] Verified test command '{matched}' succeeded (exit 0) -> recorded HostEvent.recordTestPass."
             );
         }
     }
 
-    status.code().unwrap_or(1)
+    code
 }
 
 fn cmd_list_plugins(args: &[String]) -> Result<(), String> {
@@ -1219,6 +1712,17 @@ fn cmd_proxy(args: &[String]) -> Result<(), String> {
     let compiled = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())?;
     let plugins = merge_plugins(&compiled.plugins, &flags.plugins);
 
+    let proto_ctx = Some(mcp::ProtocolMcpContext {
+        workspace: flags.workspace.clone(),
+        kernel_bin: kernel_bin.clone(),
+        agents_md: flags.agents_md.clone(),
+        session: flags.session.clone(),
+        observe: flags.observe,
+        pure_protocol_mode: compiled.block_count == 0,
+        agent_id: flags.agent_id.clone(),
+        wait_approval_secs: flags.wait_approval_secs,
+    });
+
     if flags.standalone {
         let mut kernel = KernelClient::spawn(&kernel_bin, &compiled.policy, &plugins)?;
         eprintln!(
@@ -1228,7 +1732,7 @@ fn cmd_proxy(args: &[String]) -> Result<(), String> {
             compiled.policy.custom_rules.len(),
             plugins
         );
-        mcp::run_mcp_proxy(&mut kernel, &flags.workspace, &flags.upstream)
+        mcp::run_mcp_proxy_with_protocol(&mut kernel, &flags.workspace, &flags.upstream, proto_ctx)
     } else {
         let base_audit = resolve_base_audit(&flags)?;
         let mut fence = FenceStore::open(
@@ -1246,11 +1750,11 @@ fn cmd_proxy(args: &[String]) -> Result<(), String> {
             "enforce"
         };
         eprintln!(
-            "[LeanAgentGuard] Zero-daemon MCP proxy (mode={eff_mode} | flock={}) | policy={}",
+            "[LeanAgentGuard] Zero-daemon bidirectional MCP proxy (mode={eff_mode} | flock={}) | policy={}",
             fence.lock_path().display(),
             compiled.source_file
         );
-        mcp::run_mcp_proxy(&mut fence, &flags.workspace, &flags.upstream)
+        mcp::run_mcp_proxy_with_protocol(&mut fence, &flags.workspace, &flags.upstream, proto_ctx)
     }
 }
 

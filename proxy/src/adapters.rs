@@ -1,0 +1,638 @@
+//! Modular Tool Adapter Layer (`adapters.rs`).
+//!
+//! Decouples ecosystem-specific tool conventions (Claude Code, Cursor, Gemini CLI,
+//! Chrome DevTools MCP, Playwright MCP, arbitrary WorkAgent MCP servers) from the
+//! domain-independent Lean 4 formal protocol kernel (`AgentGuard/Protocol.lean`).
+//!
+//! Responsibilities:
+//! 1. Normalize tool names (`mcp__<server>__<tool>` -> `<tool>`, optional user aliases).
+//! 2. Flatten nested scalar JSON arguments into deterministic dot-keyed `Fields` (`a.b.c`)
+//!    and normalize workspace-relative file paths (`path`, `file_path`, `notebook_path`).
+//! 3. Determine real post-call execution success (`response_ok`) conservatively (fail-closed).
+//! 4. Extract structured & plain-text return values via configurable `Extractor` rules
+//!    (`json_path`, `line_marker`, `after_prefix`, `key_value`) plus built-in adapters.
+
+use crate::canonicalizer::canonicalize_path;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Argument keys normalized into canonical workspace-relative `"path"`.
+pub const PATH_KEYS: [&str; 4] = ["path", "file_path", "notebook_path", "target_file"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExtractStrategy {
+    /// Walk dot-separated JSON path (e.g. `data.page.id` or `structuredContent.pageId`).
+    JsonPath(String),
+    /// Find the first text line containing `marker`, extract its first integer (or token).
+    LineMarker(String),
+    /// Extract the first token/integer immediately after `prefix` in any text output.
+    AfterPrefix(String),
+    /// Scan text for `key=VAL`, `key: VAL`, or `"key": VAL`.
+    KeyValue(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Extractor {
+    pub tool: String,
+    pub out: String,
+    pub strategy: ExtractStrategy,
+    /// When `true`, extract string token rather than integer if non-numeric.
+    #[serde(default)]
+    pub as_string: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AdapterConfig {
+    pub aliases: BTreeMap<String, String>,
+    pub extractors: Vec<Extractor>,
+    pub enable_builtin_extractors: bool,
+}
+
+impl AdapterConfig {
+    pub fn with_builtins() -> Self {
+        Self {
+            aliases: BTreeMap::new(),
+            extractors: Vec::new(),
+            enable_builtin_extractors: true,
+        }
+    }
+
+    pub fn effective_extractors(&self) -> Vec<Extractor> {
+        let mut all = self.extractors.clone();
+        if self.enable_builtin_extractors {
+            all.extend(builtin_extractors());
+        }
+        all
+    }
+}
+
+/// Built-in zero-config extractors for common WorkAgent / Browser / Coding MCP tools.
+/// User-declared `extract:` entries take precedence because they are evaluated first.
+pub fn builtin_extractors() -> Vec<Extractor> {
+    vec![
+        // Chrome DevTools MCP `new_page`
+        Extractor {
+            tool: "new_page".into(),
+            out: "pageId".into(),
+            strategy: ExtractStrategy::JsonPath("structuredContent.pageId".into()),
+            as_string: false,
+        },
+        Extractor {
+            tool: "new_page".into(),
+            out: "pageId".into(),
+            strategy: ExtractStrategy::JsonPath("pageId".into()),
+            as_string: false,
+        },
+        Extractor {
+            tool: "new_page".into(),
+            out: "pageId".into(),
+            strategy: ExtractStrategy::LineMarker("[selected]".into()),
+            as_string: false,
+        },
+        Extractor {
+            tool: "new_page".into(),
+            out: "pageId".into(),
+            strategy: ExtractStrategy::KeyValue("pageId".into()),
+            as_string: false,
+        },
+        // Playwright MCP tab opening
+        Extractor {
+            tool: "browser_tabs".into(),
+            out: "pageId".into(),
+            strategy: ExtractStrategy::LineMarker("(current)".into()),
+            as_string: false,
+        },
+        // Generic draft creation (Email / Slack / PR / Ticket)
+        Extractor {
+            tool: "create_draft".into(),
+            out: "draftId".into(),
+            strategy: ExtractStrategy::JsonPath("draftId".into()),
+            as_string: true,
+        },
+        Extractor {
+            tool: "create_draft".into(),
+            out: "draftId".into(),
+            strategy: ExtractStrategy::KeyValue("draftId".into()),
+            as_string: true,
+        },
+    ]
+}
+
+/// Normalize raw tool names across MCP, Claude Code, Cursor, Gemini CLI, and custom WorkAgents.
+pub fn normalize_tool_name(raw: &str, aliases: &BTreeMap<String, String>) -> String {
+    let trimmed = raw.trim();
+    if let Some(mapped) = aliases.get(trimmed) {
+        return mapped.clone();
+    }
+    let stripped = if let Some(rest) = trimmed.strip_prefix("mcp__") {
+        if let Some((_, tool)) = rest.split_once("__") {
+            tool
+        } else {
+            trimmed
+        }
+    } else if let Some((_, tool)) = trimmed.split_once(':') {
+        if !trimmed.starts_with("$host:") {
+            tool
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    if let Some(mapped) = aliases.get(stripped) {
+        return mapped.clone();
+    }
+    stripped.to_string()
+}
+
+pub fn normalize_arg_key(key: &str) -> String {
+    if PATH_KEYS.contains(&key) {
+        "path".to_string()
+    } else {
+        key.to_string()
+    }
+}
+
+/// Canonicalize a path relative to `workspace` (e.g. `src/a.rs`), or `/abs/path` if outside.
+pub fn normalize_path_value(raw: &str, base: &Path, workspace: &Path) -> Result<String, String> {
+    let segs = canonicalize_path(Path::new(raw), base)?;
+    let ws = canonicalize_path(workspace, workspace)?;
+    if segs.len() >= ws.len() && segs[..ws.len()] == ws[..] {
+        Ok(segs[ws.len()..].join("/"))
+    } else {
+        Ok(format!("/{}", segs.join("/")))
+    }
+}
+
+/// Converts a JSON value into a Lean `Protocol.Val`-compatible JSON scalar (`string | int | bool`).
+pub fn to_protocol_scalar(v: &Value) -> Option<Value> {
+    match v {
+        Value::String(s) => Some(json!(s)),
+        Value::Bool(b) => Some(json!(b)),
+        Value::Number(n) => n.as_i64().map(|i| json!(i)).or_else(|| {
+            n.as_f64()
+                .filter(|f| f.fract() == 0.0 && f.abs() < 9.0e15)
+                .map(|f| json!(f as i64))
+        }),
+        _ => None,
+    }
+}
+
+/// Recursively flattens scalar JSON fields into dot-keyed map (capped at depth 4 to avoid blowup).
+pub fn flatten_scalars(val: &Value, prefix: &str, depth: usize, out: &mut Map<String, Value>) {
+    if depth > 4 {
+        return;
+    }
+    match val {
+        Value::Object(obj) => {
+            for (k, v) in obj {
+                let full = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                if let Some(sc) = to_protocol_scalar(v) {
+                    out.insert(full, sc);
+                } else if v.is_object() {
+                    flatten_scalars(v, &full, depth + 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Build the canonical Lean `Call` JSON from a raw tool invocation.
+pub fn build_canonical_call(
+    tool_name: &str,
+    input: &Value,
+    base: &Path,
+    workspace: &Path,
+    adapter: &AdapterConfig,
+) -> Value {
+    let mut args = Map::new();
+    flatten_scalars(input, "", 0, &mut args);
+
+    if let Some(obj) = input.as_object() {
+        for key in PATH_KEYS {
+            if let Some(raw) = obj.get(key).and_then(|v| v.as_str()) {
+                match normalize_path_value(raw, base, workspace) {
+                    Ok(p) => {
+                        args.insert("path".to_string(), json!(p));
+                    }
+                    Err(_) => {
+                        args.remove("path");
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    let tool = normalize_tool_name(tool_name, &adapter.aliases);
+    json!({
+        "tool": tool,
+        "args": Value::Object(args),
+    })
+}
+
+/// Conservative check for whether a tool execution genuinely succeeded.
+/// Missing response or any error/interrupted/non-zero exit indicator returns `false`.
+pub fn response_succeeded(resp: Option<&Value>) -> bool {
+    let Some(v) = resp else {
+        return false;
+    };
+    if let Some(o) = v.as_object() {
+        for key in ["is_error", "isError", "interrupted", "failed"] {
+            if o.get(key).and_then(|x| x.as_bool()) == Some(true) {
+                return false;
+            }
+        }
+        if o.get("success").and_then(|x| x.as_bool()) == Some(false) {
+            return false;
+        }
+        if let Some(err) = o.get("error") {
+            match err {
+                Value::Null | Value::Bool(false) => {}
+                Value::String(s) if s.trim().is_empty() => {}
+                _ => return false,
+            }
+        }
+        for key in ["exit_code", "exitCode", "returnCode", "return_code"] {
+            if let Some(code) = o.get(key).and_then(|x| x.as_i64()) {
+                if code != 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn collect_texts(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|i| collect_texts(i, out)),
+        Value::Object(o) => {
+            if let Some(t) = o.get("text").and_then(|x| x.as_str()) {
+                out.push(t.to_string());
+            }
+            if let Some(c) = o.get("content") {
+                collect_texts(c, out);
+            }
+            if let Some(r) = o.get("result") {
+                collect_texts(r, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn lookup_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = root;
+    for seg in path.split('.') {
+        if let Ok(idx) = seg.parse::<usize>() {
+            cur = cur.as_array()?.get(idx)?;
+        } else {
+            cur = cur.as_object()?.get(seg)?;
+        }
+    }
+    Some(cur)
+}
+
+fn first_int(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit()
+            || (bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+        {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if let Ok(n) = s[start..i].parse::<i64>() {
+                return Some(n);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn first_token(s: &str) -> Option<String> {
+    let trimmed = s.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\''));
+    let tok: String = trimmed
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | '"' | '\'' | '}' | ']' | ')'))
+        .collect();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok)
+    }
+}
+
+fn parse_extracted_token(raw: &str, as_string: bool) -> Option<Value> {
+    if as_string {
+        first_token(raw).map(|s| json!(s))
+    } else if let Some(n) = first_int(raw) {
+        Some(json!(n))
+    } else {
+        first_token(raw).map(|s| json!(s))
+    }
+}
+
+fn extract_kv_from_text(text: &str, key: &str, as_string: bool) -> Option<Value> {
+    let patterns = [
+        format!("\"{key}\":"),
+        format!("{key}:"),
+        format!("{key}="),
+    ];
+    for line in text.lines() {
+        for pat in &patterns {
+            if let Some(pos) = line.find(pat.as_str()) {
+                let rest = &line[pos + pat.len()..];
+                if let Some(v) = parse_extracted_token(rest, as_string) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract structured & text return values from a tool response using `AdapterConfig`.
+pub fn extract_tool_outputs(
+    normalized_tool: &str,
+    resp: Option<&Value>,
+    adapter: &AdapterConfig,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(raw) = resp else {
+        return out;
+    };
+
+    // If raw is a JSON-encoded string, parse it into structured Value when possible.
+    let parsed_resp = match raw {
+        Value::String(s) => serde_json::from_str::<Value>(s)
+            .ok()
+            .filter(|v| v.is_object() || v.is_array())
+            .unwrap_or_else(|| raw.clone()),
+        other => other.clone(),
+    };
+
+    // 1. Automatically flatten scalar fields from top-level object & `structuredContent`.
+    flatten_scalars(&parsed_resp, "", 0, &mut out);
+    if let Some(sc) = parsed_resp.get("structuredContent") {
+        flatten_scalars(sc, "", 0, &mut out);
+    }
+
+    // 2. Collect text blobs (and try JSON-parsing embedded text payloads too).
+    let mut texts = Vec::new();
+    collect_texts(&parsed_resp, &mut texts);
+    let mut json_candidates: Vec<Value> = vec![parsed_resp.clone()];
+    for t in &texts {
+        let trimmed = t.trim();
+        if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        {
+            if let Ok(jv) = serde_json::from_str::<Value>(trimmed) {
+                flatten_scalars(&jv, "", 0, &mut out);
+                json_candidates.push(jv);
+            }
+        }
+    }
+
+    // 3. Apply explicit + built-in extractors (first match wins per output key).
+    for ex in adapter.effective_extractors() {
+        if ex.tool != normalized_tool && ex.tool != "*" {
+            continue;
+        }
+        if out.contains_key(&ex.out) {
+            continue;
+        }
+        let val = match &ex.strategy {
+            ExtractStrategy::JsonPath(jp) => json_candidates
+                .iter()
+                .find_map(|cand| lookup_json_path(cand, jp).and_then(to_protocol_scalar)),
+            ExtractStrategy::LineMarker(marker) => texts
+                .iter()
+                .flat_map(|t| t.lines())
+                .find(|line| line.contains(marker.as_str()))
+                .and_then(|line| {
+                    if ex.as_string {
+                        first_token(line).map(|s| json!(s))
+                    } else {
+                        first_int(line).map(|n| json!(n))
+                    }
+                }),
+            ExtractStrategy::AfterPrefix(prefix) => texts
+                .iter()
+                .flat_map(|t| t.lines())
+                .find_map(|line| {
+                    let pos = line.find(prefix.as_str())?;
+                    parse_extracted_token(&line[pos + prefix.len()..], ex.as_string)
+                }),
+            ExtractStrategy::KeyValue(key) => texts
+                .iter()
+                .find_map(|t| extract_kv_from_text(t, key, ex.as_string)),
+        };
+        if let Some(v) = val {
+            out.insert(ex.out, v);
+        }
+    }
+
+    out
+}
+
+/// Extract MCP JSON-RPC response outcome: returns `(ok, Option<Value>)` for Post-Commit.
+pub fn extract_mcp_jsonrpc_response(msg: &Value) -> (bool, Option<Value>) {
+    if msg.get("error").is_some() && !msg["error"].is_null() {
+        return (false, Some(msg.clone()));
+    }
+    let Some(res) = msg.get("result") else {
+        return (false, None);
+    };
+    let ok = response_succeeded(Some(res));
+    (ok, Some(res.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_flatten_and_normalize_nested_call() {
+        let ws = std::env::temp_dir();
+        let mut cfg = AdapterConfig::with_builtins();
+        cfg.aliases.insert("browser_nav".into(), "navigate_page".into());
+
+        let call = build_canonical_call(
+            "mcp__chrome-devtools__browser_nav",
+            &json!({"pageId": 7, "meta": {"host": "example.com"}, "background": false}),
+            &ws,
+            &ws,
+            &cfg,
+        );
+        assert_eq!(call["tool"], "navigate_page");
+        assert_eq!(call["args"]["pageId"], 7);
+        assert_eq!(call["args"]["meta.host"], "example.com");
+        assert_eq!(call["args"]["background"], false);
+    }
+
+    #[test]
+    fn test_extract_outputs_multiple_strategies() {
+        let cfg = AdapterConfig::with_builtins();
+
+        // 1. Plain text [selected] marker (Chrome DevTools)
+        let r1 = json!([{"type": "text", "text": "## Pages\n1: https://a.com\n9: https://b.com [selected]"}]);
+        assert_eq!(extract_tool_outputs("new_page", Some(&r1), &cfg)["pageId"], 9);
+
+        // 2. Structured MCP result
+        let r2 = json!({"structuredContent": {"pageId": 12}});
+        assert_eq!(extract_tool_outputs("new_page", Some(&r2), &cfg)["pageId"], 12);
+
+        // 3. Embedded JSON string in text content (WorkAgent draft tool)
+        let r3 = json!({"content": [{"type": "text", "text": "{\"draftId\": \"dr_42\"}"}]});
+        assert_eq!(extract_tool_outputs("create_draft", Some(&r3), &cfg)["draftId"], "dr_42");
+
+        // 4. Custom AfterPrefix extractor
+        let mut custom = AdapterConfig::default();
+        custom.extractors.push(Extractor {
+            tool: "open_ticket".into(),
+            out: "ticketId".into(),
+            strategy: ExtractStrategy::AfterPrefix("Created ticket: ".into()),
+            as_string: true,
+        });
+        let r4 = json!({"content": [{"type": "text", "text": "OK\nCreated ticket: JIRA-108"}]});
+        assert_eq!(extract_tool_outputs("open_ticket", Some(&r4), &custom)["ticketId"], "JIRA-108");
+    }
+
+    // --- Real-Ecosystem Adapter Contract Test Matrix (Golden Fixtures) ---
+
+    #[test]
+    fn contract_claude_code_read_edit_normalization() {
+        let ws = std::env::temp_dir();
+        let cfg = AdapterConfig::with_builtins();
+        let read_call = build_canonical_call(
+            "Read",
+            &json!({"file_path": ws.join("src/auth/login.rs").to_string_lossy()}),
+            &ws,
+            &ws,
+            &cfg,
+        );
+        let edit_call = build_canonical_call(
+            "Edit",
+            &json!({"path": "./src/auth/login.rs", "old_string": "a", "new_string": "b"}),
+            &ws,
+            &ws,
+            &cfg,
+        );
+        assert_eq!(read_call["tool"], "Read");
+        assert_eq!(edit_call["tool"], "Edit");
+        assert_eq!(read_call["args"]["path"], edit_call["args"]["path"]);
+        assert_eq!(read_call["args"]["path"], "src/auth/login.rs");
+    }
+
+    #[test]
+    fn contract_cursor_and_gemini_mcp_prefix_stripping() {
+        let ws = std::env::temp_dir();
+        let cfg = AdapterConfig::with_builtins();
+        let c1 = build_canonical_call(
+            "mcp__chrome-devtools__navigate_page",
+            &json!({"pageId": 7, "url": "https://example.com"}),
+            &ws,
+            &ws,
+            &cfg,
+        );
+        let c2 = build_canonical_call(
+            "chrome-devtools:navigate_page",
+            &json!({"pageId": 7, "url": "https://example.com"}),
+            &ws,
+            &ws,
+            &cfg,
+        );
+        assert_eq!(c1["tool"], "navigate_page");
+        assert_eq!(c2["tool"], "navigate_page");
+        assert_eq!(c1["args"]["pageId"], 7);
+        // Host signals must NEVER have `$host:` stripped!
+        assert_eq!(normalize_tool_name("$host:file_changed", &cfg.aliases), "$host:file_changed");
+    }
+
+    #[test]
+    fn contract_chrome_devtools_and_playwright_mcp_responses() {
+        let cfg = AdapterConfig::with_builtins();
+
+        // Chrome DevTools MCP JSON-RPC success with [selected] marker
+        let chrome_ok = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "isError": false,
+                "content": [{"type": "text", "text": "# new_page response\n## Pages\n1: https://mail.google.com\n14: about:blank [selected]"}]
+            }
+        });
+        let (ok1, res1) = extract_mcp_jsonrpc_response(&chrome_ok);
+        assert!(ok1);
+        assert_eq!(extract_tool_outputs("new_page", res1.as_ref(), &cfg)["pageId"], 14);
+
+        // Chrome DevTools MCP error must fail-closed (ok == false!)
+        let chrome_err = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {
+                "isError": true,
+                "content": [{"type": "text", "text": "Target closed"}]
+            }
+        });
+        let (ok2, _) = extract_mcp_jsonrpc_response(&chrome_err);
+        assert!(!ok2);
+
+        // JSON-RPC protocol error must fail-closed
+        let rpc_err = json!({"jsonrpc": "2.0", "id": 4, "error": {"code": -32602, "message": "Invalid params"}});
+        let (ok3, _) = extract_mcp_jsonrpc_response(&rpc_err);
+        assert!(!ok3);
+
+        // Playwright MCP `browser_tabs` with `(current)` marker
+        let pw_res = json!({
+            "content": [{"type": "text", "text": "Open tabs:\n- 0: [Home] (https://a.test)\n- 3: [Checkout] (https://shop.test) (current)"}]
+        });
+        assert_eq!(extract_tool_outputs("browser_tabs", Some(&pw_res), &cfg)["pageId"], 3);
+    }
+
+    #[test]
+    fn contract_workagent_verifier_gate_and_draft_extractors() {
+        let cfg = AdapterConfig::with_builtins();
+
+        // B-class semantic verifier returning verdict=pass via JSON text
+        let ver_pass = json!({
+            "content": [{"type": "text", "text": "{\"verdict\": \"pass\", \"score\": 96}"}]
+        });
+        let out_pass = extract_tool_outputs("verify_quality", Some(&ver_pass), &cfg);
+        assert_eq!(out_pass["verdict"], "pass");
+        assert_eq!(out_pass["score"], 96);
+
+        // B-class verifier returning verdict=fail
+        let ver_fail = json!({"structuredContent": {"verdict": "fail", "reason": "missing rollback"}});
+        let out_fail = extract_tool_outputs("verify_quality", Some(&ver_fail), &cfg);
+        assert_eq!(out_fail["verdict"], "fail");
+
+        // Email / Slack draft with key-value plain text output
+        let draft_txt = json!({"content": [{"type": "text", "text": "Draft saved successfully.\ndraftId=dr_2026_99\n"}]});
+        assert_eq!(extract_tool_outputs("create_draft", Some(&draft_txt), &cfg)["draftId"], "dr_2026_99");
+
+        // Fail-closed response checks (missing / non-zero exit / failed / interrupted)
+        assert!(!response_succeeded(None));
+        assert!(!response_succeeded(Some(&json!({"exit_code": 1}))));
+        assert!(!response_succeeded(Some(&json!({"failed": true}))));
+        assert!(!response_succeeded(Some(&json!({"success": false}))));
+        assert!(!response_succeeded(Some(&json!({"error": "timeout"}))));
+        assert!(response_succeeded(Some(&json!({"exit_code": 0, "stdout": "ok"}))));
+    }
+}

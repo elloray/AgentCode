@@ -315,6 +315,17 @@ impl KernelClient {
         self.send_raw(&req)
     }
 
+    pub fn inherit_taint(&mut self, sources: &[Vec<String>]) -> Result<Value, String> {
+        let req = json!({
+            "cmd": "hostEvent",
+            "event": {
+                "kind": "inheritTaint",
+                "sources": sources,
+            }
+        });
+        self.send_raw(&req)
+    }
+
     pub fn status(&mut self) -> Result<Value, String> {
         self.send_raw(&json!({ "cmd": "status" }))
     }
@@ -334,6 +345,98 @@ impl KernelClient {
             .cloned()
             .ok_or_else(|| "Lean 4 reset response missing runtime snapshot".to_string())?;
         Ok((resp, runtime))
+    }
+
+    /// Stateless generic protocol check (`AgentGuard/ProtocolCodec.lean`).
+    /// Any kernel-side error is returned as `Err` so callers fail closed.
+    pub fn protocol_check(
+        &mut self,
+        rules: &[Value],
+        history: &[Value],
+        pending_calls: &[Value],
+        call: &Value,
+    ) -> Result<Value, String> {
+        let resp = self.send_raw(&json!({
+            "cmd": "protocolCheck",
+            "rules": rules,
+            "history": history,
+            "pendingCalls": pending_calls,
+            "call": call,
+        }))?;
+        if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(format!("Lean 4 protocolCheck failed (fail-closed): {resp}"));
+        }
+        Ok(resp)
+    }
+
+    pub fn protocol_audit(
+        &mut self,
+        presets: &[String],
+        rules: &[Value],
+    ) -> Result<Value, String> {
+        self.send_raw(&json!({
+            "cmd": "protocolAudit",
+            "presets": presets,
+            "rules": rules,
+        }))
+    }
+
+    pub fn protocol_init_fast(
+        &mut self,
+        presets: &[String],
+        rules: &[Value],
+    ) -> Result<Value, String> {
+        let resp = self.send_raw(&json!({
+            "cmd": "protocolInitFast",
+            "presets": presets,
+            "rules": rules,
+        }))?;
+        if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(format!("Lean 4 protocolInitFast failed (fail-closed): {resp}"));
+        }
+        Ok(resp)
+    }
+
+    pub fn protocol_eval_fast(
+        &mut self,
+        rules: &[Value],
+        fast_state: &Value,
+        pending_calls: &[Value],
+        call: &Value,
+    ) -> Result<Value, String> {
+        let resp = self.send_raw(&json!({
+            "cmd": "protocolEvalFast",
+            "rules": rules,
+            "fastState": fast_state,
+            "pendingCalls": pending_calls,
+            "call": call,
+        }))?;
+        if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(format!("Lean 4 protocolEvalFast failed (fail-closed): {resp}"));
+        }
+        Ok(resp)
+    }
+
+    pub fn protocol_commit_fast(
+        &mut self,
+        rules: &[Value],
+        fast_state: &Value,
+        event: &Value,
+    ) -> Result<Value, String> {
+        let resp = self.send_raw(&json!({
+            "cmd": "protocolCommitFast",
+            "rules": rules,
+            "fastState": fast_state,
+            "event": event,
+        }))?;
+        if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(format!("Lean 4 protocolCommitFast failed (fail-closed): {resp}"));
+        }
+        Ok(resp)
+    }
+
+    pub fn protocol_presets(&mut self) -> Result<Value, String> {
+        self.send_raw(&json!({ "cmd": "protocolPresets" }))
     }
 
     fn send_raw(&mut self, req: &Value) -> Result<Value, String> {

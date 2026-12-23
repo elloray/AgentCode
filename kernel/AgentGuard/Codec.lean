@@ -494,6 +494,9 @@ def parseHostEvent (j : Json) : Except String HostEvent := do
   | "recordMilestone" =>
     let name ← (← j.getObjVal? "name").getStr?
     pure (.recordMilestone name)
+  | "inheritTaint" =>
+    let srcs ← parsePathListOpt j "sources"
+    pure (.inheritTaint srcs)
   | other =>
     throw s!"unknown hostEvent kind: {other}"
 

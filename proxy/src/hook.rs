@@ -21,6 +21,8 @@ pub fn run_pre_tool_use_hook(
     _explicit_socket: Option<&Path>,
     explicit_audit: Option<&Path>,
     explicit_session: Option<&str>,
+    explicit_agent: Option<&str>,
+    wait_approval_secs: Option<u64>,
     observe_override: bool,
     exit_code_on_deny: bool,
 ) -> i32 {
@@ -147,6 +149,78 @@ pub fn run_pre_tool_use_hook(
     };
 
     let is_observe = store.is_observe_mode();
+    let has_legacy = crate::agents_md::load_policy_for_workspace(&workspace, agents_md)
+        .map(|c| c.block_count > 0)
+        .unwrap_or(true);
+
+    // Universal Protocol Engine (```agent-protocol in AGENTS.md): O(1) FastState check
+    // mathematically proven identical to full-log Spec (`theorem checkFast_eq_allowed`).
+    let tool_use_id = payload.get("tool_use_id").and_then(|v| v.as_str());
+    match crate::protocol::pre_check_ex(
+        &workspace,
+        &kernel_bin,
+        agents_md,
+        session_id.as_deref(),
+        tool_name,
+        &tool_input,
+        crate::protocol::CallContext {
+            tool_use_id,
+            cwd: hook_cwd.as_deref(),
+            agent_id: explicit_agent,
+            wait_approval_secs,
+        },
+    ) {
+        Ok(Some(dec)) => {
+            if !dec.allow {
+                let ids: Vec<&str> = dec.violations.iter().map(|(id, _)| id.as_str()).collect();
+                let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+                let message = format!(
+                    "Protocol rule(s) [{}] not satisfied for '{tool_name}' (log #{}).",
+                    ids.join(", "),
+                    dec.seq
+                );
+                if is_observe {
+                    eprintln!(
+                        "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | theorem=checkFast_eq_allowed] {message}"
+                    );
+                } else {
+                    return emit_deny(
+                        "protocolRuleViolated",
+                        "checkFast_eq_allowed",
+                        &message,
+                        None,
+                        session_id.as_deref(),
+                        &hints.join("\n"),
+                        exit_code_on_deny,
+                    );
+                }
+            } else if !has_legacy {
+                // Pure Protocol Mode (no legacy ```agent-guard block): allow cleanly so
+                // arbitrary browser/WorkAgent tools are never falsely blocked as unknown!
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "allow"
+                    }
+                });
+                println!("{out}");
+                return 0;
+            }
+        }
+        Ok(None) => {}
+        Err(e) if !is_observe => {
+            return emit_deny(
+                "protocolError",
+                "fail_closed_runtime",
+                &e,
+                None,
+                session_id.as_deref(),
+                "Check the ```agent-protocol block in AGENTS.md via 'agent-guard-proxy check-protocol'.",
+                exit_code_on_deny,
+            );
+        }
+        Err(e) => eprintln!("[LeanAgentGuard OBSERVE MODE] protocol error: {e}"),
+    }
 
     // Resolve relative paths in Read/Edit/Write/Bash against `payload["cwd"]` when provided,
     // while Lean 4's `guard/workspace-sandbox` strictly checks containment against `--workspace`!
@@ -196,6 +270,7 @@ pub fn run_post_tool_use_hook(
     plugins: &[String],
     explicit_audit: Option<&Path>,
     explicit_session: Option<&str>,
+    explicit_agent: Option<&str>,
 ) -> i32 {
     let mut raw_stdin = String::new();
     if std::io::stdin().read_to_string(&mut raw_stdin).is_err() {
@@ -213,8 +288,84 @@ pub fn run_post_tool_use_hook(
         .or_else(|| payload.get("name"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    // Commit the REAL result of every tool call into the protocol log (O(1) FastState, never blocks).
+    // If `context_anchor: true` is configured, capture deterministic working-memory summary to
+    // inject back into `additionalContext` (anti-compaction anchoring!).
+    let mut context_notes: Vec<String> = Vec::new();
+    {
+        let sid: Option<String> = explicit_session.map(|s| s.to_string()).or_else(|| {
+            payload
+                .get("session_id")
+                .or_else(|| payload.get("conversation_id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        let cwd: Option<PathBuf> = payload
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let ws: PathBuf = match explicit_workspace {
+            Some(w) => w.to_path_buf(),
+            None => cwd
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+        };
+        if let Ok(kb) = resolve_kernel_binary(explicit_kernel, &ws) {
+            let input = payload
+                .get("tool_input")
+                .or_else(|| payload.get("input"))
+                .or_else(|| payload.get("arguments"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let resp = payload
+                .get("tool_response")
+                .or_else(|| payload.get("tool_result"))
+                .or_else(|| payload.get("response"));
+            match crate::protocol::post_commit_ex(
+                &ws,
+                &kb,
+                agents_md,
+                sid.as_deref(),
+                tool_name,
+                &input,
+                resp,
+                crate::protocol::CallContext {
+                    tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
+                    cwd: cwd.as_deref(),
+                    agent_id: explicit_agent,
+                    wait_approval_secs: None,
+                },
+            ) {
+                Ok(Some(outcome)) => {
+                    if let Some(anchor) = outcome.context_anchor {
+                        context_notes.push(anchor);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("[LeanAgentGuard] protocol commit skipped: {e}"),
+            }
+        }
+    }
+
+    let emit_post_context = |notes: &[String]| {
+        if notes.is_empty() {
+            println!("{{}}");
+        } else {
+            let out = json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": notes.join("\n")
+                }
+            });
+            println!("{out}");
+        }
+    };
+
     if !matches!(tool_name, "Bash" | "Shell" | "Terminal" | "bash" | "run_command") {
-        println!("{{}}");
+        emit_post_context(&context_notes);
         return 0;
     }
 
@@ -230,7 +381,7 @@ pub fn run_post_tool_use_hook(
         .or_else(|| tool_input.get("CommandLine"))
         .and_then(|v| v.as_str())
     else {
-        println!("{{}}");
+        emit_post_context(&context_notes);
         return 0;
     };
 
@@ -240,7 +391,7 @@ pub fn run_post_tool_use_hook(
         .or_else(|| payload.get("tool_result"))
         .or_else(|| payload.get("response"));
     if !host_tool_response_succeeded(tool_response) {
-        println!("{{}}");
+        emit_post_context(&context_notes);
         return 0;
     }
 
@@ -270,38 +421,41 @@ pub fn run_post_tool_use_hook(
     };
 
     let Ok(kernel_bin) = resolve_kernel_binary(explicit_kernel, &workspace) else {
-        println!("{{}}");
+        emit_post_context(&context_notes);
         return 0;
     };
     let Ok(audit_path) = (match explicit_audit {
         Some(a) => Ok(a.to_path_buf()),
         None => default_audit_path(&workspace),
     }) else {
-        println!("{{}}");
+        emit_post_context(&context_notes);
         return 0;
     };
 
     let Ok(mut store) = FenceStore::open(&workspace, &kernel_bin, agents_md, plugins, &audit_path)
     else {
-        println!("{{}}");
+        emit_post_context(&context_notes);
         return 0;
     };
-    store.set_session(session_id);
+    store.set_session(session_id.clone());
 
     match store.record_test_pass_if_verified_cmd(cmd, hook_cwd.as_deref()) {
         Ok(Some((matched, resp))) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-            let out = json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "PostToolUse",
-                    "additionalContext": format!(
-                        "[LeanAgentGuard] Verified test command '{matched}' succeeded (exit 0) -> recorded HostEvent.recordTestPass (protected branch push unlocked)."
-                    )
-                }
-            });
-            println!("{out}");
+            let _ = crate::protocol::record_host_signal(
+                &workspace,
+                &kernel_bin,
+                agents_md,
+                session_id.as_deref(),
+                "test_pass",
+                json!({"command": matched}),
+            );
+            context_notes.push(format!(
+                "[LeanAgentGuard] Verified test command '{matched}' succeeded (exit 0) -> recorded HostEvent.recordTestPass + $host:test_pass."
+            ));
+            emit_post_context(&context_notes);
         }
         _ => {
-            println!("{{}}");
+            emit_post_context(&context_notes);
         }
     }
     0
@@ -454,7 +608,7 @@ pub fn print_claude_setup(workspace: &Path, kernel_bin: &Path) -> Result<(), Str
             ],
             "PostToolUse": [
                 {
-                    "matcher": "Bash",
+                    "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|WebFetch|LS|Glob|Grep|mcp__.*",
                     "hooks": [
                         {
                             "type": "command",
@@ -552,6 +706,8 @@ pub fn run_cursor_hook(
     plugins: &[String],
     explicit_audit: Option<&Path>,
     explicit_session: Option<&str>,
+    explicit_agent: Option<&str>,
+    wait_approval_secs: Option<u64>,
     observe_override: bool,
     exit_code_on_deny: bool,
 ) -> i32 {
@@ -668,6 +824,86 @@ pub fn run_cursor_hook(
     };
 
     let is_observe = store.is_observe_mode();
+    let cursor_event = payload
+        .get("hook_event_name")
+        .or_else(|| payload.get("event"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if cursor_event.starts_with("after") {
+        let resp = payload
+            .get("result_json")
+            .or_else(|| payload.get("tool_response"))
+            .or_else(|| payload.get("output"))
+            .or_else(|| payload.get("response"));
+        let _ = crate::protocol::post_commit_ex(
+            &workspace,
+            &kernel_bin,
+            agents_md,
+            session_id.as_deref(),
+            &tool_name,
+            &tool_input,
+            resp,
+            crate::protocol::CallContext {
+                tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
+                cwd: hook_cwd.as_deref(),
+                agent_id: explicit_agent,
+                wait_approval_secs: None,
+            },
+        );
+        println!("{{}}");
+        return 0;
+    }
+
+    let has_legacy = crate::agents_md::load_policy_for_workspace(&workspace, agents_md)
+        .map(|c| c.block_count > 0)
+        .unwrap_or(true);
+    match crate::protocol::pre_check_ex(
+        &workspace,
+        &kernel_bin,
+        agents_md,
+        session_id.as_deref(),
+        &tool_name,
+        &tool_input,
+        crate::protocol::CallContext {
+            tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
+            cwd: hook_cwd.as_deref(),
+            agent_id: explicit_agent,
+            wait_approval_secs,
+        },
+    ) {
+        Ok(Some(dec)) => {
+            if !dec.allow && !is_observe {
+                let ids: Vec<&str> = dec.violations.iter().map(|(id, _)| id.as_str()).collect();
+                let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+                return emit_cursor_deny(
+                    "protocolRuleViolated",
+                    "checkFast_eq_allowed",
+                    &format!("Protocol rule(s) [{}] not satisfied for '{tool_name}'.", ids.join(", ")),
+                    None,
+                    session_id.as_deref(),
+                    &hints.join("\n"),
+                    exit_code_on_deny,
+                );
+            } else if dec.allow && !has_legacy {
+                println!("{}", json!({"permission": "allow"}));
+                return 0;
+            }
+        }
+        Ok(None) => {}
+        Err(e) if !is_observe => {
+            return emit_cursor_deny(
+                "protocolError",
+                "fail_closed_runtime",
+                &e,
+                None,
+                session_id.as_deref(),
+                "Check ```agent-protocol via 'agent-guard-proxy check-protocol'.",
+                exit_code_on_deny,
+            );
+        }
+        Err(_) => {}
+    }
+
     match store.eval_tool_with_cwd("cursor", &tool_name, &tool_input, hook_cwd.as_deref()) {
         Ok(eval) if eval.decision == "allow" => {
             println!("{}", json!({"permission": "allow"}));
@@ -766,6 +1002,8 @@ pub fn run_gemini_hook(
     plugins: &[String],
     explicit_audit: Option<&Path>,
     explicit_session: Option<&str>,
+    explicit_agent: Option<&str>,
+    wait_approval_secs: Option<u64>,
     observe_override: bool,
     exit_code_on_deny: bool,
 ) -> i32 {
@@ -842,6 +1080,74 @@ pub fn run_gemini_hook(
     };
 
     let is_observe = store.is_observe_mode();
+    let gemini_event = payload
+        .get("hook_event_name")
+        .or_else(|| payload.get("event"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if gemini_event == "AfterTool" {
+        let resp = payload
+            .get("tool_response")
+            .or_else(|| payload.get("tool_result"))
+            .or_else(|| payload.get("response"));
+        let _ = crate::protocol::post_commit_ex(
+            &workspace,
+            &kernel_bin,
+            agents_md,
+            session_id.as_deref(),
+            tool_name,
+            &tool_input,
+            resp,
+            crate::protocol::CallContext {
+                tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
+                cwd: hook_cwd.as_deref(),
+                agent_id: explicit_agent,
+                wait_approval_secs: None,
+            },
+        );
+        println!("{{}}");
+        return 0;
+    }
+
+    let has_legacy = crate::agents_md::load_policy_for_workspace(&workspace, agents_md)
+        .map(|c| c.block_count > 0)
+        .unwrap_or(true);
+    match crate::protocol::pre_check_ex(
+        &workspace,
+        &kernel_bin,
+        agents_md,
+        session_id.as_deref(),
+        tool_name,
+        &tool_input,
+        crate::protocol::CallContext {
+            tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
+            cwd: hook_cwd.as_deref(),
+            agent_id: explicit_agent,
+            wait_approval_secs,
+        },
+    ) {
+        Ok(Some(dec)) => {
+            if !dec.allow && !is_observe {
+                let ids: Vec<&str> = dec.violations.iter().map(|(id, _)| id.as_str()).collect();
+                let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+                let reason = format!(
+                    "[BLOCKED by LeanAgentGuard | theorem=checkFast_eq_allowed | code=protocolRuleViolated]\nReason: Protocol rule(s) [{}] not satisfied for '{tool_name}'.\nRepair Hint: {}",
+                    ids.join(", "),
+                    hints.join("\n")
+                );
+                return emit_gemini_deny(&reason, exit_code_on_deny);
+            } else if dec.allow && !has_legacy {
+                println!("{}", json!({"decision": "allow"}));
+                return 0;
+            }
+        }
+        Ok(None) => {}
+        Err(e) if !is_observe => {
+            return emit_gemini_deny(&format!("[BLOCKED by LeanAgentGuard] {e}"), exit_code_on_deny);
+        }
+        Err(_) => {}
+    }
+
     match store.eval_tool_with_cwd("gemini", tool_name, &tool_input, hook_cwd.as_deref()) {
         Ok(eval) if eval.decision == "allow" => {
             println!("{}", json!({"decision": "allow"}));

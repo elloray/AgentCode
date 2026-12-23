@@ -206,13 +206,54 @@ pub fn canonicalize_path(raw: &Path, workspace_root: &Path) -> Result<Vec<String
         cwd.join(workspace_root).join(raw)
     };
 
-    // First lexically resolve `.` and `..` so we can locate the deepest existing ancestor safely.
-    let lexical = lexical_normalize(&base)?;
+    // Resolve components left-to-right, expanding existing symlinks BEFORE applying `..`
+    // so `symlink_to_etc/../shadow` cannot fool lexical normalization!
+    let mut resolved = PathBuf::new();
+    for comp in base.components() {
+        match comp {
+            Component::RootDir => resolved.push(Path::new("/")),
+            Component::Prefix(p) => resolved.push(p.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+                    if meta.file_type().is_symlink() && !resolved.exists() {
+                        return Err(format!(
+                            "dangling symlink '{}' before '..' rejected (fail-closed)",
+                            resolved.display()
+                        ));
+                    }
+                    if resolved.exists() {
+                        resolved = std::fs::canonicalize(&resolved).map_err(|e| {
+                            format!("failed to canonicalize '{}': {e}", resolved.display())
+                        })?;
+                    }
+                }
+                resolved.pop();
+            }
+            Component::Normal(s) => {
+                let s_str = s
+                    .to_str()
+                    .ok_or_else(|| "non-UTF8 path segment".to_string())?;
+                if s_str.contains('\0') {
+                    return Err("NUL in path segment".to_string());
+                }
+                resolved.push(s_str);
+            }
+        }
+    }
 
-    // Walk upward until we find an existing ancestor to resolve symlinks via OS `realpath`.
-    let mut existing = lexical.as_path();
+    // Walk upward until we find the deepest existing ancestor to resolve symlinks via OS `realpath`.
+    let mut existing = resolved.as_path();
     let mut trailing: Vec<String> = Vec::new();
     while !existing.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(existing) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "dangling symlink '{}' rejected (fail-closed)",
+                    existing.display()
+                ));
+            }
+        }
         let name = existing
             .file_name()
             .and_then(|s| s.to_str())
@@ -223,19 +264,20 @@ pub fn canonicalize_path(raw: &Path, workspace_root: &Path) -> Result<Vec<String
             .ok_or_else(|| "path has no existing ancestor".to_string())?;
     }
 
-    let mut resolved = std::fs::canonicalize(existing)
+    let mut final_resolved = std::fs::canonicalize(existing)
         .map_err(|e| format!("failed to canonicalize ancestor '{}': {e}", existing.display()))?;
 
     for seg in trailing.into_iter().rev() {
         if seg == "." || seg == ".." || seg.is_empty() || seg.contains('\0') {
             return Err("invalid trailing segment".to_string());
         }
-        resolved.push(seg);
+        final_resolved.push(seg);
     }
 
-    path_to_segments(&resolved)
+    path_to_segments(&final_resolved)
 }
 
+#[allow(dead_code)]
 fn lexical_normalize(path: &Path) -> Result<PathBuf, String> {
     let mut out = PathBuf::new();
     for comp in path.components() {

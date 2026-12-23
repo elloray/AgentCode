@@ -24,12 +24,12 @@ unsafe extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
 }
 
-struct FlockGuard {
+pub(crate) struct FlockGuard {
     file: File,
 }
 
 impl FlockGuard {
-    fn acquire(lock_path: &Path) -> Result<Self, String> {
+    pub(crate) fn acquire(lock_path: &Path) -> Result<Self, String> {
         if let Some(parent) = lock_path.parent() {
             ensure_private_dir(parent)?;
         }
@@ -349,8 +349,8 @@ impl FenceStore {
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
             f.write_all(&bytes)
                 .map_err(|e| format!("failed writing temp state: {e}"))?;
-            f.flush()
-                .map_err(|e| format!("failed flushing temp state: {e}"))?;
+            f.sync_data()
+                .map_err(|e| format!("failed syncing temp state: {e}"))?;
         }
         std::fs::rename(&tmp, &target).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
@@ -955,23 +955,30 @@ impl FenceStore {
         }
 
         if parent_tainted {
-            if let Some(src) = parent_taint_sources.first() {
-                let taint_act = CanonicalAction::FsRead { path: src.clone() };
-                let (eval, next_rt) = kernel.evaluate_with_runtime(&taint_act)?;
-                let theorem = eval.violation.as_ref().map(|v| v.theorem.clone());
-                let entry = child_audit.append(
-                    "inherit",
-                    "eval",
-                    Some(taint_act),
-                    None,
-                    Some(eval.decision.clone()),
-                    theorem,
-                )?;
-                child_snap.audit_seq = entry.seq;
-                child_snap.audit_hash = entry.hash;
-                child_snap.runtime = next_rt;
-                child_snap.state = serde_json::to_value(&eval.state).unwrap_or(child_snap.state);
+            let (r, next_rt) = kernel.host_event_with_runtime(
+                json!({"kind": "inheritTaint", "sources": parent_taint_sources}),
+            )?;
+            if r.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                return Err(format!(
+                    "failed propagating parent secret taint to subsession '{child_id}' (fail-closed): {r}"
+                ));
             }
+            let entry = child_audit.append_full(
+                "inherit",
+                "inheritTaint",
+                None,
+                None,
+                None,
+                Some(parent_taint_sources.clone()),
+                None,
+                None,
+                None,
+                None,
+            )?;
+            child_snap.audit_seq = entry.seq;
+            child_snap.audit_hash = entry.hash;
+            child_snap.runtime = next_rt;
+            child_snap.state = r.get("state").cloned().unwrap_or(child_snap.state);
         }
 
         self.write_snapshot_atomic(&child_snap)?;
@@ -1092,25 +1099,14 @@ fn extract_string_vec(resp: &Value, field: &str) -> Vec<String> {
 }
 
 fn read_audit_tail(path: &Path) -> Result<(u64, String), String> {
-    if !path.exists() {
-        return Ok((0, GENESIS_HASH.to_string()));
-    }
-    let file = File::open(path)
-        .map_err(|e| format!("failed opening audit log '{}': {e}", path.display()))?;
-    let mut seq = 0u64;
-    let mut hash = GENESIS_HASH.to_string();
-    for (idx, line_res) in BufReader::new(file).lines().enumerate() {
-        let l = line_res.map_err(|e| format!("line {}: {e}", idx + 1))?;
-        let trimmed = l.trim();
-        if trimmed.is_empty() {
-            continue;
+    match crate::protocol::read_last_jsonl_entry(path)? {
+        None => Ok((0, GENESIS_HASH.to_string())),
+        Some(v) => {
+            let entry: AuditEntry = serde_json::from_value(v)
+                .map_err(|e| format!("corrupted audit tail in '{}': {e}", path.display()))?;
+            Ok((entry.seq, entry.hash))
         }
-        let entry: AuditEntry = serde_json::from_str(trimmed)
-            .map_err(|e| format!("corrupted audit log line {}: {e}", idx + 1))?;
-        seq = entry.seq;
-        hash = entry.hash;
     }
-    Ok((seq, hash))
 }
 
 /// Verifies SHA-256 chain integrity and replays every audit log entry into a fresh Lean 4 kernel.
@@ -1209,6 +1205,10 @@ fn replay_audit_log_into_kernel(
                     format!("line {line_no}: recordMilestone missing milestone")
                 })?;
                 kernel.record_milestone(name)?;
+            }
+            "inheritTaint" => {
+                let srcs = entry.scopes.clone().unwrap_or_default();
+                kernel.inherit_taint(&srcs)?;
             }
             "reset" => {
                 kernel.reset()?;

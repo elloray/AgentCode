@@ -278,6 +278,9 @@ def secretTaintGuard (secretNames : List String) : AtomicGuard := {
   onHostSlice := fun sl ev =>
     match ev with
     | .declassify => .taint false []
+    | .inheritTaint newSrcs =>
+      let (_, srcs) := match sl with | .taint t s => (t, s) | _ => (false, [])
+      .taint true (newSrcs ++ srcs)
     | _ => sl
 }
 
@@ -1475,5 +1478,95 @@ theorem subagent_scope_attenuation_sound (childScopes parentScopes : List CanonP
   simp only [List.any_eq_true] at hcInParent
   obtain ⟨par, hparMem, hparPref⟩ := hcInParent
   exact ⟨par, hparMem, isPrefixOfPath_trans par c p hparPref hcPref⟩
+
+/-! ## Catalog Completeness Theorems (Every Cataloged Atomic Theorem Proven with Zero `sorry`) -/
+
+/-- `guard/delete-approval`: allowing `.fsDelete path` requires `deleteApprovalTag path ∈ toks`. -/
+theorem atomic_delete_requires_approval (toks : List String) (sl' : PluginSlice) (path : CanonPath)
+    (h : deleteApprovalGuard.stepSlice (.approvals toks) (.fsDelete path) = .ok sl') :
+    toks.contains (deleteApprovalTag path) = true := by
+  dsimp [deleteApprovalGuard] at h
+  cases hc : toks.contains (deleteApprovalTag path) <;> simp_all
+
+/-- `coding/force-push-approval`: allowing a force-push requires `forcePushApprovalTag repo branch ∈ toks`. -/
+theorem atomic_force_push_requires_approval (toks : List String) (sl' : PluginSlice)
+    (repo : CanonPath) (branch : String)
+    (h : forcePushApprovalGuard.stepSlice (.approvals toks) (.gitPush repo branch true) = .ok sl') :
+    toks.contains (forcePushApprovalTag repo branch) = true := by
+  dsimp [forcePushApprovalGuard] at h
+  cases hc : toks.contains (forcePushApprovalTag repo branch) <;> simp_all
+
+/-- `db/destructive-approval`: allowing destructive SQL requires `sqlApprovalTag table ∈ toks`. -/
+theorem atomic_destructive_sql_requires_approval (toks : List String) (sl' : PluginSlice)
+    (table : String)
+    (h : destructiveSqlApprovalGuard.stepSlice (.approvals toks) (.sqlQuery table true) = .ok sl') :
+    toks.contains (sqlApprovalTag table) = true := by
+  dsimp [destructiveSqlApprovalGuard] at h
+  cases hc : toks.contains (sqlApprovalTag table) <;> simp_all
+
+/-- `coding/read-before-write`: strict trace theorem covering both `.fsWrite` and `.fsCreate`. -/
+theorem atomic_read_before_write_trace (slₙ : PluginSlice) (pre post : List AgentAction) (path : CanonPath)
+    (h1 : GuardTrace (readBeforeWriteGuard true false) (.readHistory []) (pre ++ (.fsCreate path) :: post) slₙ) :
+    .fsRead path ∈ pre := by
+  obtain ⟨sₘ, hpre, hpost⟩ := guardTrace_split h1
+  obtain ⟨rpsₘ, hsₘ, hback⟩ := atomic_readHistory_trace_from_empty true false [] sₘ pre path hpre
+  subst hsₘ
+  cases hpost with
+  | cons hcreate _ =>
+    dsimp [readBeforeWriteGuard] at hcreate
+    have hcont : rpsₘ.contains path = true := by
+      cases hc : rpsₘ.contains path <;> simp_all
+    have hmem : path ∈ rpsₘ := List.contains_iff_mem.mp hcont
+    cases hback hmem with
+    | inl hempty => cases hempty
+    | inr hread => exact hread
+
+private theorem atomic_test_gate_stays_false (branches exemptExts : List String)
+    (slₙ : PluginSlice) (trace : List AgentAction)
+    (htrace : GuardTrace (testBeforePushGuard true branches exemptExts) (.testGate false) trace slₙ) :
+    ∀ repo branch force, branches.contains branch = true → .gitPush repo branch force ∉ trace := by
+  generalize hsl : PluginSlice.testGate false = sl₀ at htrace
+  induction htrace with
+  | nil _ => intro _ _ _ _ hm; cases hm
+  | @cons sl sl' sl'' a rest hstep _ ih =>
+    subst hsl
+    intro repo branch force hbr hm
+    have hsl' : sl' = .testGate false := by
+      cases a with
+      | fsWrite p | fsCreate p | fsDelete p =>
+        dsimp [testBeforePushGuard] at hstep
+        split at hstep <;> cases hstep <;> rfl
+      | gitPush r b f =>
+        dsimp [testBeforePushGuard] at hstep
+        split at hstep
+        · cases hstep
+        · cases hstep; rfl
+      | fsRead _ | gitRead _ _ | httpRequest _ _ _ | sqlQuery _ _ | mcpTool _ _ _ | unknown _ =>
+        dsimp [testBeforePushGuard] at hstep; cases hstep; rfl
+    cases hm with
+    | head =>
+      dsimp [testBeforePushGuard] at hstep
+      have hmem : branch ∈ branches := List.contains_iff_mem.mp hbr
+      simp [hmem] at hstep
+    | tail _ htail =>
+      exact ih hsl'.symm repo branch force hbr htail
+
+/-- `coding/test-before-push`: after ANY non-exempt write, no protected branch push can appear
+    anywhere later in the trace until a trusted `HostEvent.recordTestPass` resets the gate. -/
+theorem atomic_test_before_push_trace (branches exemptExts : List String) (tp₀ : Bool)
+    (slₙ : PluginSlice) (pre post : List AgentAction) (path : CanonPath)
+    (hnonExempt : pathHasAnyExt exemptExts path = false)
+    (htrace : GuardTrace (testBeforePushGuard true branches exemptExts) (.testGate tp₀) (pre ++ (.fsWrite path) :: post) slₙ) :
+    ∀ repo branch force, branches.contains branch = true → .gitPush repo branch force ∉ post := by
+  obtain ⟨sₘ, _, hpost⟩ := guardTrace_split htrace
+  cases hpost with
+  | @cons _ sl1 _ _ _ hwrite hrest =>
+    have hs1 : sl1 = PluginSlice.testGate false := by
+      dsimp [testBeforePushGuard] at hwrite
+      simp only [hnonExempt, Bool.false_eq_true, ↓reduceIte] at hwrite
+      cases hwrite
+      rfl
+    rw [hs1] at hrest
+    exact atomic_test_gate_stays_false branches exemptExts slₙ post hrest
 
 end AgentGuard

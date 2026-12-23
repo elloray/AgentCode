@@ -289,10 +289,11 @@ pub fn merge_claude_settings_json(
         pre_arr.push(guard_entry);
     }
 
-    // Also wire PostToolUse hook for verified Bash test-pass auto-unlocking!
+    // PostToolUse on EVERY guarded tool: commits real results for protocol rules
+    // (and still auto-unlocks verified Bash test passes).
     let post_cmd = hook_command.replacen(" hook ", " post-hook ", 1);
     let post_entry = json!({
-        "matcher": "Bash",
+        "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|WebFetch|LS|Glob|Grep|mcp__.*",
         "hooks": [
             {
                 "type": "command",
@@ -422,7 +423,14 @@ pub fn merge_cursor_hooks_json(
         .as_object_mut()
         .ok_or("'hooks' in .cursor/hooks.json is not a JSON object")?;
 
-    for event in ["beforeShellExecution", "beforeMCPExecution", "beforeReadFile"] {
+    for event in [
+        "beforeShellExecution",
+        "beforeMCPExecution",
+        "beforeReadFile",
+        "afterMCPExecution",
+        "afterShellExecution",
+        "afterFileEdit",
+    ] {
         let arr = hooks_obj
             .entry(event)
             .or_insert_with(|| json!([]))
@@ -544,38 +552,40 @@ pub fn merge_gemini_settings_json(
     let hooks_obj = hooks_val
         .as_object_mut()
         .ok_or("'hooks' in .gemini/settings.json is not a JSON object")?;
-    let before_arr = hooks_obj
-        .entry("BeforeTool")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or("'hooks.BeforeTool' in .gemini/settings.json is not a JSON array")?;
+    for event in ["BeforeTool", "AfterTool"] {
+        let arr = hooks_obj
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| format!("'hooks.{event}' in .gemini/settings.json is not a JSON array"))?;
 
-    let entry = json!({
-        "matcher": ".*",
-        "hooks": [
-            {
-                "type": "command",
-                "command": gemini_hook_cmd
-            }
-        ]
-    });
-    let idx = before_arr.iter().position(|item| {
-        item.get("hooks")
-            .and_then(|h| h.as_array())
-            .map(|arr| {
-                arr.iter().any(|x| {
-                    x.get("command")
-                        .and_then(|c| c.as_str())
-                        .map(|s| s.contains("agent-guard-proxy gemini-hook"))
-                        .unwrap_or(false)
+        let entry = json!({
+            "matcher": ".*",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": gemini_hook_cmd
+                }
+            ]
+        });
+        let idx = arr.iter().position(|item| {
+            item.get("hooks")
+                .and_then(|h| h.as_array())
+                .map(|harr| {
+                    harr.iter().any(|x| {
+                        x.get("command")
+                            .and_then(|c| c.as_str())
+                            .map(|s| s.contains("agent-guard-proxy gemini-hook"))
+                            .unwrap_or(false)
+                    })
                 })
-            })
-            .unwrap_or(false)
-    });
-    if let Some(i) = idx {
-        before_arr[i] = entry;
-    } else {
-        before_arr.push(entry);
+                .unwrap_or(false)
+        });
+        if let Some(i) = idx {
+            arr[i] = entry;
+        } else {
+            arr.push(entry);
+        }
     }
     Ok(root)
 }

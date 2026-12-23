@@ -346,7 +346,7 @@ fn classify_pending_action(sid: &str, entry: &AuditEntry) -> Option<PendingActio
         });
     }
     match entry.violation_code.as_deref() {
-        Some("writeLoopExceeded") => Some(PendingAction {
+        Some("writeLoopCircuitBroken") | Some("writeLoopExceeded") => Some(PendingAction {
             session_id: sid.to_string(),
             kind: ActionKind::AntiLoop,
         }),
@@ -354,7 +354,9 @@ fn classify_pending_action(sid: &str, entry: &AuditEntry) -> Option<PendingActio
             session_id: sid.to_string(),
             kind: ActionKind::BlastRadius,
         }),
-        Some("secretTaintExfilBlocked") | Some("secretTaintMcpBlocked") => Some(PendingAction {
+        Some("taintExfiltrationBlocked")
+        | Some("secretTaintExfilBlocked")
+        | Some("secretTaintMcpBlocked") => Some(PendingAction {
             session_id: sid.to_string(),
             kind: ActionKind::SecretTaint,
         }),

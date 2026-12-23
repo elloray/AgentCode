@@ -520,6 +520,8 @@ def applyHostEvent (s : GuardState) : HostEvent → GuardState
   | .extendBlastRadius _ => s
   | .recordMilestone name =>
     { s with milestones := if s.milestones.contains name then s.milestones else name :: s.milestones }
+  | .inheritTaint srcs =>
+    { s with secretTainted := true, taintSources := srcs ++ s.taintSources }
 
 /-! ## Static Policy Audit (`auditPolicy`) -/
 
@@ -547,22 +549,44 @@ def findDuplicateRuleIds : List CustomRule → List String → List String
     else
       findDuplicateRuleIds rest (r.id :: seen)
 
+/-- Expands bundle IDs in `usePlugins` so static audit inspects active bundle plugins accurately. -/
+private def expandUseBundles (ps : List String) : List String :=
+  ps.foldl (fun acc p =>
+    match p with
+    | "bundle/research-agent" =>
+      acc ++ ["guard/fail-closed-unknown", "net/host-allowlist", "db/readonly", "guard/step-budget"]
+    | "bundle/coding-practical" =>
+      acc ++ ["guard/step-budget", "guard/fail-closed-unknown", "flow/phase-gate",
+              "guard/workspace-sandbox", "guard/protect-paths", "flow/scope-lock",
+              "coding/read-before-overwrite", "flow/blast-radius", "flow/anti-loop",
+              "coding/test-before-push", "coding/force-push-approval", "guard/delete-approval",
+              "net/secret-taint", "net/host-allowlist", "db/destructive-approval"]
+    | "bundle/coding-strict" =>
+      acc ++ ["guard/step-budget", "guard/fail-closed-unknown", "flow/phase-gate",
+              "guard/workspace-sandbox", "guard/protect-paths", "flow/scope-lock",
+              "coding/read-before-write", "flow/blast-radius", "flow/anti-loop",
+              "coding/test-before-push", "coding/force-push-approval", "guard/delete-approval",
+              "net/secret-taint", "net/host-allowlist", "db/destructive-approval"]
+    | other => acc ++ [other]
+  ) []
+
 /-- Static policy consistency & safety audit executed when loading `AGENTS.md`. -/
 def auditPolicy (pol : Policy) : List PolicyAuditFinding :=
+  let activeUse := expandUseBundles pol.usePlugins
   let f1 :=
-    if pol.workspaceRoot.isEmpty && (pol.usePlugins.isEmpty || pol.usePlugins.contains "guard/workspace-sandbox") then
+    if pol.workspaceRoot.isEmpty && (activeUse.isEmpty || activeUse.contains "guard/workspace-sandbox") then
       [{ severity := "error"
          code := "emptyWorkspaceRoot"
          message := "workspaceRoot is empty (would match filesystem root '/')." }]
     else []
   let f2 :=
-    if pol.maxSteps == 0 && (pol.usePlugins.isEmpty || pol.usePlugins.contains "guard/step-budget") then
+    if pol.maxSteps == 0 && (activeUse.isEmpty || activeUse.contains "guard/step-budget") then
       [{ severity := "error"
          code := "zeroStepBudget"
          message := "maxSteps is 0; every agent action would be deadlocked." }]
     else []
   let f3 :=
-    if pol.secretNames.isEmpty && (pol.usePlugins.isEmpty || pol.usePlugins.contains "net/secret-taint") then
+    if pol.secretNames.isEmpty && (activeUse.isEmpty || activeUse.contains "net/secret-taint") then
       [{ severity := "warning"
          code := "emptySecretNames"
          message := "secretNames is empty; secret-taint exfiltration protection will never trigger." }]

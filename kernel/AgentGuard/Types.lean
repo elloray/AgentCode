@@ -53,6 +53,7 @@ inductive HostEvent where
   | resetWriteStreak
   | extendBlastRadius (extra : Nat)
   | recordMilestone (name : String)
+  | inheritTaint (sources : List CanonPath)
   deriving Repr, BEq, DecidableEq
 
 /-- Action kind matcher for Layer-2 declarative custom rules & generalized temporal plugins. -/

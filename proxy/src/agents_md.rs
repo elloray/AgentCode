@@ -179,6 +179,26 @@ fn or_opt_bool(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     }
 }
 
+fn expand_preset_to_atomic_plugins(preset: &str) -> Vec<String> {
+    let base = preset.split('@').next().unwrap_or(preset);
+    match base {
+        "core/sandbox" => vec![
+            "guard/fail-closed-unknown".into(),
+            "guard/workspace-sandbox".into(),
+            "guard/step-budget".into(),
+        ],
+        "core/anti-exfiltration" => vec![
+            "guard/protect-paths".into(),
+            "net/secret-taint".into(),
+            "net/host-allowlist".into(),
+        ],
+        "coding/strict" => vec!["bundle/coding-strict".into()],
+        "db/readonly" => vec!["db/readonly".into()],
+        "ops/high-assurance" => vec!["bundle/coding-strict".into()],
+        _ => vec![],
+    }
+}
+
 /// Monotonically layers a project `AGENTS.md` policy on top of a user-wide `global.md` baseline:
 /// global secrets, immutable paths, protected branches, custom rules, plugins, and stricter caps
 /// are always preserved so a project policy cannot silently drop personal safety baselines.
@@ -198,11 +218,19 @@ pub fn merge_global_and_project(
     merge_unique(&mut proj.policy.protected_branches, global.policy.protected_branches);
     merge_unique(&mut proj.policy.test_exempt_exts, global.policy.test_exempt_exts);
 
-    // Combine extends / microkernel use_plugins without forcing incompatible mode switches
+    // Combine extends / microkernel use_plugins monotonically even when global uses `extends:`
+    // and project uses `use:` (prevents silently dropping global safety baselines!).
     if !proj.policy.use_plugins.is_empty() && !global.policy.use_plugins.is_empty() {
         let mut combined = global.policy.use_plugins;
         merge_unique(&mut combined, proj.policy.use_plugins);
         proj.policy.use_plugins = combined;
+    } else if !proj.policy.use_plugins.is_empty() && !global.policy.extends.is_empty() {
+        let mut expanded: Vec<String> = Vec::new();
+        for ext in &global.policy.extends {
+            merge_unique(&mut expanded, expand_preset_to_atomic_plugins(ext));
+        }
+        merge_unique(&mut expanded, proj.policy.use_plugins);
+        proj.policy.use_plugins = expanded;
     } else if proj.policy.use_plugins.is_empty() && proj.policy.extends.is_empty() {
         proj.policy.extends = global.policy.extends;
         proj.policy.use_plugins = global.policy.use_plugins;
@@ -210,6 +238,12 @@ pub fn merge_global_and_project(
         let mut combined = global.policy.extends;
         merge_unique(&mut combined, proj.policy.extends);
         proj.policy.extends = combined;
+    } else if !proj.policy.extends.is_empty() && !global.policy.use_plugins.is_empty() {
+        let mut expanded: Vec<String> = global.policy.use_plugins;
+        for ext in &proj.policy.extends {
+            merge_unique(&mut expanded, expand_preset_to_atomic_plugins(ext));
+        }
+        proj.policy.use_plugins = expanded;
     }
 
     // Strictest positive caps & boolean safety gates
@@ -767,6 +801,24 @@ fn maybe_auto_protect(
     workspace: &Path,
     agents_md_path: Option<&Path>,
 ) -> Result<bool, String> {
+    // Also self-protect local hook & MCP wiring files if they exist in the workspace
+    // so an agent cannot silently remove the guard hooks from `.claude/` / `.cursor/` / `.gemini/`.
+    for rel in [
+        ".claude/settings.json",
+        ".cursor/hooks.json",
+        ".cursor/mcp.json",
+        ".gemini/settings.json",
+    ] {
+        let candidate = workspace.join(rel);
+        if candidate.exists() {
+            if let Ok(canon) = canonicalize_path(&candidate, workspace) {
+                if !policy.protected_paths.contains(&canon) {
+                    policy.protected_paths.push(canon);
+                }
+            }
+        }
+    }
+
     let Some(p) = agents_md_path else {
         return Ok(false);
     };

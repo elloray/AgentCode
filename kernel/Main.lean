@@ -258,6 +258,24 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
     ]
     (st', resp)
 
+  | .ok "protocolCheck" =>
+    (st, Protocol.handleProtocolCheck req)
+
+  | .ok "protocolAudit" =>
+    (st, Protocol.handleProtocolAudit req)
+
+  | .ok "protocolInitFast" =>
+    (st, Protocol.handleProtocolInitFast req)
+
+  | .ok "protocolEvalFast" =>
+    (st, Protocol.handleProtocolEvalFast req)
+
+  | .ok "protocolCommitFast" =>
+    (st, Protocol.handleProtocolCommitFast req)
+
+  | .ok "protocolPresets" =>
+    (st, Protocol.handleProtocolPresets)
+
   | .ok other =>
     (st, errResp s!"unknown cmd: {other}")
 
