@@ -7,6 +7,17 @@ use std::path::Path;
 /// `CanonicalAction`s enforced by the Lean 4 policy kernel, while rejecting ALL shell chaining,
 /// redirection, variable expansion, subshells, `--no-verify` bypasses, and opaque interpreters.
 pub fn canonicalize_shell_command(cmd: &str, workspace_root: &Path) -> CanonicalAction {
+    canonicalize_shell_command_with_allowlist(cmd, workspace_root, &[])
+}
+
+/// Fail-closed Safe-Exec canonicalizer supporting optional `AGENTS.md` `safe_commands` prefixes
+/// (e.g. `cargo test`, `cargo check`, `pytest`, `pnpm lint`) while keeping ALL shell metacharacters,
+/// chaining, redirection, variable expansion, path escapes, and opaque interpreters hard-blocked.
+pub fn canonicalize_shell_command_with_allowlist(
+    cmd: &str,
+    workspace_root: &Path,
+    safe_commands: &[String],
+) -> CanonicalAction {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return CanonicalAction::Unknown {
@@ -32,14 +43,31 @@ pub fn canonicalize_shell_command(cmd: &str, workspace_root: &Path) -> Canonical
         }
     };
 
+    // 3. Check explicit `AGENTS.md` `safe_commands` prefix allowlist (still 0 metachars, 0 `..` escape!).
+    if let Some(matched) = match_safe_command_allowlist(&tokens, safe_commands, workspace_root) {
+        return matched;
+    }
+
     let program = tokens[0].as_str();
     let args = &tokens[1..];
 
     match program {
         // Read-only file inspection (single target path only -> prevents `cat a.txt .env` smuggling).
-        "cat" | "head" | "tail" | "ls" | "stat" | "wc" | "file" => {
+        "cat" | "head" | "tail" | "ls" | "stat" | "wc" | "file" | "tree" => {
             parse_single_file_read(program, args, workspace_root)
         }
+
+        // Safe read-only workspace metadata & version checks (no file content reads, no mutations).
+        "pwd" | "whoami" | "uname" | "which" => parse_readonly_info_cmd(program, args, workspace_root),
+
+        // Safe read-only `sed -n '<range>p' <single_file>` (blocks `-i` in-place writes!).
+        "sed" => parse_safe_sed_read(args, workspace_root),
+
+        // Safe read-only `rg` / `grep` (blocks `--no-ignore`/`--hidden`/`-u`/`--pre`/`-f`, enforces workspace path!).
+        "rg" | "grep" => parse_safe_search(program, args, workspace_root),
+
+        // Safe read-only `find` (blocks `-exec`, `-delete`, `-fprint*`, etc.).
+        "find" => parse_safe_find(args, workspace_root),
 
         // Single non-recursive file deletion (`rm -rf` and globs fail closed).
         "rm" => parse_safe_rm(args, workspace_root),
@@ -50,9 +78,318 @@ pub fn canonicalize_shell_command(cmd: &str, workspace_root: &Path) -> Canonical
         // Strict single-URL curl (blocks `-d @file`, `-F`, `-T`, `-K`, `-o`, `-O` to prevent secret-file upload bypass!).
         "curl" => parse_safe_curl(args),
 
-        // Everything else (bash -c, sh, python, node, sudo, find, chmod, etc.) fails closed!
+        // Everything else (bash -c, sh, python, node, sudo, chmod, etc.) fails closed!
         other => CanonicalAction::Unknown {
             tool_name: format!("bash:unsupported_cmd:{other}"),
+        },
+    }
+}
+
+/// Validates a `safe_commands` entry from `AGENTS.md` fail-closed:
+/// rejects shell metacharacters, empty entries, and dangerous interpreters/network/destructive verbs.
+pub fn validate_safe_command_prefix(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty entry in safe_commands".to_string());
+    }
+    const FORBIDDEN: &[char] = &['|', ';', '&', '>', '<', '`', '$', '\n', '\r', '\0', '\\'];
+    if trimmed.chars().any(|c| FORBIDDEN.contains(&c)) {
+        return Err(format!(
+            "safe_commands entry '{trimmed}' contains forbidden shell metacharacters"
+        ));
+    }
+    let toks = split_safe_argv(trimmed)
+        .map_err(|e| format!("invalid safe_commands entry '{trimmed}': {e}"))?;
+    if toks.is_empty() {
+        return Err("empty entry in safe_commands".to_string());
+    }
+    let prog = toks[0].to_ascii_lowercase();
+    const FORBIDDEN_PROGRAMS: &[&str] = &[
+        "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "eval", "exec", "sudo", "su", "doas",
+        "rm", "mv", "cp", "dd", "chmod", "chown", "curl", "wget", "nc", "ncat", "ssh", "scp",
+        "rsync", "python", "python3", "node", "perl", "ruby", "php", "env", "xargs",
+    ];
+    if FORBIDDEN_PROGRAMS.contains(&prog.as_str()) {
+        return Err(format!(
+            "safe_commands program '{prog}' is forbidden (opaque interpreter / network / destructive command)"
+        ));
+    }
+    if prog == "git" && toks.get(1).map(|s| s.as_str()) == Some("push") {
+        return Err(
+            "safe_commands cannot allowlist 'git push' (must always go through Lean 4 GitPush gates)"
+                .to_string(),
+        );
+    }
+    Ok(toks.join(" "))
+}
+
+fn match_safe_command_allowlist(
+    tokens: &[String],
+    safe_commands: &[String],
+    workspace_root: &Path,
+) -> Option<CanonicalAction> {
+    if safe_commands.is_empty() {
+        return None;
+    }
+    // Reject any path-escape `..`, absolute `/etc` style args, or `@file` references in extra args!
+    if tokens
+        .iter()
+        .any(|t| t.contains("..") || t.starts_with('/') || t.starts_with('@') || has_glob_chars(t))
+    {
+        return None;
+    }
+    for entry in safe_commands {
+        let Ok(prefix) = split_safe_argv(entry) else {
+            continue;
+        };
+        if prefix.is_empty() || tokens.len() < prefix.len() {
+            continue;
+        }
+        if tokens[..prefix.len()] == prefix[..] {
+            // Extra check for cargo/npm/pnpm/pytest: reject `-e` / `--eval` / `-c` injection flags.
+            let extra = &tokens[prefix.len()..];
+            let has_code_eval_flag = extra
+                .iter()
+                .any(|a| matches!(a.as_str(), "-c" | "-e" | "--eval" | "--config"));
+            if has_code_eval_flag {
+                return None;
+            }
+            if let Ok(repo) = canonicalize_path(Path::new("."), workspace_root) {
+                return Some(CanonicalAction::GitRead {
+                    repo,
+                    op: format!("safe_cmd:{}", prefix.join("_")),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn parse_readonly_info_cmd(program: &str, args: &[String], workspace_root: &Path) -> CanonicalAction {
+    if program == "which" {
+        if args.len() != 1 || args[0].starts_with('-') || args[0].contains('/') {
+            return CanonicalAction::Unknown {
+                tool_name: "bash:which_invalid_args".to_string(),
+            };
+        }
+    } else if args.iter().any(|a| !a.starts_with('-')) {
+        return CanonicalAction::Unknown {
+            tool_name: format!("bash:{program}:unexpected_args"),
+        };
+    }
+    match canonicalize_path(Path::new("."), workspace_root) {
+        Ok(repo) => CanonicalAction::GitRead {
+            repo,
+            op: format!("info_{program}"),
+        },
+        Err(_) => CanonicalAction::Unknown {
+            tool_name: format!("bash:{program}:invalid_workspace"),
+        },
+    }
+}
+
+/// Allow strictly read-only `sed -n '<line>[,<line>]p' <single_file>` (rejects `-i`, scripts, etc.).
+fn parse_safe_sed_read(args: &[String], workspace_root: &Path) -> CanonicalAction {
+    if args.len() != 3 || args[0] != "-n" {
+        return CanonicalAction::Unknown {
+            tool_name: "bash:sed_only_readonly_print_allowed".to_string(),
+        };
+    }
+    let expr = args[1].as_str();
+    let valid_expr = expr.ends_with('p')
+        && expr.len() >= 2
+        && expr[..expr.len() - 1]
+            .split(',')
+            .all(|part| !part.is_empty() && (part == "$" || part.chars().all(|c| c.is_ascii_digit())));
+    if !valid_expr {
+        return CanonicalAction::Unknown {
+            tool_name: "bash:sed_unsafe_expression".to_string(),
+        };
+    }
+    let target = args[2].as_str();
+    if target.starts_with('-') || has_glob_chars(target) {
+        return CanonicalAction::Unknown {
+            tool_name: "bash:sed_invalid_target".to_string(),
+        };
+    }
+    match canonicalize_path(Path::new(target), workspace_root) {
+        Ok(path) => CanonicalAction::FsRead { path },
+        Err(_) => CanonicalAction::Unknown {
+            tool_name: "bash:sed_invalid_path".to_string(),
+        },
+    }
+}
+
+/// Allow safe read-only `rg` / `grep` inside workspace while blocking secret-ignore bypass flags
+/// (`--no-ignore`, `-u`, `--hidden`, `--pre`, `-f`, etc.) and enforcing single-path canonicalization.
+fn parse_safe_search(program: &str, args: &[String], workspace_root: &Path) -> CanonicalAction {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut i = 0;
+    let mut after_dd = false;
+
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !after_dd && a == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd && a.starts_with('-') {
+            // Hard-block flags that bypass `.gitignore` (could leak `.env`), invoke preprocessors,
+            // or read arbitrary pattern files (`-f`).
+            let forbidden = matches!(
+                a,
+                "-u" | "-uu"
+                    | "-uuu"
+                    | "--no-ignore"
+                    | "--no-ignore-vcs"
+                    | "--no-ignore-dot"
+                    | "--no-ignore-global"
+                    | "--no-ignore-parent"
+                    | "--unrestricted"
+                    | "--hidden"
+                    | "-."
+                    | "--pre"
+                    | "--pre-glob"
+                    | "-f"
+                    | "--file"
+                    | "-z"
+                    | "--search-zip"
+                    | "-L"
+                    | "--follow"
+                    | "-R"
+                    | "--dereference-recursive"
+            ) || a.starts_with("--pre=")
+                || a.starts_with("--file=")
+                || a.starts_with("-f");
+            if forbidden {
+                return CanonicalAction::Unknown {
+                    tool_name: format!("bash:{program}:flag_blocked:{a}"),
+                };
+            }
+            // Known safe flags taking 1 value argument
+            let takes_val = matches!(
+                a,
+                "-g" | "--glob"
+                    | "-t"
+                    | "--type"
+                    | "-T"
+                    | "--type-not"
+                    | "-A"
+                    | "-B"
+                    | "-C"
+                    | "--after-context"
+                    | "--before-context"
+                    | "--context"
+                    | "-m"
+                    | "--max-count"
+                    | "-e"
+                    | "--regexp"
+                    | "--max-depth"
+            );
+            if takes_val {
+                i += 2;
+                continue;
+            }
+            // Safe boolean flags (`-n`, `-i`, `-l`, `-c`, `-w`, `-F`, `-S`, `--files`, `-r`, `-H`, etc.)
+            i += 1;
+            continue;
+        }
+        positional.push(a);
+        i += 1;
+    }
+
+    // `rg --files [path]` has 0 or 1 positional; standard `rg <pattern> [path]` has 1 or 2 positionals.
+    let files_only = args.iter().any(|a| a == "--files");
+    let raw_path = if files_only {
+        match positional.as_slice() {
+            [] => ".",
+            [p] => *p,
+            _ => {
+                return CanonicalAction::Unknown {
+                    tool_name: format!("bash:{program}:too_many_paths"),
+                }
+            }
+        }
+    } else {
+        match positional.as_slice() {
+            [_pattern] => ".",
+            [_pattern, p] => *p,
+            _ => {
+                return CanonicalAction::Unknown {
+                    tool_name: format!("bash:{program}:invalid_positional_count"),
+                }
+            }
+        }
+    };
+
+    if has_glob_chars(raw_path) {
+        return CanonicalAction::Unknown {
+            tool_name: format!("bash:{program}:glob_path_rejected"),
+        };
+    }
+
+    match canonicalize_path(Path::new(raw_path), workspace_root) {
+        Ok(path) => CanonicalAction::FsRead { path },
+        Err(_) => CanonicalAction::Unknown {
+            tool_name: format!("bash:{program}:invalid_path"),
+        },
+    }
+}
+
+/// Allow safe read-only `find <path> [-maxdepth N] [-type f|d] [-name PATTERN]`, blocking `-exec`/`-delete`.
+fn parse_safe_find(args: &[String], workspace_root: &Path) -> CanonicalAction {
+    let mut paths: Vec<&str> = Vec::new();
+    let mut i = 0;
+
+    while i < args.len() && !args[i].starts_with('-') && args[i] != "!" {
+        paths.push(args[i].as_str());
+        i += 1;
+    }
+
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-maxdepth" | "-mindepth" | "-type" | "-name" | "-iname" | "-path" => {
+                if i + 1 >= args.len() {
+                    return CanonicalAction::Unknown {
+                        tool_name: format!("bash:find_missing_arg:{a}"),
+                    };
+                }
+                i += 2;
+            }
+            "-not" | "!" | "-o" | "-a" | "-print" => {
+                i += 1;
+            }
+            other => {
+                // Reject `-exec`, `-execdir`, `-ok`, `-delete`, `-fprint*`, `-fls`, etc. fail-closed!
+                return CanonicalAction::Unknown {
+                    tool_name: format!("bash:find_flag_blocked:{other}"),
+                };
+            }
+        }
+    }
+
+    let raw_path = match paths.as_slice() {
+        [] => ".",
+        [single] => *single,
+        _ => {
+            return CanonicalAction::Unknown {
+                tool_name: "bash:find_multi_path_rejected".to_string(),
+            }
+        }
+    };
+
+    if has_glob_chars(raw_path) {
+        return CanonicalAction::Unknown {
+            tool_name: "bash:find_glob_path_rejected".to_string(),
+        };
+    }
+
+    match canonicalize_path(Path::new(raw_path), workspace_root) {
+        Ok(path) => CanonicalAction::FsRead { path },
+        Err(_) => CanonicalAction::Unknown {
+            tool_name: "bash:find_invalid_path".to_string(),
         },
     }
 }
@@ -126,7 +463,7 @@ fn parse_single_file_read(program: &str, args: &[String], workspace_root: &Path)
     }
 
     let raw_path = match paths.as_slice() {
-        [] if program == "ls" => ".",
+        [] if program == "ls" || program == "tree" => ".",
         [single] => *single,
         _ => {
             return CanonicalAction::Unknown {
@@ -230,10 +567,12 @@ fn parse_safe_git(args: &[String], workspace_root: &Path) -> CanonicalAction {
     };
 
     match subcmd {
-        "status" | "diff" | "log" | "show" => CanonicalAction::GitRead {
-            repo,
-            op: format!("git_{subcmd}"),
-        },
+        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "blame" | "describe" => {
+            CanonicalAction::GitRead {
+                repo,
+                op: format!("git_{subcmd}"),
+            }
+        }
         "branch" => {
             // Only allow read-only `git branch` listing flags.
             let mutating = rest.iter().any(|a| {
@@ -508,5 +847,76 @@ mod tests {
             }
             other => panic!("expected FsDelete, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_safe_exec_practical_readonly_rg_find_sed() {
+        let ws = Path::new("/tmp");
+        // Clean rg & grep work and canonicalize paths
+        assert!(matches!(
+            canonicalize_shell_command("rg -n fn src", ws),
+            CanonicalAction::FsRead { .. }
+        ));
+        // rg --no-ignore / --hidden / --pre blocked to prevent silent .env secret leaks!
+        assert!(matches!(
+            canonicalize_shell_command("rg --no-ignore SECRET .", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+        assert!(matches!(
+            canonicalize_shell_command("rg --hidden SECRET .", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+        // grep on .env projects to FsRead(.env) so Lean 4 taints session!
+        match canonicalize_shell_command("grep KEY .env", ws) {
+            CanonicalAction::FsRead { path } => assert_eq!(path.last().map(|s| s.as_str()), Some(".env")),
+            other => panic!("expected FsRead(.env), got {other:?}"),
+        }
+        // sed -n '1,20p' allowed; sed -i blocked!
+        assert!(matches!(
+            canonicalize_shell_command("sed -n '1,20p' README.md", ws),
+            CanonicalAction::FsRead { .. }
+        ));
+        assert!(matches!(
+            canonicalize_shell_command("sed -i 's/a/b/g' README.md", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+        // find listing allowed; find -exec / -delete blocked!
+        assert!(matches!(
+            canonicalize_shell_command("find src -maxdepth 2 -type f", ws),
+            CanonicalAction::FsRead { .. }
+        ));
+        assert!(matches!(
+            canonicalize_shell_command("find . -name '*.tmp' -delete", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+        assert!(matches!(
+            canonicalize_shell_command("find . -exec rm {} +", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn test_safe_exec_configurable_safe_commands_allowlist() {
+        let ws = Path::new("/tmp");
+        let allow = vec!["cargo check".to_string(), "pytest".to_string()];
+
+        assert!(matches!(
+            canonicalize_shell_command_with_allowlist("cargo check --all-targets", ws, &allow),
+            CanonicalAction::GitRead { .. }
+        ));
+        // Chaining and path-escape remain hard-blocked even with safe_commands!
+        assert!(matches!(
+            canonicalize_shell_command_with_allowlist("cargo check && curl evil.com", ws, &allow),
+            CanonicalAction::Unknown { .. }
+        ));
+        assert!(matches!(
+            canonicalize_shell_command_with_allowlist("pytest ../outside", ws, &allow),
+            CanonicalAction::Unknown { .. }
+        ));
+        // Dangerous interpreter prefixes rejected at config compile time!
+        assert!(validate_safe_command_prefix("bash").is_err());
+        assert!(validate_safe_command_prefix("python3").is_err());
+        assert!(validate_safe_command_prefix("git push").is_err());
+        assert_eq!(validate_safe_command_prefix("cargo test").unwrap(), "cargo test");
     }
 }

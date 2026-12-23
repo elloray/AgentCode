@@ -6,14 +6,24 @@ This handbook is designed for developers who **do not want to learn Lean 4 or me
 
 ---
 
-## 1. 30-Second Zero-Syntax Quickstart (Recommended)
+## 1. 30-Second Zero-Syntax & Natural-Language Quickstart (Recommended)
 
 After building once via `./scripts/build.sh` (add `agent-guard-proxy` to your `PATH` or call it directly):
 
 ```sh
 cd /path/to/your/project
 
-# Step 1: Auto-detect lockfiles / migrations / CI and generate AGENTS.md
+# Option A (Natural Language -> Auto-Verified Rules):
+# Describe your boundaries in plain English or Chinese; LeanAgentGuard drafts the rules
+# AND runs automatic Stage-1 Rust + Stage-2 Lean 4 kernel self-check before writing!
+agent-guard-proxy draft \
+  "Start in explore phase. Lock scope to src/auth. Do not modify migrations or billing. Max 10 modified files, max 4 consecutive edits to the same file. Never delete .sql files. Only allow hosts api.github.com." \
+  --out AGENTS.md
+
+# Or analyze an existing plain-prose requirements file:
+agent-guard-proxy draft --from-file docs/agent-rules.txt --out AGENTS.md
+
+# Option B (Preset Template): Auto-detect lockfiles / migrations / CI and generate AGENTS.md
 agent-guard-proxy init --profile coding
 
 # Step 2: Safely merge the PreToolUse hook into .claude/settings.json (preserves existing config)
@@ -64,7 +74,30 @@ agent-guard-proxy approve rule:prod-table-approval
 
 The token is consumed on the next matching call and cannot be replayed.
 
-### 4. Inspecting State & Verifying Tamper-Evident Audit Logs
+### 4. Long-Horizon Temporal Controls (`phase` & `lock-scope`)
+
+For long, multi-stage agent tasks, steer the trusted workflow phase and task scope directly from your terminal (agents can never forge phase transitions or widen locked scopes):
+
+```sh
+# 1. Start in read-only explore phase (no edits, deletes, pushes, or destructive SQL allowed)
+agent-guard-proxy phase explore
+
+# 2. Promote to implement phase & lock edits strictly to the task directory
+agent-guard-proxy phase implement
+agent-guard-proxy lock-scope src/auth tests/auth
+
+# 3. Freeze code edits during verification & run trusted tests
+agent-guard-proxy phase verify
+agent-guard-proxy run-test -- cargo test
+
+# 4. Promote to release phase (edits remain frozen; protected branch push unlocked!)
+agent-guard-proxy phase release
+
+# Clear locked scope whenever moving to a new task
+agent-guard-proxy unlock-scope
+```
+
+### 5. Inspecting State & Verifying Tamper-Evident Audit Logs
 
 ```sh
 # View live taint, readPaths, testsPassed, and active approvals
@@ -194,6 +227,11 @@ rules:
 | `require_read_before_write` | bool | optional | Require `fs_read` before `fs_write` on each path | `require_read_before_write: true` |
 | `require_tests_before_push` | bool | optional | Require `run-test` pass after any edit before protected push | `require_tests_before_push: true` |
 | `max_steps` | uint | optional | Hard step budget per session | `max_steps: 100` |
+| `initial_phase` | string | optional | Starting phase: `unrestricted`, `explore`, `implement`, `verify`, `release` | `initial_phase: explore` |
+| `lock_scope` | list | optional | Restrict all writes/deletes to these workspace directories/files | `lock_scope: [src/auth]` |
+| `safe_commands` | list | optional | Clean local check/test prefixes allowed in `Bash` (0 shell metachars; interpreters/network/destructive verbs rejected) | `safe_commands: ["cargo check", "pytest"]` |
+| `max_modified_files` | uint | optional | Blast-radius cap: max distinct modified/deleted files (`0` = unlimited) | `max_modified_files: 15` |
+| `max_consecutive_same_file_writes` | uint | optional | Anti-loop circuit breaker: max consecutive rewrites of the same file (`0` = unlimited) | `max_consecutive_same_file_writes: 5` |
 | `plugins` | list | optional | Compiled Lean 4 expert plugins (built-in example: `finance`) | `plugins: [finance]` |
 | `rules` | list | optional | Declarative custom rules (strictly Deny-Override monotonic) | see below |
 
@@ -212,11 +250,12 @@ rules:
 
 ---
 
-## 5. Safe-Exec Shell Fence Behavior
+## 5. Safe-Exec Shell Fence Behavior & Multi-Session Isolation
 
 Built-in `Bash` calls are parsed fail-closed:
-- **Allowed (and routed into Lean 4 invariants)**: clean single-target reads (`cat`, `head`, `tail`, `ls`, `stat`, `wc`, `file` — `cat .env` taints the session!), single-file `rm <path>` (gated by approval), read-only `git status`/`diff`/`log`/`show`/`branch`, explicit `git push <remote> <branch>`, and single-URL `curl` (no file upload flags).
-- **Hard-Denied (Fail-Closed)**: any chaining/redirection/expansion (`|`, `;`, `&`, `>`, `<`, `` ` ``, `$`, `\`), `git push --no-verify`, `git -c`, `curl -d @file` / `-F` / `-T` / `-o`, `rm -rf`, globs (`*`), and interpreters (`bash -c`, `python -c`, `node -e`, `sudo`).
+- **Allowed (and routed into Lean 4 invariants)**: clean single-target reads (`cat`, `head`, `tail`, `ls`, `tree`, `stat`, `wc`, `file`, `sed -n '<range>p'`, safe `rg`/`grep` without `--no-ignore`/`--hidden`/`-u`/`--pre`/`-f`, safe `find` without `-exec`/`-delete`), workspace info (`pwd`, `whoami`, `uname`, `which`), single-file `rm <path>` (gated by approval), read-only `git status`/`diff`/`log`/`show`/`branch`/`rev-parse`/`ls-files`/`blame`/`describe`, explicit `git push <remote> <branch>`, single-URL `curl` (no file upload flags), and explicitly configured `safe_commands` prefixes (e.g. `cargo check`, `cargo test`, `pytest`).
+- **Hard-Denied (Fail-Closed)**: any chaining/redirection/expansion (`|`, `;`, `&`, `>`, `<`, `` ` ``, `$`, `\`), `git push --no-verify`, `git -c`, `curl -d @file` / `-F` / `-T` / `-o`, `sed -i`, `rg --no-ignore`/`--hidden`, `find -exec`/`-delete`, `rm -rf`, globs (`*`), and interpreters (`bash -c`, `python -c`, `node -e`, `sudo`).
+- **Per-`session_id` Isolation**: Claude Code / Cursor hooks automatically pass `session_id` / `conversation_id` to the workspace Fence Daemon so parallel windows or subagents never contaminate each other's taint, phase, or blast-radius counters. Inspect active sessions with `agent-guard-proxy sessions` and target a specific one with `--session <ID>`.
 
 ---
 

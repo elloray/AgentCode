@@ -8,9 +8,19 @@ abbrev CanonPath := List String
 def pathToString (p : CanonPath) : String :=
   "/" ++ String.intercalate "/" p
 
+/-- Workflow phase for long-horizon multi-stage agent execution.
+    Only trusted `HostEvent.setPhase` (never `AgentAction`) can change the active phase. -/
+inductive WorkflowPhase where
+  | unrestricted
+  | explore
+  | implement
+  | verify
+  | release
+  deriving Repr, BEq, DecidableEq
+
 /-- Actions proposed by an untrusted AI agent (via MCP tool calls).
-    Note that privileged host events (`grantApproval`, `recordTestPass`) are
-    deliberately excluded from this inductive type so agents cannot forge them. -/
+    Note that privileged host events (`grantApproval`, `recordTestPass`, `setPhase`, `lockScope`)
+    are deliberately excluded from this inductive type so agents cannot forge them. -/
 inductive AgentAction where
   | fsRead (path : CanonPath)
   | fsWrite (path : CanonPath)
@@ -26,6 +36,9 @@ inductive AgentAction where
 inductive HostEvent where
   | grantApproval (tag : String)
   | recordTestPass
+  | setPhase (phase : WorkflowPhase)
+  | lockScope (scopes : List CanonPath)
+  | unlockScope
   deriving Repr, BEq, DecidableEq
 
 /-- Action kind matcher for Layer-2 declarative custom rules. -/
@@ -93,6 +106,14 @@ structure Policy where
   requireTestsBeforePush : Bool
   requireReadBeforeWrite : Bool := false
   maxSteps : Nat
+  /-- Long-horizon blast-radius cap: max distinct files written/deleted (`0` = unlimited). -/
+  maxModifiedFiles : Nat := 0
+  /-- Anti-loop circuit breaker: max consecutive writes to the identical file (`0` = unlimited). -/
+  maxConsecutiveSameFileWrites : Nat := 0
+  /-- Initial workflow phase for the session (`unrestricted` by default). -/
+  initialPhase : WorkflowPhase := .unrestricted
+  /-- Initial locked scope prefixes (empty = entire workspace allowed). -/
+  initialLockedScopes : List CanonPath := []
   customRules : List CustomRule := []
   deriving Repr, BEq
 
@@ -104,7 +125,17 @@ structure GuardState where
   approvals : List String := []
   testsPassed : Bool := false
   stepCount : Nat := 0
+  phase : WorkflowPhase := .unrestricted
+  lockedScopes : List CanonPath := []
+  modifiedFiles : List CanonPath := []
+  lastWrittenPath : Option CanonPath := none
+  consecutiveSameFileWrites : Nat := 0
   deriving Repr, BEq
+
+def initialGuardState (pol : Policy) : GuardState := {
+  phase := pol.initialPhase
+  lockedScopes := pol.initialLockedScopes
+}
 
 /-- Structured denial explanation fed back to the agent for proof-guided repair. -/
 structure Violation where

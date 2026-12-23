@@ -6,7 +6,7 @@
 
 ---
 
-## 一、30 秒零语法上手（推荐）
+## 一、30 秒自然语言 / 零语法上手（推荐）
 
 假设你已经在 [AgentCode](../README.zh-CN.md) 目录跑过 `./scripts/build.sh`（并且把 `agent-guard-proxy` 加进 `PATH`，或者直接用它的完整路径）：
 
@@ -14,7 +14,15 @@
 # 进入你要保护的项目目录
 cd /path/to/your/project
 
-# 第 1 步：自动扫描项目里的锁文件/迁移目录/CI，生成 AGENTS.md 规则模板
+# 第 1 步（方式 A —— 自然语言自动生成 + Lean 4 自动自检，最省心！）：
+agent-guard-proxy draft \
+  "探索阶段只能读代码，锁定只改 src/auth，禁止改 migrations 和 billing，先读后写，禁止删除 .sql 文件，查 prod_ 表需要审批，最多改 10 个文件，同一文件连续改超过 4 次熔断，只允许访问 api.github.com" \
+  --out AGENTS.md
+
+# 也可以直接分析已有的大白话规范文件：
+agent-guard-proxy draft --from-file docs/agent-rules.txt --out AGENTS.md
+
+# 第 1 步（方式 B —— 预设模板）：自动扫描锁文件/迁移目录/CI 生成 AGENTS.md
 agent-guard-proxy init --profile coding
 
 # 第 2 步：自动把 PreToolUse Hook 合并写入 .claude/settings.json（不会覆盖你原有配置）
@@ -67,7 +75,30 @@ agent-guard-proxy approve rule:prod-table-approval
 
 审批令牌是**单次消耗（用完即毁）**的：Agent 重试这一次会放行，第二次再试图调用同类操作依然会被拦住。
 
-### 4. 查看当前状态 / 离线复核审计日志
+### 4. 超长流程相位门与任务作用域锁（`phase` / `lock-scope`）
+
+做 50～500 步的大型重构或跨模块任务时，你可以在终端里控制**阶段相位**与**修改作用域**（Agent 自身绝无权篡改阶段或放宽目录锁）：
+
+```sh
+# 1. 探索阶段：只允许读代码、查日志，数学锁死一切改/删/推/写库
+agent-guard-proxy phase explore
+
+# 2. 实施阶段 + 作用域锁：只允许修改 src/auth 和 tests/auth，杜绝顺手改坏其他模块
+agent-guard-proxy phase implement
+agent-guard-proxy lock-scope src/auth tests/auth
+
+# 3. 验证阶段：冻结代码修改，运行可信测试
+agent-guard-proxy phase verify
+agent-guard-proxy run-test -- cargo test
+
+# 4. 发布阶段：继续冻结代码修改，同时解锁受保护分支的 git push
+agent-guard-proxy phase release
+
+# 切换到下一个任务时解除目录锁
+agent-guard-proxy unlock-scope
+```
+
+### 5. 查看当前状态 / 离线复核审计日志
 
 ```sh
 # 查看当前会话是否染污（secretTainted）、已读文件、测试是否通过、剩余审批令牌
@@ -206,6 +237,11 @@ rules:
 | `require_read_before_write` | 布尔 | 可选 | `true` 时，写任何文件前必须先 `Read` 过它 | `require_read_before_write: true` |
 | `require_tests_before_push` | 布尔 | 可选 | `true` 时，写代码后必须经 `run-test` 通过才能 push 保护分支 | `require_tests_before_push: true` |
 | `max_steps` | 整数 | 可选 | 单次会话允许的最大工具调用步数（防死循环） | `max_steps: 100` |
+| `initial_phase` | 字符串 | 可选 | 初始工作流阶段：`unrestricted` / `explore` / `implement` / `verify` / `release` | `initial_phase: explore` |
+| `lock_scope` | 列表 | 可选 | 任务作用域锁：仅允许在此目录列表内写/删文件 | `lock_scope: [src/auth]` |
+| `safe_commands` | 列表 | 可选 | 允许在 `Bash` 中直接运行的干净本地构建/测试前缀（禁止任何元字符及解释器/网络/删除命令） | `safe_commands: ["cargo check", "pytest"]` |
+| `max_modified_files` | 整数 | 可选 | 累计爆炸半径上限：整个会话最多改/删多少个不同文件（`0` 表示不限） | `max_modified_files: 15` |
+| `max_consecutive_same_file_writes` | 整数 | 可选 | 防死循环熔断阈值：同一文件最多连续改写几次（`0` 表示不限） | `max_consecutive_same_file_writes: 5` |
 | `plugins` | 列表 | 可选 | 启用编译级 Lean 4 领域插件（内置示例：`finance`） | `plugins: [finance]` |
 | `rules` | 规则列表 | 可选 | 用户自定义声明式规则（只能收紧，受 Deny-Override 定理保护） | 见下表 |
 
@@ -257,21 +293,23 @@ rules:
 
 ---
 
-## 五、Safe-Exec 说明：哪些 `Bash` 命令会被放行？
+## 五、Safe-Exec 与多会话隔离说明
 
 为了防止 Agent 通过 `Bash` 绕过栅栏，本工具对 `Bash` 采取 **Fail-Closed 白名单解析**：
 
 - **明确放行并映射到 Lean 4 检查的单条干净命令**：
-  - 单文件只读查看：`cat` / `head` / `tail` / `ls` / `stat` / `wc` / `file`（如 `cat .env` 会自动触发敏感污点）
+  - 单文件只读查看与搜索：`cat` / `head` / `tail` / `ls` / `tree` / `stat` / `wc` / `file`、`sed -n '1,50p' <单文件>`、安全 `rg`/`grep`（禁用 `--no-ignore`/`--hidden`/`-u`/`--pre`/`-f`）、安全 `find`（禁用 `-exec`/`-delete`），以及 `pwd`/`whoami`/`uname`/`which`（如 `cat .env` 或 `grep KEY .env` 会自动触发敏感污点）
+  - 显式配置的 `safe_commands` 前缀（如 `"cargo check"`、`"cargo test"`、`"pytest"`、`"pnpm lint"` —— 依然严禁任何管道/分号/`..` 逃逸）
   - 单文件删除：`rm <单文件>`（不带 `-r`/`-f`/通配符，自动走审批门禁）
-  - 只读 Git：`git status` / `git diff` / `git log` / `git show` / `git branch`（仅查询）
+  - 只读 Git：`git status` / `diff` / `log` / `show` / `branch` / `rev-parse` / `ls-files` / `blame` / `describe`
   - 受控推送：`git push origin <分支>`（走保护分支测试门禁与强推审批门禁）
   - 干净 HTTP：`curl [-X METHOD] [-d 'text'] https://...`（走污点与域名白名单检查）
 - **一律直接硬拒绝（Fail-Closed）的危险模式**：
   - 任何串联/管道/重定向/变量替换：`|`、`;`、`&`、`>`、`<`、`` ` ``、`$`、反斜杠转义
-  - 绕过钩子或注入配置：`git push --no-verify`、`git -c ...`
+  - 绕过钩子或注入配置：`git push --no-verify`、`git -c ...`、`sed -i`、`rg --no-ignore`/`--hidden`、`find -exec`/`-delete`
   - 偷偷传本地文件：`curl -d @.env ...`、`curl -F ...`、`curl -T ...`、`curl -o ...`
   - 批量递归或任意脚本解释器：`rm -rf`、通配符 `*`、`bash -c`、`python -c`、`node -e`、`sudo`
+- **按 `session_id` 多会话隔离**：Claude Code / Cursor Hook 会自动携带 `session_id` / `conversation_id`，同一仓库里同时开多个终端或子 Agent 时彼此状态与审计日志严格隔离（不会因为终端 A 读了 `.env` 就把终端 B 也断网）；用 `agent-guard-proxy sessions` 查看所有活跃会话，用 `--session <ID>` 精准控制指定会话。
 
 > 如果需要运行项目测试（如 `cargo test`、`pnpm test`），请由你在独立终端跑 `agent-guard-proxy run-test -- <测试命令>`，既安全又能自动解锁保护分支推送。
 
@@ -292,9 +330,11 @@ rules:
 ## 七、全部 CLI 命令速查
 
 ```sh
-# 零语法初始化与接入
+# 自然语言自动生成 + Lean 4 自检 / LLM 提示词 / 零语法初始化与接入
+agent-guard-proxy draft [--workspace <DIR>] [--from-file <FILE>] [--llm-prompt] [--out <FILE>] [--append] ["<中文或英文规则>"]
 agent-guard-proxy init [--profile coding|db-readonly|ops-strict|minimal] [--out <FILE>] [--append]
 agent-guard-proxy setup-claude [--workspace <DIR>] [--write]
+agent-guard-proxy setup-cursor [--workspace <DIR>] [--write]
 agent-guard-proxy doctor [--workspace <DIR>]
 agent-guard-proxy syntax
 
@@ -302,12 +342,17 @@ agent-guard-proxy syntax
 agent-guard-proxy list-presets
 agent-guard-proxy check-policy [--workspace <DIR>] [--agents-md <FILE>]
 
-# 日常运行与人工控制面
-agent-guard-proxy proxy [--workspace <DIR>] -- <MCP_SERVER_CMD...>
+# 超长流程控制、多会话管理、日常运行与人工控制面
+agent-guard-proxy phase [--workspace <DIR>] [--session <ID>] <unrestricted|explore|implement|verify|release>
+agent-guard-proxy lock-scope [--workspace <DIR>] [--session <ID>] <PATH...>
+agent-guard-proxy unlock-scope [--workspace <DIR>] [--session <ID>]
+agent-guard-proxy sessions [--workspace <DIR>]
+agent-guard-proxy proxy [--workspace <DIR>] [--session <ID>] -- <MCP_SERVER_CMD...>
 agent-guard-proxy daemon <start|stop|status> [--workspace <DIR>]
-agent-guard-proxy status [--workspace <DIR>]
-agent-guard-proxy run-test [--workspace <DIR>] -- <TEST_CMD...>
-agent-guard-proxy approve [--workspace <DIR>] <APPROVAL_TAG>
-agent-guard-proxy reset [--workspace <DIR>] [--clear-audit]
-agent-guard-proxy verify-audit [--workspace <DIR>]
+agent-guard-proxy status [--workspace <DIR>] [--session <ID>]
+agent-guard-proxy run-test [--workspace <DIR>] [--session <ID>] -- <TEST_CMD...>
+agent-guard-proxy approve [--workspace <DIR>] [--session <ID>] <APPROVAL_TAG>
+agent-guard-proxy reset [--workspace <DIR>] [--session <ID>] [--clear-audit]
+agent-guard-proxy verify-audit [--workspace <DIR>] [--session <ID>]
+agent-guard-proxy demo-long-horizon [--workspace <DIR>]
 ```

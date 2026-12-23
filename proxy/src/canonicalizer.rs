@@ -1,4 +1,4 @@
-use crate::safe_exec::canonicalize_shell_command;
+use crate::safe_exec::{canonicalize_shell_command, canonicalize_shell_command_with_allowlist};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
@@ -84,6 +84,14 @@ pub struct PolicyConfig {
     pub require_tests_before_push: Option<bool>,
     pub require_read_before_write: Option<bool>,
     pub max_steps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_modified_files: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_consecutive_same_file_writes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initial_locked_scopes: Vec<Vec<String>>,
     #[serde(default)]
     pub custom_rules: Vec<CustomRuleSpec>,
 }
@@ -114,6 +122,10 @@ impl PolicyConfig {
             require_tests_before_push: Some(true),
             require_read_before_write: Some(false),
             max_steps: Some(100),
+            max_modified_files: None,
+            max_consecutive_same_file_writes: None,
+            initial_phase: None,
+            initial_locked_scopes: vec![],
             custom_rules: vec![],
         })
     }
@@ -337,6 +349,17 @@ pub fn canonicalize_mcp_tool_call(
     arguments: &Value,
     workspace_root: &Path,
 ) -> CanonicalAction {
+    canonicalize_mcp_tool_call_with_safe_commands(tool_name, arguments, workspace_root, &[])
+}
+
+/// Same as `canonicalize_mcp_tool_call`, passing optional `AGENTS.md` `safe_commands` allowlist
+/// into Safe-Exec for `Bash`/`Shell`/`Terminal` tool calls.
+pub fn canonicalize_mcp_tool_call_with_safe_commands(
+    tool_name: &str,
+    arguments: &Value,
+    workspace_root: &Path,
+    safe_commands: &[String],
+) -> CanonicalAction {
     let args = match arguments.as_object() {
         Some(obj) => obj,
         None => {
@@ -410,7 +433,11 @@ pub fn canonicalize_mcp_tool_call(
                     tool_name: format!("{tool_name}:missing_command"),
                 };
             };
-            canonicalize_shell_command(cmd, workspace_root)
+            if safe_commands.is_empty() {
+                canonicalize_shell_command(cmd, workspace_root)
+            } else {
+                canonicalize_shell_command_with_allowlist(cmd, workspace_root, safe_commands)
+            }
         }
 
         // Git Read

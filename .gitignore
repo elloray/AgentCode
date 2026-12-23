@@ -1,6 +1,7 @@
 # Generated files
 /kernel/.lake/
 /proxy/target/
+/dist/
 .DS_Store
 
 # Local configuration and credentials

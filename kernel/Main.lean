@@ -67,7 +67,7 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
           ]
           (st, resp)
         else
-          let freshGuard : GuardState := {}
+          let freshGuard : GuardState := initialGuardState pol
           let st' : DaemonState := {
             policy := pol
             plugins := activePlugins
@@ -162,7 +162,7 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
     (st, resp)
 
   | .ok "reset" =>
-    let freshGuard : GuardState := {}
+    let freshGuard : GuardState := initialGuardState st.policy
     let st' := { st with guard := freshGuard, auditCounter := 0 }
     let resp := Json.mkObj [
       ("ok", toJson true),

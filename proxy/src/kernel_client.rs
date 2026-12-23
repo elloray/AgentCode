@@ -15,6 +15,16 @@ pub struct GuardStateSummary {
     pub approvals: Vec<String>,
     pub tests_passed: bool,
     pub step_count: u64,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub locked_scopes: Vec<Vec<String>>,
+    #[serde(default)]
+    pub modified_files: Vec<Vec<String>>,
+    #[serde(default)]
+    pub last_written_path: Option<Vec<String>>,
+    #[serde(default)]
+    pub consecutive_same_file_writes: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -159,6 +169,38 @@ impl KernelClient {
             "cmd": "hostEvent",
             "event": {
                 "kind": "recordTestPass",
+            }
+        });
+        self.send_raw(&req)
+    }
+
+    pub fn set_phase(&mut self, phase: &str) -> Result<Value, String> {
+        let req = json!({
+            "cmd": "hostEvent",
+            "event": {
+                "kind": "setPhase",
+                "phase": phase,
+            }
+        });
+        self.send_raw(&req)
+    }
+
+    pub fn lock_scope(&mut self, scopes: &[Vec<String>]) -> Result<Value, String> {
+        let req = json!({
+            "cmd": "hostEvent",
+            "event": {
+                "kind": "lockScope",
+                "scopes": scopes,
+            }
+        });
+        self.send_raw(&req)
+    }
+
+    pub fn unlock_scope(&mut self) -> Result<Value, String> {
+        let req = json!({
+            "cmd": "hostEvent",
+            "event": {
+                "kind": "unlockScope",
             }
         });
         self.send_raw(&req)

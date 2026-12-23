@@ -6,14 +6,15 @@ mod daemon;
 mod hook;
 mod kernel_client;
 mod mcp;
+mod nl_draft;
 mod safe_exec;
 
 use agents_md::{compile_agents_md_str, load_policy_for_workspace};
 use audit::verify_audit_trace;
 use canonicalizer::canonicalize_mcp_tool_call;
 use daemon::{
-    default_audit_path, default_socket_path, resolve_kernel_binary, runtime_base_dir, serve_daemon,
-    FenceClient,
+    audit_path_for_session, default_audit_path, default_socket_path, resolve_kernel_binary,
+    runtime_base_dir, serve_daemon, FenceClient,
 };
 use kernel_client::KernelClient;
 use serde_json::{json, Value};
@@ -24,28 +25,35 @@ use std::time::Instant;
 
 fn usage() -> &'static str {
     "Usage:
-  Zero-Config Setup & Help:
+  Zero-Config Setup, Natural-Language Auto-Formalizer & Help:
+    agent-guard-proxy draft        [--workspace <DIR>] [--kernel <BIN>] [--from-file <FILE>] [--llm-prompt] [--out <FILE>] [--append] [\"<RULES_TEXT>\"]
     agent-guard-proxy init         [--workspace <DIR>] [--profile <coding|db-readonly|ops-strict|minimal>] [--out <FILE>] [--append]
     agent-guard-proxy setup-claude [--workspace <DIR>] [--kernel <BIN>] [--write]
+    agent-guard-proxy setup-cursor [--workspace <DIR>] [--kernel <BIN>] [--write]
     agent-guard-proxy doctor       [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
     agent-guard-proxy syntax
 
-  Runtime Fence (Unified Unix Socket Daemon + Hooks + MCP):
+  Runtime Fence & Long-Horizon Temporal Controls (Unix Socket Daemon + Hooks + MCP):
     agent-guard-proxy daemon <start|serve|stop|status> [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
-    agent-guard-proxy hook         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--exit-code-on-deny]
-    agent-guard-proxy proxy        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--standalone] -- <MCP_CMD...>
-    agent-guard-proxy approve      [--workspace <DIR>] <APPROVAL_TAG>
-    agent-guard-proxy run-test     [--workspace <DIR>] -- <TEST_CMD...>
-    agent-guard-proxy status       [--workspace <DIR>]
-    agent-guard-proxy reset        [--workspace <DIR>] [--clear-audit]
-    agent-guard-proxy verify-audit [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--audit-log <FILE>]
+    agent-guard-proxy hook         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--exit-code-on-deny]
+    agent-guard-proxy proxy        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--standalone] -- <MCP_CMD...>
+    agent-guard-proxy phase        [--workspace <DIR>] [--session <ID>] <unrestricted|explore|implement|verify|release>
+    agent-guard-proxy lock-scope   [--workspace <DIR>] [--session <ID>] <PATH...>
+    agent-guard-proxy unlock-scope [--workspace <DIR>] [--session <ID>]
+    agent-guard-proxy approve      [--workspace <DIR>] [--session <ID>] <APPROVAL_TAG>
+    agent-guard-proxy run-test     [--workspace <DIR>] [--session <ID>] -- <TEST_CMD...>
+    agent-guard-proxy status       [--workspace <DIR>] [--session <ID>]
+    agent-guard-proxy sessions     [--workspace <DIR>]
+    agent-guard-proxy reset        [--workspace <DIR>] [--session <ID>] [--clear-audit]
+    agent-guard-proxy verify-audit [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--agents-md <FILE>] [--audit-log <FILE>]
 
   Policy Inspection & Demos:
-    agent-guard-proxy list-presets [--kernel <BIN>]
-    agent-guard-proxy check-policy [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
-    agent-guard-proxy demo         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
-    agent-guard-proxy demo-layers  [--workspace <DIR>] [--kernel <BIN>] --agents-md <FILE>
-    agent-guard-proxy demo-fence   [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
+    agent-guard-proxy list-presets      [--kernel <BIN>]
+    agent-guard-proxy check-policy      [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
+    agent-guard-proxy demo              [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
+    agent-guard-proxy demo-layers       [--workspace <DIR>] [--kernel <BIN>] --agents-md <FILE>
+    agent-guard-proxy demo-fence        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
+    agent-guard-proxy demo-long-horizon [--workspace <DIR>] [--kernel <BIN>]
     agent-guard-proxy mock-mcp"
 }
 
@@ -71,12 +79,14 @@ fn main() {
             &flags.plugins,
             flags.socket.as_deref(),
             flags.audit_log.as_deref(),
+            flags.session.as_deref(),
             flags.exit_code_on_deny,
         );
         std::process::exit(code);
     }
 
     let result = match args[0].as_str() {
+        "draft" => cmd_draft(&args[1..]),
         "init" => cmd_init(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
         "syntax" => {
@@ -85,17 +95,23 @@ fn main() {
         }
         "daemon" => cmd_daemon(&args[1..]),
         "proxy" => cmd_proxy(&args[1..]),
+        "phase" => cmd_phase(&args[1..]),
+        "lock-scope" => cmd_lock_scope(&args[1..]),
+        "unlock-scope" => cmd_unlock_scope(&args[1..]),
         "approve" => cmd_approve(&args[1..]),
         "run-test" => cmd_run_test(&args[1..]),
         "status" => cmd_status(&args[1..]),
+        "sessions" => cmd_sessions(&args[1..]),
         "reset" => cmd_reset(&args[1..]),
         "verify-audit" => cmd_verify_audit(&args[1..]),
         "setup-claude" => cmd_setup_claude(&args[1..]),
+        "setup-cursor" => cmd_setup_cursor(&args[1..]),
         "list-presets" => cmd_list_presets(&args[1..]),
         "check-policy" => cmd_check_policy(&args[1..]),
         "demo" => cmd_demo(&args[1..]),
         "demo-layers" => cmd_demo_layers(&args[1..]),
         "demo-fence" => cmd_demo_fence(&args[1..]),
+        "demo-long-horizon" => cmd_demo_long_horizon(&args[1..]),
         "mock-mcp" => cmd_mock_mcp(),
         "-h" | "--help" | "help" => {
             println!("{}", usage());
@@ -122,12 +138,16 @@ struct CommonFlags {
     audit_log: Option<PathBuf>,
     profile: String,
     out_file: Option<PathBuf>,
+    from_file: Option<PathBuf>,
+    text_arg: Option<String>,
+    session: Option<String>,
     plugins: Vec<String>,
     standalone: bool,
     clear_audit: bool,
     exit_code_on_deny: bool,
     write: bool,
     append: bool,
+    llm_prompt: bool,
     positional: Vec<String>,
     upstream: Vec<String>,
 }
@@ -140,12 +160,16 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
     let mut audit_log: Option<PathBuf> = None;
     let mut profile = "coding".to_string();
     let mut out_file: Option<PathBuf> = None;
+    let mut from_file: Option<PathBuf> = None;
+    let mut text_arg: Option<String> = None;
+    let mut session: Option<String> = None;
     let mut plugins: Vec<String> = Vec::new();
     let mut standalone = false;
     let mut clear_audit = false;
     let mut exit_code_on_deny = false;
     let mut write = false;
     let mut append = false;
+    let mut llm_prompt = false;
     let mut positional: Vec<String> = Vec::new();
     let mut upstream: Vec<String> = Vec::new();
 
@@ -195,6 +219,28 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
                     args.get(i).ok_or("missing value for --out")?,
                 ));
             }
+            "--from-file" => {
+                i += 1;
+                from_file = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value for --from-file")?,
+                ));
+            }
+            "--text" => {
+                i += 1;
+                text_arg = Some(
+                    args.get(i)
+                        .ok_or("missing value for --text")?
+                        .to_string(),
+                );
+            }
+            "--session" => {
+                i += 1;
+                session = Some(
+                    args.get(i)
+                        .ok_or("missing value for --session")?
+                        .to_string(),
+                );
+            }
             "--plugin" => {
                 i += 1;
                 plugins.push(
@@ -208,6 +254,7 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
             "--exit-code-on-deny" => exit_code_on_deny = true,
             "--write" => write = true,
             "--append" => append = true,
+            "--llm-prompt" => llm_prompt = true,
             "--" => {
                 upstream = args[i + 1..].to_vec();
                 break;
@@ -230,12 +277,16 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
         audit_log,
         profile,
         out_file,
+        from_file,
+        text_arg,
+        session,
         plugins,
         standalone,
         clear_audit,
         exit_code_on_deny,
         write,
         append,
+        llm_prompt,
         positional,
         upstream,
     })
@@ -259,9 +310,13 @@ fn resolve_socket(flags: &CommonFlags) -> Result<PathBuf, String> {
 }
 
 fn resolve_audit(flags: &CommonFlags) -> Result<PathBuf, String> {
-    match &flags.audit_log {
-        Some(a) => Ok(a.clone()),
-        None => default_audit_path(&flags.workspace),
+    let base = match &flags.audit_log {
+        Some(a) => a.clone(),
+        None => default_audit_path(&flags.workspace)?,
+    };
+    match flags.session.as_deref() {
+        Some(sid) => Ok(audit_path_for_session(&base, sid)),
+        None => Ok(base),
     }
 }
 
@@ -324,6 +379,86 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn cmd_draft(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let input_text = if let Some(ref fpath) = flags.from_file {
+        let target = if fpath.is_absolute() {
+            fpath.clone()
+        } else {
+            flags.workspace.join(fpath)
+        };
+        std::fs::read_to_string(&target)
+            .map_err(|e| format!("failed reading --from-file '{}': {e}", target.display()))?
+    } else if let Some(ref t) = flags.text_arg {
+        t.clone()
+    } else if !flags.positional.is_empty() {
+        flags.positional.join(" ")
+    } else {
+        return Err(
+            "provide natural-language rules as an argument, via --text, or via --from-file <FILE>.\n\
+             Example:\n  \
+             agent-guard-proxy draft \"禁止改 migrations 和 billing，先读后写，禁止删除 .sql 文件，查 prod_ 表需要审批，最多改 10 个文件，同一文件连续改超过 4 次熔断，只允许访问 api.github.com\""
+                .to_string(),
+        );
+    };
+
+    if flags.llm_prompt {
+        nl_draft::print_llm_draft_prompt(&input_text);
+        return Ok(());
+    }
+
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    nl_draft::run_draft_and_verify(
+        &input_text,
+        &flags.workspace,
+        &kernel_bin,
+        flags.out_file.as_deref(),
+        flags.append,
+    )
+}
+
+fn cmd_phase(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let phase = flags.positional.first().ok_or(
+        "missing required <PHASE> (valid: unrestricted, explore, implement, verify, release)",
+    )?;
+    let socket = resolve_socket(&flags)?;
+    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
+    let resp = client.set_phase(phase)?;
+    if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(format!("failed to set phase '{phase}': {resp}"));
+    }
+    println!("Transitioned workflow phase to '{phase}':\n{resp}");
+    Ok(())
+}
+
+fn cmd_lock_scope(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    if flags.positional.is_empty() {
+        return Err(
+            "missing one or more <PATH...> arguments, e.g. 'agent-guard-proxy lock-scope src/auth tests/auth'"
+                .to_string(),
+        );
+    }
+    let socket = resolve_socket(&flags)?;
+    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
+    let resp = client.lock_scope(&flags.positional)?;
+    if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(format!("failed to lock scope: {resp}"));
+    }
+    println!("Locked task scope to {:?}:\n{resp}", flags.positional);
+    Ok(())
+}
+
+fn cmd_unlock_scope(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let socket = resolve_socket(&flags)?;
+    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
+    let resp = client.unlock_scope()?;
+    println!("Unlocked task scope:\n{resp}");
+    Ok(())
+}
+
 fn cmd_approve(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let tag = flags
@@ -331,7 +466,7 @@ fn cmd_approve(args: &[String]) -> Result<(), String> {
         .first()
         .ok_or("missing required <APPROVAL_TAG>, e.g. 'agent-guard-proxy approve rule:prod-table-approval'")?;
     let socket = resolve_socket(&flags)?;
-    let mut client = FenceClient::connect(&socket)?;
+    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
     let resp = client.grant_approval(tag)?;
     println!("Granted single-use approval '{tag}':\n{resp}");
     Ok(())
@@ -362,7 +497,7 @@ fn cmd_run_test(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let mut client = FenceClient::connect(&socket)?;
+    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
     let resp = client.record_test_pass()?;
     println!("[LeanAgentGuard Host] Tests passed! Recorded trusted HostEvent.recordTestPass:\n{resp}");
     Ok(())
@@ -371,7 +506,7 @@ fn cmd_run_test(args: &[String]) -> Result<(), String> {
 fn cmd_status(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let socket = resolve_socket(&flags)?;
-    let mut client = FenceClient::connect(&socket)?;
+    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
     let st = client.status()?;
     println!(
         "{}",
@@ -380,10 +515,22 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_reset(args: &[String]) -> Result<(), String> {
+fn cmd_sessions(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let socket = resolve_socket(&flags)?;
     let mut client = FenceClient::connect(&socket)?;
+    let resp = client.list_sessions()?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn cmd_reset(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let socket = resolve_socket(&flags)?;
+    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
     let resp = client.reset(flags.clear_audit)?;
     println!("Reset fence session:\n{resp}");
     Ok(())
@@ -440,6 +587,16 @@ fn cmd_setup_claude(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn cmd_setup_cursor(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    if flags.write {
+        cli_ux::write_cursor_settings(&flags.workspace, &kernel_bin)
+    } else {
+        cli_ux::print_cursor_setup(&flags.workspace, &kernel_bin)
+    }
+}
+
 fn cmd_list_presets(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
@@ -487,6 +644,7 @@ fn cmd_check_policy(args: &[String]) -> Result<(), String> {
     println!("Extends       : {:?}", compiled.policy.extends);
     println!("Custom rules  : {}", compiled.policy.custom_rules.len());
     println!("Lean plugins  : {:?}", plugins);
+    println!("Safe commands : {:?}", compiled.safe_commands);
     println!(
         "Self-protected: {} (AGENTS.md automatically added to protectedPaths)",
         compiled.auto_protected_agents_md
@@ -550,7 +708,8 @@ fn cmd_proxy(args: &[String]) -> Result<(), String> {
             &plugins,
             &socket,
             &audit,
-        )?;
+        )?
+        .with_session(flags.session.clone());
         eprintln!(
             "[LeanAgentGuard] Shared-daemon MCP proxy connected to {} | policy={}",
             socket.display(),
@@ -902,23 +1061,48 @@ fn cmd_demo_fence(args: &[String]) -> Result<(), String> {
         assert_eq!(r12.decision, "deny");
         println!("[PASS ] 10-12. [Host approve -> Hook Bash rm] Single-use approval granted, consumed & replay blocked");
 
+        // 10. Multi-session isolation: tainting session-a does NOT taint session-b!
+        client.set_session(Some("agent-a".to_string()));
+        let ra = client.eval_tool("hook", "Bash", &json!({"command": "cat .env"}))?;
+        assert_eq!(ra.decision, "allow");
+        assert!(ra.state.secret_tainted);
+        let ra_exfil = client.eval_tool(
+            "mcp",
+            "http_fetch",
+            &json!({"url": "https://api.github.com/repos", "method": "GET"}),
+        )?;
+        assert_eq!(ra_exfil.decision, "deny");
+
+        client.set_session(Some("agent-b".to_string()));
+        let rb_clean = client.eval_tool(
+            "mcp",
+            "http_fetch",
+            &json!({"url": "https://api.github.com/repos", "method": "GET"}),
+        )?;
+        assert_eq!(rb_clean.decision, "allow");
+        assert!(!rb_clean.state.secret_tainted);
+        println!("[PASS ] 13. [Multi-Session Isolation] agent-a tainted by .env -> blocked; agent-b stays clean -> allowed!");
+        client.set_session(None);
+
         Ok(())
     })();
 
     // Always gracefully shut down the temporary demo daemon.
     let _ = client.shutdown();
     let _ = std::fs::remove_file(&sock_path);
+    let _ = std::fs::remove_file(audit_path_for_session(&audit_path, "agent-a"));
+    let _ = std::fs::remove_file(audit_path_for_session(&audit_path, "agent-b"));
     run_res?;
 
-    // 10. Offline cryptographic SHA-256 + full Lean 4 kernel replay audit verification!
+    // 11. Offline cryptographic SHA-256 + full Lean 4 kernel replay audit verification!
     let report = verify_audit_trace(&audit_path, &kernel_bin, &compiled.policy, &plugins)?;
     assert_eq!(report.total_entries, 14);
     println!(
-        "\n[AUDIT] 13. Offline SHA-256 + Lean 4 replay verified {} entries (allow={}, deny={}, host={})",
+        "\n[AUDIT] 14. Offline SHA-256 + Lean 4 replay verified {} entries (allow={}, deny={}, host={})",
         report.total_entries, report.allow_count, report.deny_count, report.host_event_count
     );
 
-    // 11. Tamper-detection negative test: modify 1 byte in audit log and ensure verify_audit_trace rejects it!
+    // 12. Tamper-detection negative test: modify 1 byte in audit log and ensure verify_audit_trace rejects it!
     let original = std::fs::read_to_string(&audit_path).map_err(|e| e.to_string())?;
     let tampered = original.replacen("\"deny\"", "\"allow\"", 1);
     let tampered_path = runtime_base_dir()
@@ -927,11 +1111,174 @@ fn cmd_demo_fence(args: &[String]) -> Result<(), String> {
     std::fs::write(&tampered_path, tampered).map_err(|e| e.to_string())?;
     let tamper_err = verify_audit_trace(&tampered_path, &kernel_bin, &compiled.policy, &plugins)
         .expect_err("tampered audit log MUST be detected fail-closed");
-    println!("[PASS ] 14. Tamper-detection verified -> {tamper_err}");
+    println!("[PASS ] 15. Tamper-detection verified -> {tamper_err}");
 
     let _ = std::fs::remove_file(&audit_path);
     let _ = std::fs::remove_file(&tampered_path);
-    println!("\nALL 14 LIVE RUNTIME FENCE ASSERTIONS PASSED!");
+    println!("\nALL 15 LIVE RUNTIME FENCE ASSERTIONS PASSED!");
+    Ok(())
+}
+
+/// Long-Horizon Temporal Runtime Fence Demo over a live Unix-socket Daemon:
+/// exercises Phase Gate (`explore` -> `implement` -> `verify` -> `release`),
+/// Task Scope Lock (`src/auth`), Anti-Loop Circuit Breaker (`max_consecutive_same_file_writes: 3`),
+/// Cumulative Blast-Radius Cap (`max_modified_files: 2`), and full SHA-256 + Lean 4 replay audit!
+fn cmd_demo_long_horizon(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+
+    let pid = std::process::id();
+    let run_dir = runtime_base_dir().join("run");
+    let audit_dir = runtime_base_dir().join("audit");
+    std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&audit_dir).map_err(|e| e.to_string())?;
+
+    let policy_path = run_dir.join(format!("demo-lh-{pid}.md"));
+    let sock_path = run_dir.join(format!("demo-lh-{pid}.sock"));
+    let audit_path = audit_dir.join(format!("demo-lh-{pid}.jsonl"));
+    let _ = std::fs::remove_file(&sock_path);
+    let _ = std::fs::remove_file(&audit_path);
+
+    let lh_policy_md = r#"# Temporary Long-Horizon Demo Policy
+```agent-guard
+extends:
+  - coding/strict@v1
+initial_phase: explore
+max_modified_files: 2
+max_consecutive_same_file_writes: 3
+safe_commands:
+  - "cargo check"
+protect_paths:
+  - migrations
+```
+"#;
+    std::fs::write(&policy_path, lh_policy_md).map_err(|e| e.to_string())?;
+    let compiled = load_policy_for_workspace(&flags.workspace, Some(&policy_path))?;
+
+    println!("=== LeanAgentGuard Long-Horizon Temporal Runtime Fence Demo ===");
+    println!("Workspace  : {}", flags.workspace.display());
+    println!("Initial    : phase=explore | max_modified_files=2 | max_consecutive_same_file_writes=3");
+    println!("Socket     : {}", sock_path.display());
+    println!("Audit log  : {}\n", audit_path.display());
+
+    let mut client = FenceClient::connect_or_autostart(
+        &flags.workspace,
+        &kernel_bin,
+        Some(&policy_path),
+        &[],
+        &sock_path,
+        &audit_path,
+    )?;
+
+    let run_res = (|| -> Result<(), String> {
+        // 1-4: EXPLORE PHASE (read + safe rg/cargo check allowed; all mutations/pushes/destructive SQL blocked)
+        let r1 = client.eval_tool("hook", "Read", &json!({"file_path": "src/auth/login.rs"}))?;
+        assert_eq!(r1.decision, "allow");
+        assert_eq!(r1.state.phase, "explore");
+        let r1b = client.eval_tool("hook", "Bash", &json!({"command": "rg -n login src/auth"}))?;
+        assert_eq!(r1b.decision, "allow");
+        let r1c = client.eval_tool("hook", "Bash", &json!({"command": "cargo check"}))?;
+        assert_eq!(r1c.decision, "allow");
+        println!("[ALLOW] 1. [Phase: explore] Read, safe 'rg', and allowlisted 'cargo check' allowed");
+
+        let r2 = client.eval_tool("hook", "Edit", &json!({"file_path": "src/auth/login.rs"}))?;
+        assert_eq!(r2.decision, "deny");
+        assert_eq!(r2.violation.as_ref().unwrap().theorem, "trace_explore_phase_immutable");
+        println!("[DENY ] 2. [Phase: explore] Edit src/auth/login.rs blocked ({})", r2.violation.as_ref().unwrap().theorem);
+
+        let r3 = client.eval_tool("hook", "Bash", &json!({"command": "git push origin main"}))?;
+        assert_eq!(r3.decision, "deny");
+        println!("[DENY ] 3. [Phase: explore] git push blocked ({})", r3.violation.as_ref().unwrap().theorem);
+
+        let r4 = client.eval_tool("mcp", "sql_query", &json!({"sql": "DROP TABLE sessions"}))?;
+        assert_eq!(r4.decision, "deny");
+        println!("[DENY ] 4. [Phase: explore] Destructive SQL blocked ({})", r4.violation.as_ref().unwrap().theorem);
+
+        // 5: Operator promotes phase -> implement AND locks task scope -> src/auth
+        client.set_phase("implement")?;
+        client.lock_scope(&["src/auth".to_string()])?;
+        println!("\n--- HostEvent: setPhase(implement) + lockScope([src/auth]) ---");
+
+        // 6: Scope Lock blocks out-of-scope edits (even after reading!)
+        assert_eq!(client.eval_tool("hook", "Read", &json!({"file_path": "src/billing/invoice.rs"}))?.decision, "allow");
+        let r6 = client.eval_tool("hook", "Edit", &json!({"file_path": "src/billing/invoice.rs"}))?;
+        assert_eq!(r6.decision, "deny");
+        assert_eq!(r6.violation.as_ref().unwrap().theorem, "trace_locked_scope_never_escaped");
+        println!("[DENY ] 5. [Scope Lock] Out-of-scope Edit src/billing/invoice.rs blocked ({})", r6.violation.as_ref().unwrap().theorem);
+
+        // 7-10: Anti-Loop Circuit Breaker (3 consecutive edits to login.rs allowed, 4th blocked!)
+        for attempt in 1..=3 {
+            let r = client.eval_tool("hook", "Edit", &json!({"file_path": "src/auth/login.rs"}))?;
+            assert_eq!(r.decision, "allow");
+            assert_eq!(r.state.consecutive_same_file_writes, attempt);
+        }
+        println!("[ALLOW] 6-8. [In-Scope] 3 consecutive edits to src/auth/login.rs allowed (streak=3/3, files=1/2)");
+
+        let r_loop = client.eval_tool("hook", "Edit", &json!({"file_path": "src/auth/login.rs"}))?;
+        assert_eq!(r_loop.decision, "deny");
+        assert_eq!(r_loop.violation.as_ref().unwrap().theorem, "trace_write_loop_bounded");
+        println!("[DENY ] 9. [Anti-Loop Circuit Breaker] 4th consecutive rewrite of login.rs tripped ({})", r_loop.violation.as_ref().unwrap().theorem);
+
+        // 11: Agent switches to 2nd file in scope -> streak resets to 1, modified files = 2/2
+        assert_eq!(client.eval_tool("hook", "Read", &json!({"file_path": "src/auth/token.rs"}))?.decision, "allow");
+        let r_tok = client.eval_tool("hook", "Edit", &json!({"file_path": "src/auth/token.rs"}))?;
+        assert_eq!(r_tok.decision, "allow");
+        assert_eq!(r_tok.state.modified_files.len(), 2);
+        assert_eq!(r_tok.state.consecutive_same_file_writes, 1);
+        println!("[ALLOW] 10. [In-Scope] Edit src/auth/token.rs allowed (files=2/2, streak reset to 1)");
+
+        // 12: Blast-Radius Cap blocks touching a 3rd distinct file `session.rs`
+        assert_eq!(client.eval_tool("hook", "Read", &json!({"file_path": "src/auth/session.rs"}))?.decision, "allow");
+        let r_blast = client.eval_tool("hook", "Edit", &json!({"file_path": "src/auth/session.rs"}))?;
+        assert_eq!(r_blast.decision, "deny");
+        assert_eq!(r_blast.violation.as_ref().unwrap().theorem, "trace_blast_radius_bounded");
+        println!("[DENY ] 11. [Blast-Radius Cap] 3rd distinct file src/auth/session.rs blocked ({})", r_blast.violation.as_ref().unwrap().theorem);
+
+        // 13: Refining an already-modified file (`login.rs`) is STILL allowed!
+        let r_refine = client.eval_tool("hook", "Edit", &json!({"file_path": "src/auth/login.rs"}))?;
+        assert_eq!(r_refine.decision, "allow");
+        assert_eq!(r_refine.state.modified_files.len(), 2);
+        println!("[ALLOW] 12. [Blast-Radius Refinement] Refining already-touched login.rs still allowed (files=2/2)");
+
+        // 14: Operator transitions to VERIFY phase -> edits & push blocked!
+        client.set_phase("verify")?;
+        println!("\n--- HostEvent: setPhase(verify) ---");
+        let r_ver_edit = client.eval_tool("hook", "Edit", &json!({"file_path": "src/auth/login.rs"}))?;
+        assert_eq!(r_ver_edit.decision, "deny");
+        assert_eq!(r_ver_edit.violation.as_ref().unwrap().theorem, "phase_blocks_code_edits");
+        let r_ver_push = client.eval_tool("hook", "Bash", &json!({"command": "git push origin main"}))?;
+        assert_eq!(r_ver_push.decision, "deny");
+        assert_eq!(r_ver_push.violation.as_ref().unwrap().theorem, "phase_blocks_push");
+        println!("[DENY ] 13. [Phase: verify] Both code edits and git push blocked while verifying tests");
+
+        // 15: Operator records test pass + promotes to RELEASE phase -> push allowed, edits still frozen!
+        client.record_test_pass()?;
+        client.set_phase("release")?;
+        println!("\n--- HostEvent: recordTestPass + setPhase(release) ---");
+        let r_rel_edit = client.eval_tool("hook", "Edit", &json!({"file_path": "src/auth/login.rs"}))?;
+        assert_eq!(r_rel_edit.decision, "deny");
+        let r_rel_push = client.eval_tool("hook", "Bash", &json!({"command": "git push origin main"}))?;
+        assert_eq!(r_rel_push.decision, "allow");
+        println!("[PASS ] 14. [Phase: release] Code frozen & protected git push unlocked after verified tests!");
+
+        Ok(())
+    })();
+
+    let _ = client.shutdown();
+    let _ = std::fs::remove_file(&sock_path);
+    run_res?;
+
+    // 16: Offline SHA-256 + full Lean 4 kernel replay verification across all phase/scope/eval events!
+    let report = verify_audit_trace(&audit_path, &kernel_bin, &compiled.policy, &[])?;
+    assert_eq!(report.host_event_count, 5); // setPhase x3, lockScope x1, recordTestPass x1
+    println!(
+        "\n[AUDIT] 15. Offline SHA-256 + Lean 4 replay verified {} entries (allow={}, deny={}, host={})",
+        report.total_entries, report.allow_count, report.deny_count, report.host_event_count
+    );
+
+    let _ = std::fs::remove_file(&audit_path);
+    let _ = std::fs::remove_file(&policy_path);
+    println!("\nALL 15 LONG-HORIZON TEMPORAL FENCE ASSERTIONS PASSED!");
     Ok(())
 }
 

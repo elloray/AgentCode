@@ -1,5 +1,5 @@
 use crate::daemon::{
-    default_audit_path, default_socket_path, resolve_kernel_binary, FenceClient,
+    default_audit_path, default_socket_path, resolve_kernel_binary, FenceClient, DEFAULT_SESSION_ID,
 };
 use crate::kernel_client::EvalResponse;
 use serde_json::{json, Value};
@@ -20,6 +20,7 @@ pub fn run_pre_tool_use_hook(
     plugins: &[String],
     explicit_socket: Option<&Path>,
     explicit_audit: Option<&Path>,
+    explicit_session: Option<&str>,
     exit_code_on_deny: bool,
 ) -> i32 {
     let mut raw_stdin = String::new();
@@ -28,6 +29,7 @@ pub fn run_pre_tool_use_hook(
             "hookInputError",
             "fail_closed_runtime",
             &format!("Failed to read hook stdin: {e}"),
+            None,
             None,
             "Ensure the agent client passes valid PreToolUse JSON on stdin.",
             exit_code_on_deny,
@@ -41,6 +43,7 @@ pub fn run_pre_tool_use_hook(
                 "hookJsonError",
                 "fail_closed_runtime",
                 &format!("Invalid hook JSON payload (fail-closed): {e}"),
+                None,
                 None,
                 "Pass valid JSON containing 'tool_name' and 'tool_input'.",
                 exit_code_on_deny,
@@ -62,6 +65,18 @@ pub fn run_pre_tool_use_hook(
         .cloned()
         .unwrap_or_else(|| json!({}));
 
+    // Auto-extract per-session identifier from Claude Code / Cursor hook JSON for strict isolation.
+    let session_id: Option<String> = explicit_session
+        .map(|s| s.to_string())
+        .or_else(|| {
+            payload
+                .get("session_id")
+                .or_else(|| payload.get("conversation_id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
     let workspace: PathBuf = match explicit_workspace {
         Some(w) => w.to_path_buf(),
         None => payload
@@ -79,6 +94,7 @@ pub fn run_pre_tool_use_hook(
                 "fail_closed_runtime",
                 &e,
                 None,
+                session_id.as_deref(),
                 "Build Lean 4 kernel with './scripts/build.sh' or set AGENT_GUARD_KERNEL.",
                 exit_code_on_deny,
             );
@@ -95,6 +111,7 @@ pub fn run_pre_tool_use_hook(
                     "fail_closed_runtime",
                     &e,
                     None,
+                    session_id.as_deref(),
                     "Verify workspace path exists.",
                     exit_code_on_deny,
                 );
@@ -112,6 +129,7 @@ pub fn run_pre_tool_use_hook(
                     "fail_closed_runtime",
                     &e,
                     None,
+                    session_id.as_deref(),
                     "Verify workspace path exists.",
                     exit_code_on_deny,
                 );
@@ -127,13 +145,14 @@ pub fn run_pre_tool_use_hook(
         &socket_path,
         &audit_path,
     ) {
-        Ok(c) => c,
+        Ok(c) => c.with_session(session_id.clone()),
         Err(e) => {
             return emit_deny(
                 "daemonUnavailable",
                 "fail_closed_runtime",
                 &e,
                 None,
+                session_id.as_deref(),
                 "Check AGENTS.md syntax via 'agent-guard-proxy check-policy' and verify daemon health.",
                 exit_code_on_deny,
             );
@@ -141,19 +160,24 @@ pub fn run_pre_tool_use_hook(
     };
 
     match client.eval_tool("hook", tool_name, &tool_input) {
-        Ok(eval) => emit_hook_eval_response(&eval, exit_code_on_deny),
+        Ok(eval) => emit_hook_eval_response(&eval, session_id.as_deref(), exit_code_on_deny),
         Err(e) => emit_deny(
             "daemonEvalError",
             "fail_closed_runtime",
             &e,
             None,
+            session_id.as_deref(),
             "Verify LeanAgentGuard daemon health.",
             exit_code_on_deny,
         ),
     }
 }
 
-fn emit_hook_eval_response(eval: &EvalResponse, exit_code_on_deny: bool) -> i32 {
+fn emit_hook_eval_response(
+    eval: &EvalResponse,
+    session_id: Option<&str>,
+    exit_code_on_deny: bool,
+) -> i32 {
     if eval.decision == "allow" {
         let out = json!({
             "hookSpecificOutput": {
@@ -169,6 +193,7 @@ fn emit_hook_eval_response(eval: &EvalResponse, exit_code_on_deny: bool) -> i32 
             &v.theorem,
             &v.message,
             v.needed_approval.as_deref(),
+            session_id,
             &v.repair_hint,
             exit_code_on_deny,
         )
@@ -178,6 +203,7 @@ fn emit_hook_eval_response(eval: &EvalResponse, exit_code_on_deny: bool) -> i32 
             "unknown",
             "Action denied by LeanAgentGuard.",
             None,
+            session_id,
             "Review AGENTS.md policy constraints.",
             exit_code_on_deny,
         )
@@ -189,11 +215,18 @@ fn emit_deny(
     theorem: &str,
     message: &str,
     needed_approval: Option<&str>,
+    session_id: Option<&str>,
     repair_hint: &str,
     exit_code_on_deny: bool,
 ) -> i32 {
+    let sess_flag = session_id
+        .filter(|s| !s.is_empty() && *s != DEFAULT_SESSION_ID)
+        .map(|s| format!("--session {s} "))
+        .unwrap_or_default();
     let approval_line = needed_approval
-        .map(|tag| format!("\nApprove once in operator terminal:\n  agent-guard-proxy approve {tag}"))
+        .map(|tag| {
+            format!("\nApprove once in operator terminal:\n  agent-guard-proxy approve {sess_flag}{tag}")
+        })
         .unwrap_or_default();
 
     let reason = format!(

@@ -12,7 +12,7 @@ Lean 4 Policy Kernel (`agent-guard-kernel`) · Unified Unix-Socket Fence Daemon 
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563eb.svg" alt="License: MIT" height="20" /></a>
   <a href="kernel/lean-toolchain"><img src="https://img.shields.io/badge/Lean%204-v4.37.1-7c3aed.svg" alt="Lean 4 v4.37.1" height="20" /></a>
   <a href="proxy/Cargo.toml"><img src="https://img.shields.io/badge/Rust-Edition%202024-ea580c.svg" alt="Rust Edition 2024" height="20" /></a>
-  <a href="#formal-guarantees--verification"><img src="https://img.shields.io/badge/Proofs-48%20Theorems%20%7C%200%20sorry-16a34a.svg" alt="48 Theorems, 0 sorry" height="20" /></a>
+  <a href="#formal-guarantees--verification"><img src="https://img.shields.io/badge/Proofs-64%20Theorems%20%7C%200%20sorry-16a34a.svg" alt="64 Theorems, 0 sorry" height="20" /></a>
   <a href="#performance--verification"><img src="https://img.shields.io/badge/Decision%20Latency-15--76%20%C2%B5s-0891b2.svg" alt="Decision Latency: 15-76 us" height="20" /></a>
   <a href="#runtime-fence-integration"><img src="https://img.shields.io/badge/Fence-Claude%20Hooks%20%2B%20MCP-4f46e5.svg" alt="Claude Hooks + MCP" height="20" /></a>
 </p>
@@ -29,8 +29,9 @@ Engineering teams routinely encode critical boundaries in `AGENTS.md` or system 
 
 **LeanAgentGuard** compiles `AGENTS.md` policy contracts into a **natively compiled Lean 4 state-transition kernel** wrapped by a thin, fail-closed **Rust MCP stdio proxy** — enforcing mathematically proven single-step and multi-step execution invariants in **tens of microseconds**.
 
-- **Zero gap between proof and runtime** — The exact executable `step` / `stepWithPlugins` function compiled into the native `agent-guard-kernel` binary is the function proven safe across **48 machine-checked Lean 4 theorems (0 `sorry`s)**.
-- **Multi-step temporal & taint safety** — Proves inductive trace invariants (`ValidTrace`) across arbitrary tool-call chains: permanent secret-read network isolation, read-before-write precedence, write-invalidated test gates, and non-forgeable single-use human approvals.
+- **Zero gap between proof and runtime** — The exact executable `step` / `stepWithPlugins` function compiled into the native `agent-guard-kernel` binary is the function proven safe across **64 machine-checked Lean 4 theorems (0 `sorry`s)**.
+- **Long-horizon temporal & taint safety** — Proves **8 inductive `ValidTrace` theorems** over arbitrary-length multi-step workflows: permanent secret-read network isolation, read-before-write precedence, write-invalidated test gates, non-forgeable workflow phase gates (`explore`/`implement`/`verify`/`release`), locked task scope containment, cumulative blast-radius caps (`max_modified_files`), and anti-loop circuit breakers (`max_consecutive_same_file_writes`).
+- **Natural-language auto-formalizer with automatic Lean 4 self-check** — Run `agent-guard-proxy draft "..."` (Chinese or English) to translate plain-language rules into a valid ```` ```agent-guard ```` contract, print the exact *Intent → Rule → Lean 4 Theorem* mapping, and automatically verify it through the compiled Lean 4 kernel before writing a single byte.
 - **Three-layer rule architecture with monotonic hardening** — Adopt official Lean-verified presets (`extends:`), author declarative custom rules in `AGENTS.md` (`rules:`), or compile custom Lean 4 domain plugins (`plugins:`) — mathematically guaranteed never to weaken official baselines (**Deny-Override**).
 - **Fail-closed Rust TCB boundary** — Resolves OS symlinks (`realpath`) even for not-yet-created files, eliminates `..`, rejects URL userinfo tricks (`https://allowed.com@evil.com`), strips SQL comments & flags multi-statement SQL, self-protects `AGENTS.md` against tampering, and denies unrecognized tools by default.
 - **Proof-guided self-repair** — Blocked MCP tool calls return structured `isError: true` payloads naming the exact violated Lean theorem, violation code, required approval tag, and concrete repair hint so the agent can self-correct instead of looping blindly.
@@ -47,11 +48,11 @@ Engineering teams routinely encode critical boundaries in `AGENTS.md` or system 
 
 ## Formal Guarantees & Verification
 
-All **48 theorems** across [`Theorems.lean`](kernel/AgentGuard/Theorems.lean), [`Plugin.lean`](kernel/AgentGuard/Plugin.lean), and [`FinancePlugin.lean`](kernel/AgentGuard/Examples/FinancePlugin.lean) are verified by the Lean 4 (`v4.37.1`) kernel with **zero `sorryAx`** (relying only on standard Lean axioms `[propext, Classical.choice, Quot.sound]`).
+All **64 theorems** across [`Theorems.lean`](kernel/AgentGuard/Theorems.lean), [`Plugin.lean`](kernel/AgentGuard/Plugin.lean), and [`FinancePlugin.lean`](kernel/AgentGuard/Examples/FinancePlugin.lean) are verified by the Lean 4 (`v4.37.1`) kernel with **zero `sorryAx`** (relying only on standard Lean axioms `[propext, Classical.choice, Quot.sound]`).
 
-### Multi-Step Inductive Trace Theorems (`ValidTrace`)
+### Long-Horizon Multi-Step Inductive Trace Theorems (`ValidTrace`)
 
-These theorems quantify over **arbitrary finite sequences of permitted agent actions** and remain mathematically preserved even when arbitrary Layer-2 custom rules and Layer-3 plugins are active:
+These **8 crown-jewel theorems** quantify over **arbitrary finite sequences of permitted agent actions** (50, 500, or 5,000 steps) and remain mathematically preserved even when arbitrary Layer-2 custom rules and Layer-3 plugins are active:
 
 | Theorem | Formal Guarantee | Source |
 | :--- | :--- | :--- |
@@ -59,6 +60,10 @@ These theorems quantify over **arbitrary finite sequences of permitted agent act
 | `trace_no_blind_write` | From a fresh session with `requireReadBeforeWrite = true`, `.fsWrite path` can never appear in a valid trace unless `.fsRead path` already succeeded earlier in the trace. | [`Theorems.lean`](kernel/AgentGuard/Theorems.lean) |
 | `trace_write_blocks_protected_push_until_host_test` | After any `.fsWrite`, **no sequence of agent actions** can push to a protected branch (`main`/`master`/`production`) until an out-of-band trusted `HostEvent.recordTestPass` arrives. | [`Theorems.lean`](kernel/AgentGuard/Theorems.lean) |
 | `trace_budget_never_exceeded` | Starting within budget, every reachable state along any valid trace satisfies `stepCount ≤ maxSteps`. | [`Theorems.lean`](kernel/AgentGuard/Theorems.lean) |
+| `trace_explore_phase_immutable` | Starting in `explore` phase, across any trace of any length, **no file write, delete, `git_push`, or destructive SQL** can ever occur (and agents can never self-promote phase). | [`Theorems.lean`](kernel/AgentGuard/Theorems.lean) |
+| `trace_locked_scope_never_escaped` | When `lockedScopes` is non-empty, **every file write or delete** anywhere in the trace stays strictly inside `lockedScopes` (and agents can never widen scope). | [`Theorems.lean`](kernel/AgentGuard/Theorems.lean) |
+| `trace_blast_radius_bounded` | When `maxModifiedFiles > 0`, cumulative distinct modified/deleted files across the entire trace never exceed `maxModifiedFiles` (refining already-modified files remains allowed). | [`Theorems.lean`](kernel/AgentGuard/Theorems.lean) |
+| `trace_write_loop_bounded` | When `maxConsecutiveSameFileWrites > 0`, consecutive rewrites to the same file never exceed the circuit-breaker threshold (breaking infinite edit-fail loops). | [`Theorems.lean`](kernel/AgentGuard/Theorems.lean) |
 
 ### Architectural Meta-Theorems & Single-Step Invariants
 
@@ -75,11 +80,12 @@ Measured locally on **Apple Silicon (arm64-apple-darwin)** with the warm native 
 
 | Check | Result | Notes |
 | :--- | :--- | :--- |
-| **Lean 4 kernel build & proof check** | **31 / 31 jobs passed** | Zero errors, zero warnings, **0 `sorryAx`** |
-| **Rust Safe-Exec, CLI UX & compiler tests** | **18 / 18 unit tests passed** | Covers `--no-verify`, `curl -d @.env`, `git -c`, `init` profiles, JSON merge, NIST SHA-256 |
+| **Lean 4 kernel build & proof check** | **31 / 31 jobs passed** | Zero errors, zero warnings, **64 theorems, 0 `sorryAx`** |
+| **Rust Safe-Exec, NL Drafter & compiler tests** | **24 / 24 unit tests passed** | Covers `--no-verify`, `rg`/`sed`/`find`, `safe_commands`, long-horizon config, CN/EN `draft`, `setup-cursor`, NIST SHA-256 |
 | **Root `AGENTS.md` E2E suite (`demo`)** | **19 / 19 assertions passed** | **15–76 µs** end-to-end per decision (canonicalize + IPC + Lean `step`) |
 | **3-Layer E2E suite (`demo-layers`)** | **10 / 10 assertions passed** | Tests preset anti-weakening, `db/readonly`, custom rules, replay guard & `finance` plugin |
-| **Live Unix-Socket Fence E2E (`demo-fence`)** | **14 / 14 assertions passed** | Cross-channel `Bash cat .env` → MCP `http_fetch` taint block + SHA-256 & Lean replay audit |
+| **Live Unix-Socket Fence E2E (`demo-fence`)** | **15 / 15 assertions passed** | Cross-channel `Bash cat .env` → MCP `http_fetch` taint block, per-`session_id` isolation + SHA-256 & Lean replay audit |
+| **Long-Horizon Fence E2E (`demo-long-horizon`)** | **15 / 15 assertions passed** | `explore`→`implement`→`verify`→`release` phase gate, `lock-scope`, `rg` & `safe_commands`, anti-loop, blast-radius + 26-entry Lean replay |
 
 ---
 
@@ -136,9 +142,9 @@ rules:
 | :--- | :---: | :--- | :--- |
 | `core/sandbox` | `v1` | Workspace segment-prefix containment, fail-closed unknown tools, step cap (`100`) | `unknown_always_denied`, `fsRead_always_in_workspace`, `fsWrite_always_safe`, `trace_budget_never_exceeded` |
 | `core/anti-exfiltration` | `v1` | Default secret filename catalog (`.env*`, `id_rsa`, `credentials.json`, `.aws`, `.ssh`, …) + deny-by-default outbound hosts | `tainted_blocks_all_http`, `taint_monotone`, `trace_no_exfiltration_after_secret_read`, `http_requires_allowed_host` |
-| `coding/strict` | `v1` | Read-before-write, test-before-push on `main`/`master`/`production`, immutable `migrations`, lockfiles & `.github/workflows`, secret taint isolation | `trace_no_blind_write`, `trace_write_blocks_protected_push_until_host_test`, `fsWrite_always_safe` |
+| `coding/strict` | `v1` | Read-before-write, test-before-push on `main`/`master`/`production`, immutable `migrations`/lockfiles/CI, blast-radius cap (`25` files), anti-loop cap (`6` streak) | `trace_no_blind_write`, `trace_write_blocks_protected_push_until_host_test`, `trace_blast_radius_bounded`, `trace_write_loop_bounded` |
 | `db/readonly` | `v1` | Hard-denies all mutating / DDL SQL statements (not bypassable even with SQL approval) | `preset_db_readonly_blocks_all_destructive_sql`, `custom_deny_rule_enforced` |
-| `ops/high-assurance` | `v1` | Tight step cap (`30`), read-before-write, test gate, single-use human approval required on every `fs_write` & `git_push` | `preset_ops_high_assurance_caps_steps`, `preset_ops_high_assurance_requires_write_approval` |
+| `ops/high-assurance` | `v1` | Tight caps (`30` steps, `5` modified files, `3` consecutive edits), read-before-write, test gate, single-use human approval required on every `fs_write` & `git_push` | `preset_ops_high_assurance_caps_steps`, `preset_ops_high_assurance_requires_write_approval` |
 
 </details>
 
@@ -188,31 +194,43 @@ theorem finance_plugin_protects_ledger
 
 > **Prerequisites:** [Elan](https://github.com/leanprover/elan) (automatically installs Lean `v4.37.1` from [`kernel/lean-toolchain`](kernel/lean-toolchain)) and Rust **1.85+** (edition 2024).
 
-### 1. Build & Verify Everything
+### 1. Build or Install Binaries
 
 ```sh
 git clone https://github.com/elloray/AgentCode.git && cd AgentCode
 ./scripts/build.sh
+
+# Optional: install both binaries into ~/.local/bin (auto-discovers agent-guard-kernel)
+./scripts/install.sh
+
+# Optional: package a self-contained release tarball + SHA-256 checksum into dist/
+./scripts/package-release.sh v0.4.0
 ```
 
 `scripts/build.sh` compiles and formally verifies all 31 Lean 4 targets (re-signing the native binary on macOS ARM64), runs Rust unit tests, and builds the release `agent-guard-proxy` binary.
 
-### 2. Zero-Syntax Setup in Your Project (30 Seconds)
+### 2. Zero-Syntax & Natural-Language Setup in Your Project (30 Seconds)
 
-No need to hand-write `AGENTS.md` syntax or edit JSON — `agent-guard-proxy` auto-detects lockfiles/migrations/CI and auto-discovers `agent-guard-kernel`:
+Describe your rules in plain Chinese or English and let `agent-guard-proxy draft` auto-generate the contract **and** self-check it against the compiled Lean 4 kernel — or use `draft --llm-prompt` for arbitrary prose, or `init` for preset templates:
 
 ```sh
 cd /path/to/your/project
 
-# Generate AGENTS.md automatically (profiles: coding | db-readonly | ops-strict | minimal)
-/path/to/AgentCode/proxy/target/release/agent-guard-proxy init --profile coding
+# Option A: Natural-language auto-formalizer + automatic Lean 4 kernel self-check!
+agent-guard-proxy draft \
+  "Start in explore phase. Lock scope to src/auth. Do not modify migrations or billing. Allow running cargo check and cargo test. Max 10 modified files, max 4 consecutive edits to the same file. Never delete .sql files. Only allow hosts api.github.com." \
+  --out AGENTS.md
 
-# Safely merge PreToolUse hook into .claude/settings.json (preserves existing hooks/settings)
-/path/to/AgentCode/proxy/target/release/agent-guard-proxy setup-claude --write
+# Option B: Auto-detect repo files & generate from a preset (coding | db-readonly | ops-strict | minimal)
+agent-guard-proxy init --profile coding
+
+# Wire into Claude Code (.claude/settings.json) and/or Cursor (.cursor/mcp.json)
+agent-guard-proxy setup-claude --write
+agent-guard-proxy setup-cursor --write
 
 # Run 5-point workspace health check (or print terminal cheat sheet via `syntax`)
-/path/to/AgentCode/proxy/target/release/agent-guard-proxy doctor
-/path/to/AgentCode/proxy/target/release/agent-guard-proxy syntax
+agent-guard-proxy doctor
+agent-guard-proxy syntax
 ```
 
 > Full copy-paste recipes & syntax reference: **[User Manual (English)](docs/manual.md)** · **[使用手册（简体中文）](docs/manual.zh-CN.md)**
@@ -230,6 +248,9 @@ cd /path/to/your/project
 ### 4. Run End-to-End Verification Demos
 
 ```sh
+# Long-Horizon Temporal Fence demo (explore->implement->verify->release, lock-scope, anti-loop, blast-radius + Lean replay)
+./proxy/target/release/agent-guard-proxy demo-long-horizon
+
 # Live cross-channel Runtime Fence demo (Unix socket daemon + Hooks + MCP + SHA-256 audit replay)
 ./proxy/target/release/agent-guard-proxy demo-fence
 
@@ -252,9 +273,13 @@ LeanAgentGuard runs a **shared per-workspace Unix-socket Fence Daemon** (`~/.age
 ./proxy/target/release/agent-guard-proxy proxy --workspace /path/to/your/repo \
   -- npx -y @modelcontextprotocol/server-filesystem /path/to/your/repo
 
-# 3. Operator control commands (in your own terminal)
+# 3. Long-horizon & daily operator control commands (in your own terminal)
+./proxy/target/release/agent-guard-proxy phase explore --workspace /path/to/your/repo
+./proxy/target/release/agent-guard-proxy phase implement --workspace /path/to/your/repo
+./proxy/target/release/agent-guard-proxy lock-scope src/auth tests/auth --workspace /path/to/your/repo
 ./proxy/target/release/agent-guard-proxy status --workspace /path/to/your/repo
 ./proxy/target/release/agent-guard-proxy run-test --workspace /path/to/your/repo -- cargo test
+./proxy/target/release/agent-guard-proxy phase release --workspace /path/to/your/repo
 ./proxy/target/release/agent-guard-proxy approve --workspace /path/to/your/repo rule:prod-table-approval
 ./proxy/target/release/agent-guard-proxy verify-audit --workspace /path/to/your/repo
 ```
@@ -306,9 +331,9 @@ LeanAgentGuard runs a **shared per-workspace Unix-socket Fence Daemon** (`~/.age
 flowchart LR
     Claude["Claude Code / Cursor<br/>(PreToolUse Hook)"] -->|"Unix Socket"| Daemon["Rust Runtime Fence Daemon<br/>(Safe-Exec + Canonicalizer)"]
     MCP["MCP stdio Proxy"] -->|"Unix Socket"| Daemon
-    Host["Operator / Host CLI<br/>(approve / run-test)"] -.->|"Out-of-Band HostEvent"| Daemon
+    Host["Operator / Host CLI<br/>(phase / lock-scope / run-test / approve)"] -.->|"Out-of-Band HostEvent"| Daemon
     Contract["AGENTS.md Contract"] -->|"Fail-Closed Compiler"| Daemon
-    Daemon -->|"Typed Action (NDJSON IPC)"| Kernel["Compiled Lean 4 Policy Kernel<br/>(48 Theorems, 0 sorry)"]
+    Daemon -->|"Typed Action (NDJSON IPC)"| Kernel["Compiled Lean 4 Policy Kernel<br/>(64 Theorems, 0 sorry)"]
     Kernel -->|"Allow / Deny + Repair Hint"| Daemon
     Daemon --> Audit["SHA-256 Hash-Chained Audit Log<br/>(verify-audit Lean Replay)"]
 ```
@@ -333,22 +358,26 @@ AgentCode/
 │   │   ├── Presets.lean              # Layer-1 official verified presets & monotonic join
 │   │   ├── Plugin.lean               # Layer-3 GuardPlugin interface & composition meta-theorems
 │   │   ├── Examples/FinancePlugin.lean # Compiled Lean 4 domain plugin with domain theorems
-│   │   ├── Theorems.lean             # 42 single-step, meta-, preset & ValidTrace inductive proofs
+│   │   ├── Theorems.lean             # Single-step, meta-, preset & 8 long-horizon ValidTrace proofs
 │   │   └── Codec.lean                # JSON codec & fail-closed preset resolver
 │   └── Main.lean                     # Native NDJSON kernel daemon (`agent-guard-kernel`)
 ├── proxy/                            # Rust runtime fence daemon, hooks, MCP proxy & compiler (edition 2024)
 │   └── src/
 │       ├── agents_md.rs              # Fail-closed AGENTS.md parser & conflict detector
 │       ├── canonicalizer.rs          # Symlink-safe path, strict URL, SQL & tool canonicalization
+│       ├── cli_ux.rs                 # Zero-config init, setup-claude --write, doctor & syntax card
+│       ├── nl_draft.rs               # Natural-language (CN/EN) rule auto-formalizer + Lean 4 self-check
 │       ├── safe_exec.rs              # Fail-closed Bash subset parser (blocks --no-verify, curl -d @file)
 │       ├── audit.rs                  # Pure-Rust SHA-256 hash-chain audit log & Lean 4 replay verifier
 │       ├── daemon.rs                 # Shared per-workspace Unix-socket Fence Daemon & auto-discovery
 │       ├── hook.rs                   # Claude Code / Cursor PreToolUse hook handler & setup-claude
 │       ├── kernel_client.rs          # Warm NDJSON stdio IPC client for Lean 4 kernel
 │       ├── mcp.rs                    # Transparent MCP JSON-RPC 2.0 proxy + repair feedback
-│       └── main.rs                   # CLI (`daemon`, `hook`, `proxy`, `approve`, `run-test`, `verify-audit`, ...)
+│       └── main.rs                   # CLI (`draft`, `phase`, `lock-scope`, `daemon`, `hook`, `proxy`, ...)
 └── scripts/
-    └── build.sh                      # One-command Lean proof build + codesign + Rust test/release
+    ├── build.sh                      # One-command Lean proof build + codesign + Rust test/release
+    ├── install.sh                    # One-command installer for agent-guard-proxy + agent-guard-kernel
+    └── package-release.sh            # Builds self-contained release tar.gz + SHA-256 checksum
 ```
 
 ---

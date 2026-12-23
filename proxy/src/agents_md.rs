@@ -1,4 +1,5 @@
 use crate::canonicalizer::{canonicalize_path, CustomRuleSpec, PolicyConfig, RuleConditionSpec};
+use crate::safe_exec::validate_safe_command_prefix;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -7,6 +8,7 @@ use std::path::Path;
 pub struct CompiledAgentsPolicy {
     pub policy: PolicyConfig,
     pub plugins: Vec<String>,
+    pub safe_commands: Vec<String>,
     pub block_count: usize,
     pub source_file: String,
     pub auto_protected_agents_md: bool,
@@ -41,7 +43,9 @@ struct RawBlockAccumulator {
     block_count: usize,
     extends: Vec<String>,
     plugins: Vec<String>,
+    safe_commands: Vec<(usize, String)>,
     protect_paths: Vec<(usize, String)>,
+    lock_scopes: Vec<(usize, String)>,
     secret_names: Vec<String>,
     protected_branches: Vec<String>,
     allowed_hosts: Vec<String>,
@@ -76,6 +80,7 @@ pub fn load_policy_for_workspace(
                 return Ok(CompiledAgentsPolicy {
                     policy: PolicyConfig::default_for_workspace(workspace)?,
                     plugins: vec![],
+                    safe_commands: vec![],
                     block_count: 0,
                     source_file: "<default policy (no AGENTS.md found)>".to_string(),
                     auto_protected_agents_md: false,
@@ -117,6 +122,7 @@ pub fn compile_agents_md_str(
         return Ok(CompiledAgentsPolicy {
             policy,
             plugins: vec![],
+            safe_commands: vec![],
             block_count: 0,
             source_file: agents_md_path
                 .map(|p| p.display().to_string())
@@ -147,6 +153,10 @@ pub fn compile_agents_md_str(
             require_tests_before_push: None,
             require_read_before_write: None,
             max_steps: None,
+            max_modified_files: None,
+            max_consecutive_same_file_writes: None,
+            initial_phase: None,
+            initial_locked_scopes: Vec::new(),
             custom_rules: Vec::new(),
         }
     } else {
@@ -167,6 +177,10 @@ pub fn compile_agents_md_str(
                 require_tests_before_push: Some(true),
                 require_read_before_write: Some(false),
                 max_steps: Some(100),
+                max_modified_files: None,
+                max_consecutive_same_file_writes: None,
+                initial_phase: None,
+                initial_locked_scopes: Vec::new(),
                 custom_rules: Vec::new(),
             }
         }
@@ -213,6 +227,18 @@ pub fn compile_agents_md_str(
         }
     }
 
+    for (ln, raw_p) in acc.lock_scopes {
+        let trimmed = raw_p.trim();
+        if trimmed.is_empty() {
+            return Err(format!("line {ln}: empty entry in lock_scope"));
+        }
+        let canon = canonicalize_path(Path::new(trimmed), workspace)
+            .map_err(|e| format!("line {ln}: invalid lock_scope entry '{trimmed}': {e}"))?;
+        if !policy.initial_locked_scopes.contains(&canon) {
+            policy.initial_locked_scopes.push(canon);
+        }
+    }
+
     if let Some((ln, v)) = acc.scalars.get("require_tests_before_push") {
         policy.require_tests_before_push = Some(parse_bool(v, *ln, "require_tests_before_push")?);
     }
@@ -224,6 +250,31 @@ pub fn compile_agents_md_str(
             .parse::<u64>()
             .map_err(|_| format!("line {ln}: invalid integer '{v}' for max_steps"))?;
         policy.max_steps = Some(n);
+    }
+    if let Some((ln, v)) = acc.scalars.get("max_modified_files") {
+        let n = v
+            .parse::<u64>()
+            .map_err(|_| format!("line {ln}: invalid integer '{v}' for max_modified_files"))?;
+        policy.max_modified_files = Some(n);
+    }
+    if let Some((ln, v)) = acc.scalars.get("max_consecutive_same_file_writes") {
+        let n = v.parse::<u64>().map_err(|_| {
+            format!("line {ln}: invalid integer '{v}' for max_consecutive_same_file_writes")
+        })?;
+        policy.max_consecutive_same_file_writes = Some(n);
+    }
+    if let Some((ln, v)) = acc.scalars.get("initial_phase") {
+        let ph = v.trim().to_ascii_lowercase();
+        match ph.as_str() {
+            "unrestricted" | "explore" | "implement" | "verify" | "release" => {
+                policy.initial_phase = Some(ph);
+            }
+            other => {
+                return Err(format!(
+                    "line {ln}: invalid initial_phase '{other}' (expected: unrestricted, explore, implement, verify, release)"
+                ));
+            }
+        }
     }
 
     // Finalize Layer-2 declarative custom rules with strict validation.
@@ -239,12 +290,22 @@ pub fn compile_agents_md_str(
         policy.custom_rules.push(rule);
     }
 
+    let mut safe_commands = Vec::new();
+    for (ln, raw_cmd) in acc.safe_commands {
+        let valid = validate_safe_command_prefix(&raw_cmd)
+            .map_err(|e| format!("line {ln}: {e}"))?;
+        if !safe_commands.contains(&valid) {
+            safe_commands.push(valid);
+        }
+    }
+
     // Self-protect AGENTS.md so the agent cannot weaken its own contract at runtime.
     let auto_prot = maybe_auto_protect(&mut policy, workspace, agents_md_path)?;
 
     Ok(CompiledAgentsPolicy {
         policy,
         plugins,
+        safe_commands,
         block_count: acc.block_count,
         source_file: agents_md_path
             .map(|p| p.display().to_string())
@@ -522,7 +583,9 @@ fn parse_block(body: &str, start_line: usize, acc: &mut RawBlockAccumulator) -> 
             }
             "extends"
             | "plugins"
+            | "safe_commands"
             | "protect_paths"
+            | "lock_scope"
             | "secret_names"
             | "protected_branches"
             | "allowed_hosts" => {
@@ -549,6 +612,9 @@ fn parse_block(body: &str, start_line: usize, acc: &mut RawBlockAccumulator) -> 
             "require_tests_before_push"
             | "require_read_before_write"
             | "max_steps"
+            | "max_modified_files"
+            | "max_consecutive_same_file_writes"
+            | "initial_phase"
             | "inherit_defaults" => {
                 section = ParseSection::TopLevel;
                 if val.is_empty() {
@@ -568,9 +634,10 @@ fn parse_block(body: &str, start_line: usize, acc: &mut RawBlockAccumulator) -> 
             unknown => {
                 return Err(format!(
                     "line {line_no}: unknown AGENTS.md rule key '{unknown}' rejected (fail-closed). \
-                     Valid keys: extends, plugins, rules, protect_paths, secret_names, \
+                     Valid keys: extends, plugins, safe_commands, rules, protect_paths, lock_scope, secret_names, \
                      protected_branches, allowed_hosts, require_tests_before_push, \
-                     require_read_before_write, max_steps, inherit_defaults"
+                     require_read_before_write, max_steps, max_modified_files, \
+                     max_consecutive_same_file_writes, initial_phase, inherit_defaults"
                 ));
             }
         }
@@ -671,7 +738,9 @@ fn push_list_item(
     match key {
         "extends" => acc.extends.push(item),
         "plugins" => acc.plugins.push(item),
+        "safe_commands" => acc.safe_commands.push((line_no, item)),
         "protect_paths" => acc.protect_paths.push((line_no, item)),
+        "lock_scope" => acc.lock_scopes.push((line_no, item)),
         "secret_names" => acc.secret_names.push(item),
         "protected_branches" => acc.protected_branches.push(item),
         "allowed_hosts" => acc.allowed_hosts.push(item),
@@ -913,5 +982,40 @@ require_tests_before_push: false
         let md = "```agent-guard\nmax_steps: 10\n";
         let err = compile_agents_md_str(md, Path::new("/tmp"), None, true).unwrap_err();
         assert!(err.contains("unclosed"));
+    }
+
+    #[test]
+    fn test_long_horizon_keys_compile_and_validate() {
+        let md = r#"
+```agent-guard
+extends:
+  - coding/strict@v1
+initial_phase: explore
+lock_scope:
+  - src/auth
+  - tests/auth
+max_modified_files: 8
+max_consecutive_same_file_writes: 4
+```
+"#;
+        let compiled = compile_agents_md_str(md, Path::new("/tmp"), None, true).unwrap();
+        assert_eq!(compiled.policy.initial_phase.as_deref(), Some("explore"));
+        assert_eq!(compiled.policy.initial_locked_scopes.len(), 2);
+        assert_eq!(compiled.policy.max_modified_files, Some(8));
+        assert_eq!(compiled.policy.max_consecutive_same_file_writes, Some(4));
+
+        let bad = "```agent-guard\ninitial_phase: yolo\n```\n";
+        let err = compile_agents_md_str(bad, Path::new("/tmp"), None, true).unwrap_err();
+        assert!(err.contains("invalid initial_phase 'yolo'"));
+
+        // Safe commands allowlist compiles clean prefixes and rejects dangerous interpreters!
+        let sc_ok = "```agent-guard\nsafe_commands:\n  - \"cargo check\"\n  - \"pytest\"\n```\n";
+        let compiled_sc = compile_agents_md_str(sc_ok, Path::new("/tmp"), None, true).unwrap();
+        assert_eq!(
+            compiled_sc.safe_commands,
+            vec!["cargo check".to_string(), "pytest".to_string()]
+        );
+        let sc_bad = "```agent-guard\nsafe_commands:\n  - \"bash\"\n```\n";
+        assert!(compile_agents_md_str(sc_bad, Path::new("/tmp"), None, true).is_err());
     }
 }

@@ -6,6 +6,15 @@ namespace AgentGuard
 
 open Lean
 
+def parseWorkflowPhase (s : String) : Except String WorkflowPhase :=
+  match s with
+  | "unrestricted" => pure .unrestricted
+  | "explore" => pure .explore
+  | "implement" => pure .implement
+  | "verify" => pure .verify
+  | "release" => pure .release
+  | other => throw s!"unknown workflow phase '{other}' (expected unrestricted, explore, implement, verify, release)"
+
 def actionKindToString : ActionKindFilter → String
   | .any => "any"
   | .fsRead => "fsRead"
@@ -79,6 +88,10 @@ def policyToJson (p : Policy) : Json :=
     ("requireTestsBeforePush", toJson p.requireTestsBeforePush),
     ("requireReadBeforeWrite", toJson p.requireReadBeforeWrite),
     ("maxSteps", toJson p.maxSteps),
+    ("maxModifiedFiles", toJson p.maxModifiedFiles),
+    ("maxConsecutiveSameFileWrites", toJson p.maxConsecutiveSameFileWrites),
+    ("initialPhase", toJson (phaseToString p.initialPhase)),
+    ("initialLockedScopes", toJson p.initialLockedScopes),
     ("customRules", Json.arr (p.customRules.map customRuleToJson).toArray)
   ]
 
@@ -97,7 +110,12 @@ def stateToJson (s : GuardState) : Json :=
     ("readPaths", toJson s.readPaths),
     ("approvals", toJson s.approvals),
     ("testsPassed", toJson s.testsPassed),
-    ("stepCount", toJson s.stepCount)
+    ("stepCount", toJson s.stepCount),
+    ("phase", toJson (phaseToString s.phase)),
+    ("lockedScopes", toJson s.lockedScopes),
+    ("modifiedFiles", toJson s.modifiedFiles),
+    ("lastWrittenPath", optToJson s.lastWrittenPath),
+    ("consecutiveSameFileWrites", toJson s.consecutiveSameFileWrites)
   ]
 
 def violationToJson (v : Violation) : Json :=
@@ -209,14 +227,27 @@ def parseCustomRulesOpt (j : Json) (field : String) : Except String (List Custom
     let arr ← v.getArr?
     arr.toList.mapM parseCustomRule
 
+/-- Enforce monotonic hardening on positive caps (`0` = unlimited): if a preset sets a positive
+    cap `baseCap > 0`, a user override cannot disable (`0`) or raise it above `baseCap`. -/
+def hardenPositiveCap (fieldName : String) (baseCap : Nat) (userOpt : Option Nat) : Except String Nat :=
+  match userOpt with
+  | none => pure baseCap
+  | some n =>
+    if baseCap > 0 && (n == 0 || n > baseCap) then
+      throw s!"cannot weaken official preset cap '{fieldName}' (preset={baseCap}, requested={n}) (monotonic hardening)"
+    else pure n
+
 /-- Parses either a direct `Policy` JSON or a policy spec with `extends: [...]` official presets.
-    When `extends` is non-empty, official presets are resolved inside Lean 4 and monotonic
-    hardening is strictly enforced (explicitly weakening a preset's boolean safety gate or
-    raising its maxSteps cap is rejected fail-closed). -/
+    Enforces strict monotonic hardening when extending official presets. -/
 def parseAndResolvePolicy (j : Json) : Except String Policy := do
   let workspaceRoot ← parseStringList j "workspaceRoot"
   let extendsList ← parseStringListOpt j "extends"
   let customRules ← parseCustomRulesOpt j "customRules"
+  let initPhaseOpt ← parseOptStr j "initialPhase"
+  let initialPhase ← match initPhaseOpt with
+    | none => pure WorkflowPhase.unrestricted
+    | some s => parseWorkflowPhase s
+  let initialLockedScopes ← parsePathListOpt j "initialLockedScopes"
 
   if extendsList.isEmpty then
     let secretNames ← parseStringList j "secretNames"
@@ -228,6 +259,8 @@ def parseAndResolvePolicy (j : Json) : Except String Policy := do
       | some b => pure b
       | none => pure false
     let maxSteps ← (← j.getObjVal? "maxSteps").getNat?
+    let maxModifiedFiles := (← parseOptNat j "maxModifiedFiles").getD 0
+    let maxConsecutiveSameFileWrites := (← parseOptNat j "maxConsecutiveSameFileWrites").getD 0
     pure {
       workspaceRoot
       secretNames
@@ -237,6 +270,10 @@ def parseAndResolvePolicy (j : Json) : Except String Policy := do
       requireTestsBeforePush
       requireReadBeforeWrite
       maxSteps
+      maxModifiedFiles
+      maxConsecutiveSameFileWrites
+      initialPhase
+      initialLockedScopes
       customRules
     }
   else
@@ -248,8 +285,9 @@ def parseAndResolvePolicy (j : Json) : Except String Policy := do
     let reqTestsOpt ← parseOptBool j "requireTestsBeforePush"
     let reqReadOpt ← parseOptBool j "requireReadBeforeWrite"
     let maxStepsOpt ← parseOptNat j "maxSteps"
+    let maxModOpt ← parseOptNat j "maxModifiedFiles"
+    let maxLoopOpt ← parseOptNat j "maxConsecutiveSameFileWrites"
 
-    -- Fail-closed monotonic hardening: user cannot weaken boolean gates enabled by official presets!
     let requireTestsBeforePush ← match reqTestsOpt with
       | none => pure base.requireTestsBeforePush
       | some false =>
@@ -273,6 +311,10 @@ def parseAndResolvePolicy (j : Json) : Except String Policy := do
           throw s!"cannot raise maxSteps ({n}) above official preset cap ({base.maxSteps}) (monotonic hardening)"
         else pure n
 
+    let maxModifiedFiles ← hardenPositiveCap "maxModifiedFiles" base.maxModifiedFiles maxModOpt
+    let maxConsecutiveSameFileWrites ←
+      hardenPositiveCap "maxConsecutiveSameFileWrites" base.maxConsecutiveSameFileWrites maxLoopOpt
+
     pure {
       workspaceRoot
       secretNames := appendUnique base.secretNames extraSecrets
@@ -282,6 +324,10 @@ def parseAndResolvePolicy (j : Json) : Except String Policy := do
       requireTestsBeforePush
       requireReadBeforeWrite
       maxSteps
+      maxModifiedFiles
+      maxConsecutiveSameFileWrites
+      initialPhase := if initPhaseOpt.isSome then initialPhase else base.initialPhase
+      initialLockedScopes := appendUnique base.initialLockedScopes initialLockedScopes
       customRules := base.customRules ++ customRules
     }
 
@@ -329,6 +375,15 @@ def parseHostEvent (j : Json) : Except String HostEvent := do
     pure (.grantApproval tag)
   | "recordTestPass" =>
     pure .recordTestPass
+  | "setPhase" =>
+    let phStr ← (← j.getObjVal? "phase").getStr?
+    let ph ← parseWorkflowPhase phStr
+    pure (.setPhase ph)
+  | "lockScope" =>
+    let scopes ← parsePathListOpt j "scopes"
+    pure (.lockScope scopes)
+  | "unlockScope" =>
+    pure .unlockScope
   | other =>
     throw s!"unknown hostEvent kind: {other}"
 

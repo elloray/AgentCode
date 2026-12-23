@@ -12,7 +12,7 @@ Lean 4 策略内核 (`agent-guard-kernel`) · 统一 Unix Socket 栅栏守护进
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563eb.svg" alt="License: MIT" height="20" /></a>
   <a href="kernel/lean-toolchain"><img src="https://img.shields.io/badge/Lean%204-v4.37.1-7c3aed.svg" alt="Lean 4 v4.37.1" height="20" /></a>
   <a href="proxy/Cargo.toml"><img src="https://img.shields.io/badge/Rust-Edition%202024-ea580c.svg" alt="Rust Edition 2024" height="20" /></a>
-  <a href="#形式化安全保证与实测"><img src="https://img.shields.io/badge/Proofs-48%20%E6%9D%A1%E5%AE%9A%E7%90%86%20%7C%200%20sorry-16a34a.svg" alt="48 条定理, 0 sorry" height="20" /></a>
+  <a href="#形式化安全保证与实测"><img src="https://img.shields.io/badge/Proofs-64%20%E6%9D%A1%E5%AE%9A%E7%90%86%20%7C%200%20sorry-16a34a.svg" alt="64 条定理, 0 sorry" height="20" /></a>
   <a href="#性能与核验实测"><img src="https://img.shields.io/badge/%E5%88%A4%E5%AE%9A%E5%BB%B6%E8%BF%9F-15--76%20%C2%B5s-0891b2.svg" alt="判定延迟: 15-76 us" height="20" /></a>
   <a href="#运行时栅栏接入"><img src="https://img.shields.io/badge/Fence-Claude%20Hooks%20%2B%20MCP-4f46e5.svg" alt="Claude Hooks + MCP" height="20" /></a>
 </p>
@@ -29,8 +29,9 @@ Lean 4 策略内核 (`agent-guard-kernel`) · 统一 Unix Socket 栅栏守护进
 
 **LeanAgentGuard** 将 `AGENTS.md` 策略契约编译为**原生编译的 Lean 4 状态转移内核**，外层包裹薄型、Fail-Closed 的 **Rust MCP stdio 透明代理** —— 在**几十微秒内**强制执行经数学证明的单步与多步安全不变量。
 
-- **证明与运行时零鸿沟** —— 线上运行的原生 `agent-guard-kernel` 二进制文件，直接由经过 **48 条 Lean 4 机器检查定理（0 `sorry`）**证明的 `step` / `stepWithPlugins` 函数编译而来。
-- **多步时序与污点安全** —— 在 `ValidTrace` 归纳轨迹模型上证明了跨任意步数的安全不变量：读密钥后永久网络隔离、先读后写前序约束、写后重置测试门禁、不可伪造的单次人工审批。
+- **证明与运行时零鸿沟** —— 线上运行的原生 `agent-guard-kernel` 二进制文件，直接由经过 **64 条 Lean 4 机器检查定理（0 `sorry`）**证明的 `step` / `stepWithPlugins` 函数编译而来。
+- **超长流程多步时序与污点安全** —— 在 `ValidTrace` 归纳轨迹模型上证明了 **8 条超长流程硬定理**：读密钥后永久网络隔离、先读后写前序约束、写后重置测试门禁、不可伪造的阶段相位门（`explore`/`implement`/`verify`/`release`）、任务作用域锁（`lock_scope`）、累计爆炸半径上限（`max_modified_files`）与同文件防死循环熔断（`max_consecutive_same_file_writes`）。
+- **自然语言自动形式化 + Lean 4 自动自检** —— 直接用中英文大白话运行 `agent-guard-proxy draft "..."`，自动解析生成标准 ```` ```agent-guard ```` 规则、输出「意图 → 规则 → Lean 4 定理」对照表，并自动送进编译好的 Lean 4 内核跑通语法与静态审计自检后再落地。
 - **三层规则体系与单调收紧** —— 开箱即用官方认证规则集（`extends:`）、在 `AGENTS.md` 中免 Lean 代码撰写声明式自定义规则（`rules:`），或扩展编译级 Lean 4 领域插件（`plugins:`）—— 经 **Deny-Override 元定理**证明绝不削弱官方安全底线。
 - **Fail-Closed Rust 信任根（TCB）边界** —— 即便目标文件尚未创建也通过 OS `realpath` 消解软链逃逸、消除 `..`、拦截 URL userinfo 欺骗（`https://allowed.com@evil.com`）、剥离 SQL 注释并识别多语句 SQL、自动防自篡改 `AGENTS.md`，且对未识别工具默认拒绝。
 - **证明驱动自修复（Proof-Guided Repair）** —— 拦截 MCP 工具调用时返回结构化 `isError: true` 响应，精确告知违背的 Lean 定理名、错误码、所需审批令牌与修复建议，引导 Agent 自我修正而非盲目重试。
@@ -47,11 +48,11 @@ Lean 4 策略内核 (`agent-guard-kernel`) · 统一 Unix Socket 栅栏守护进
 
 ## 形式化安全保证与实测
 
-位于 [`Theorems.lean`](kernel/AgentGuard/Theorems.lean)、[`Plugin.lean`](kernel/AgentGuard/Plugin.lean) 与 [`FinancePlugin.lean`](kernel/AgentGuard/Examples/FinancePlugin.lean) 的全部 **48 条定理** 均通过 Lean 4（`v4.37.1`）内核检查，**零 `sorryAx`**（仅依赖 Lean 标准公理 `[propext, Classical.choice, Quot.sound]`）。
+位于 [`Theorems.lean`](kernel/AgentGuard/Theorems.lean)、[`Plugin.lean`](kernel/AgentGuard/Plugin.lean) 与 [`FinancePlugin.lean`](kernel/AgentGuard/Examples/FinancePlugin.lean) 的全部 **64 条定理** 均通过 Lean 4（`v4.37.1`）内核检查，**零 `sorryAx`**（仅依赖 Lean 标准公理 `[propext, Classical.choice, Quot.sound]`）。
 
-### 多步归纳轨迹定理（`ValidTrace`）
+### 超长流程多步归纳轨迹定理（`ValidTrace`）
 
-以下定理对**任意有限长度的合法 Agent 动作序列**均成立，且在叠加任意第 2 层自定义规则和第 3 层插件后依然自动保持：
+以下 **8 条皇冠定理** 对**任意有限长度的合法 Agent 动作序列**（无论 50 步、500 步还是 5000 步）均严格成立，且在叠加任意第 2 层自定义规则和第 3 层插件后依然自动保持：
 
 | 定理名称 | 数学安全保证 | 源码 |
 | :--- | :--- | :--- |
@@ -59,6 +60,10 @@ Lean 4 策略内核 (`agent-guard-kernel`) · 统一 Unix Socket 栅栏守护进
 | `trace_no_blind_write` | 从干净会话出发且开启 `requireReadBeforeWrite = true` 时，任意合法轨迹中若出现 `.fsWrite path`，前面必然已经执行过 `.fsRead path`。 | [`Theorems.lean`](kernel/AgentGuard/Theorems.lean) |
 | `trace_write_blocks_protected_push_until_host_test` | 只要执行过任意 `.fsWrite`，在可信宿主带外发出 `HostEvent.recordTestPass` 之前，**任何长度的 Agent 动作序列**都无法向保护分支（`main`/`master`/`production`）执行 `git_push`。 | [`Theorems.lean`](kernel/AgentGuard/Theorems.lean) |
 | `trace_budget_never_exceeded` | 从预算内初始状态出发，任意合法轨迹到达的每个状态始终满足 `stepCount ≤ maxSteps`。 | [`Theorems.lean`](kernel/AgentGuard/Theorems.lean) |
+| `trace_explore_phase_immutable` | 在 `explore`（探索）阶段内，任意长度的轨迹中**绝不可能出现文件写入、删除、`git_push` 或破坏性 SQL**（且 Agent 无法自提阶段）。 | [`Theorems.lean`](kernel/AgentGuard/Theorems.lean) |
+| `trace_locked_scope_never_escaped` | 当 `lockedScopes` 非空时，轨迹中**每一次文件写入或删除**都严格落在锁定目录之内（且 Agent 无法自拓作用域）。 | [`Theorems.lean`](kernel/AgentGuard/Theorems.lean) |
+| `trace_blast_radius_bounded` | 当 `maxModifiedFiles > 0` 时，整条超长轨迹累计改/删的不同文件数永不超过上限（继续打磨已改过的文件仍放行）。 | [`Theorems.lean`](kernel/AgentGuard/Theorems.lean) |
+| `trace_write_loop_bounded` | 当 `maxConsecutiveSameFileWrites > 0` 时，同一文件连续改写次数永不超过阈值（直接熔断 Agent 死循环瞎改）。 | [`Theorems.lean`](kernel/AgentGuard/Theorems.lean) |
 
 ### 架构元定理与单步不变量
 
@@ -75,11 +80,12 @@ Lean 4 策略内核 (`agent-guard-kernel`) · 统一 Unix Socket 栅栏守护进
 
 | 核验项 | 结果 | 说明 |
 | :--- | :--- | :--- |
-| **Lean 4 内核构建与证明检查** | **31 / 31 目标通过** | 零错误、零警告、**0 `sorryAx`** |
-| **Rust Safe-Exec / CLI 向导 / 编译器单测** | **18 / 18 单元测试通过** | 覆盖 `--no-verify`、`curl -d @.env`、`git -c`、`init` 模板、JSON 无损合并、NIST SHA-256 |
+| **Lean 4 内核构建与证明检查** | **31 / 31 目标通过** | 零错误、零警告、**64 条定理、0 `sorryAx`** |
+| **Rust Safe-Exec / 自然语言生成 / 编译器单测** | **24 / 24 单元测试通过** | 覆盖 `--no-verify`、`rg`/`sed`/`find`、`safe_commands`、长流程配置、中英文 `draft`、`setup-cursor`、NIST SHA-256 |
 | **根目录 `AGENTS.md` 端到端测试（`demo`）** | **19 / 19 断言通过** | 单次端到端判定耗时 **15–76 µs**（规范化 + IPC + Lean `step`） |
 | **三层规则端到端测试（`demo-layers`）** | **10 / 10 断言通过** | 验证官方规则集防削弱、`db/readonly`、自定义规则、防重放与 `finance` 插件 |
-| **实时 Unix Socket 栅栏测试（`demo-fence`）** | **14 / 14 断言通过** | 验证跨通道 `Bash cat .env` → MCP `http_fetch` 污点拦死 + SHA-256 与 Lean 重放校验 |
+| **实时 Unix Socket 栅栏测试（`demo-fence`）** | **15 / 15 断言通过** | 验证跨通道 `Bash cat .env` → MCP `http_fetch` 污点拦死、按 `session_id` 多会话隔离 + SHA-256 与 Lean 重放校验 |
+| **超长流程时序栅栏测试（`demo-long-horizon`）** | **15 / 15 断言通过** | 验证 `explore`→`implement`→`verify`→`release` 相位门、`lock-scope`、`rg` 与 `safe_commands`、防死循环、爆炸半径 + 26 条 Lean 重放 |
 
 ---
 
@@ -136,9 +142,9 @@ rules:
 | :--- | :---: | :--- | :--- |
 | `core/sandbox` | `v1` | 工作区段前缀隔离、未知工具 Fail-Closed、步数上限（`100`） | `unknown_always_denied`、`fsRead_always_in_workspace`、`fsWrite_always_safe`、`trace_budget_never_exceeded` |
 | `core/anti-exfiltration` | `v1` | 内置敏感文件名目录（`.env*`、`id_rsa`、`credentials.json`、`.aws`、`.ssh` 等）+ 默认拒绝外网域名 | `tainted_blocks_all_http`、`taint_monotone`、`trace_no_exfiltration_after_secret_read`、`http_requires_allowed_host` |
-| `coding/strict` | `v1` | 先读后写、保护分支（`main`/`master`/`production`）测试门禁、`migrations`/锁文件/`.github/workflows` 不可变、密钥污点隔离 | `trace_no_blind_write`、`trace_write_blocks_protected_push_until_host_test`、`fsWrite_always_safe` |
+| `coding/strict` | `v1` | 先读后写、保护分支测试门禁、`migrations`/锁文件/CI 不可变、爆炸半径上限（`25` 文件）、防死循环上限（`6` 次连写） | `trace_no_blind_write`、`trace_write_blocks_protected_push_until_host_test`、`trace_blast_radius_bounded`、`trace_write_loop_bounded` |
 | `db/readonly` | `v1` | 严格只读 SQL：硬拒绝一切写/DDL 语句（即便持有 SQL 审批也无法放行） | `preset_db_readonly_blocks_all_destructive_sql`、`custom_deny_rule_enforced` |
-| `ops/high-assurance` | `v1` | 严格步数上限（`30`）、先读后写、测试门禁，且每次 `fs_write` 与 `git_push` 均需单次人工审批 | `preset_ops_high_assurance_caps_steps`、`preset_ops_high_assurance_requires_write_approval` |
+| `ops/high-assurance` | `v1` | 严格上限（`30` 步、`5` 文件、`3` 次连写）、先读后写、测试门禁，且每次 `fs_write` 与 `git_push` 均需单次人工审批 | `preset_ops_high_assurance_caps_steps`、`preset_ops_high_assurance_requires_write_approval` |
 
 </details>
 
@@ -188,31 +194,43 @@ theorem finance_plugin_protects_ledger
 
 > **环境要求：** 安装 [Elan](https://github.com/leanprover/elan)（会根据 [`kernel/lean-toolchain`](kernel/lean-toolchain) 自动拉取 Lean `v4.37.1`）以及 Rust **1.85+**（edition 2024）。
 
-### 1. 一键构建与证明检查
+### 1. 一键构建与安装到系统 PATH
 
 ```sh
 git clone https://github.com/elloray/AgentCode.git && cd AgentCode
 ./scripts/build.sh
+
+# 可选：把 agent-guard-proxy 和 agent-guard-kernel 一键安装到 ~/.local/bin
+./scripts/install.sh
+
+# 可选：打包自包含的发布压缩包 + SHA-256 校验文件到 dist/
+./scripts/package-release.sh v0.4.0
 ```
 
 `scripts/build.sh` 会完成全部 31 个 Lean 4 目标的构建与定理核验（在 macOS ARM64 上自动重签名原生二进制）、运行 Rust 单元测试并构建 release 版 `agent-guard-proxy`。
 
-### 2. 30 秒零语法接入你的项目（免手写配置）
+### 2. 30 秒自然语言 / 零语法接入你的项目（免手写配置）
 
-不需要背 `AGENTS.md` 语法，也不需要手工改 JSON —— `agent-guard-proxy` 会自动检测项目里的锁文件/迁移目录/CI 并自动发现 `agent-guard-kernel`：
+直接用中文或英文大白话告诉 `agent-guard-proxy draft` 你想要什么限制，它会自动生成规则并**立刻送进 Lean 4 内核跑完自检**（复杂长文也可用 `draft --llm-prompt` 生成大模型专用提示词，再跑 `check-policy` 验真）—— 也可以用 `init` 一键套用官方模板：
 
 ```sh
 cd /path/to/your/project
 
-# 自动扫描项目并生成 AGENTS.md（可选模板：coding | db-readonly | ops-strict | minimal）
-/path/to/AgentCode/proxy/target/release/agent-guard-proxy init --profile coding
+# 方式 A：自然语言自动生成规则 + 自动跑 Lean 4 内核自检！
+agent-guard-proxy draft \
+  "探索阶段只能读代码，锁定只改 src/auth，禁止改 migrations 和 billing，允许运行 cargo check 和 cargo test，先读后写，禁止删除 .sql 文件，查 prod_ 表需要审批，最多改 10 个文件，同一文件连续改超过 4 次熔断，只允许访问 api.github.com" \
+  --out AGENTS.md
 
-# 自动无损合并写入 .claude/settings.json（保留你原有的 Claude Code 配置）
-/path/to/AgentCode/proxy/target/release/agent-guard-proxy setup-claude --write
+# 方式 B：自动扫描项目并从预设模板生成 AGENTS.md（coding | db-readonly | ops-strict | minimal）
+agent-guard-proxy init --profile coding
+
+# 一键接入 Claude Code（.claude/settings.json）和/或 Cursor（.cursor/mcp.json）
+agent-guard-proxy setup-claude --write
+agent-guard-proxy setup-cursor --write
 
 # 5 项一键体检（或随时用 `syntax` 打印一屏终端语法速查卡）
-/path/to/AgentCode/proxy/target/release/agent-guard-proxy doctor
-/path/to/AgentCode/proxy/target/release/agent-guard-proxy syntax
+agent-guard-proxy doctor
+agent-guard-proxy syntax
 ```
 
 > 完整大白话配方与语法速查： **[使用手册（简体中文）](docs/manual.zh-CN.md)** · **[User Manual (English)](docs/manual.md)**
@@ -230,6 +248,9 @@ cd /path/to/your/project
 ### 4. 运行端到端对抗验证 Demo
 
 ```sh
+# 超长流程时序栅栏验证（explore->implement->verify->release 相位门 + lock-scope + 防死循环 + 爆炸半径 + Lean 重放）
+./proxy/target/release/agent-guard-proxy demo-long-horizon
+
 # 跨通道实时栅栏验证（Unix Socket 守护进程 + Hooks + MCP + SHA-256 离线重放审计）
 ./proxy/target/release/agent-guard-proxy demo-fence
 
@@ -252,9 +273,13 @@ LeanAgentGuard 为每个工作区运行一个**共享 Unix Socket 栅栏守护�
 ./proxy/target/release/agent-guard-proxy proxy --workspace /path/to/your/repo \
   -- npx -y @modelcontextprotocol/server-filesystem /path/to/your/repo
 
-# 3. 人类操作员控制命令（在独立终端运行）
+# 3. 超长流程与日常人工操作员控制命令（在独立终端运行）
+./proxy/target/release/agent-guard-proxy phase explore --workspace /path/to/your/repo
+./proxy/target/release/agent-guard-proxy phase implement --workspace /path/to/your/repo
+./proxy/target/release/agent-guard-proxy lock-scope src/auth tests/auth --workspace /path/to/your/repo
 ./proxy/target/release/agent-guard-proxy status --workspace /path/to/your/repo
 ./proxy/target/release/agent-guard-proxy run-test --workspace /path/to/your/repo -- cargo test
+./proxy/target/release/agent-guard-proxy phase release --workspace /path/to/your/repo
 ./proxy/target/release/agent-guard-proxy approve --workspace /path/to/your/repo rule:prod-table-approval
 ./proxy/target/release/agent-guard-proxy verify-audit --workspace /path/to/your/repo
 ```
@@ -306,9 +331,9 @@ LeanAgentGuard 为每个工作区运行一个**共享 Unix Socket 栅栏守护�
 flowchart LR
     Claude["Claude Code / Cursor<br/>(PreToolUse Hook)"] -->|"Unix Socket"| Daemon["Rust 运行时栅栏守护进程<br/>(Safe-Exec + 规范化边界)"]
     MCP["MCP stdio 透明代理"] -->|"Unix Socket"| Daemon
-    Host["操作员 / 可信宿主 CLI<br/>(approve / run-test)"] -.->|"带外 HostEvent"| Daemon
+    Host["操作员 / 可信宿主 CLI<br/>(phase / lock-scope / run-test / approve)"] -.->|"带外 HostEvent"| Daemon
     Contract["AGENTS.md 策略契约"] -->|"Fail-Closed 编译器"| Daemon
-    Daemon -->|"强类型动作 (NDJSON IPC)"| Kernel["Lean 4 原生编译策略内核<br/>(48 条定理, 0 sorry)"]
+    Daemon -->|"强类型动作 (NDJSON IPC)"| Kernel["Lean 4 原生编译策略内核<br/>(64 条定理, 0 sorry)"]
     Kernel -->|"Allow / Deny + 修复建议"| Daemon
     Daemon --> Audit["SHA-256 哈希链审计日志<br/>(verify-audit Lean 重放校验)"]
 ```
@@ -333,22 +358,26 @@ AgentCode/
 │   │   ├── Presets.lean              # 第 1 层官方认证规则集与单调合并
 │   │   ├── Plugin.lean               # 第 3 层 GuardPlugin 接口与组合元定理
 │   │   ├── Examples/FinancePlugin.lean # 带独立领域定理的编译级金融示例插件
-│   │   ├── Theorems.lean             # 42 条单步、元定理、规则集与 ValidTrace 归纳证明
+│   │   ├── Theorems.lean             # 单步、元定理、规则集与 8 条超长流程 ValidTrace 归纳证明
 │   │   └── Codec.lean                # JSON 编解码与 Fail-Closed 规则集解析器
 │   └── Main.lean                     # 原生 NDJSON 内核守护进程（agent-guard-kernel）
 ├── proxy/                            # Rust 运行时栅栏守护进程、Hooks、MCP 代理与编译器（edition 2024）
 │   └── src/
 │       ├── agents_md.rs              # Fail-Closed AGENTS.md 解析器与冲突检测器
 │       ├── canonicalizer.rs          # 防软链路径、严格 URL、SQL 与内置工具规范化器
+│       ├── cli_ux.rs                 # 零语法 init、setup-claude --write、doctor 与 syntax 速查卡
+│       ├── nl_draft.rs               # 中英文自然语言规则自动形式化 + Lean 4 自动自检
 │       ├── safe_exec.rs              # Fail-Closed Safe-Exec 解析器（拦截 --no-verify、curl -d @file）
 │       ├── audit.rs                  # 纯 Rust SHA-256 哈希链审计日志与 Lean 4 重放校验器
 │       ├── daemon.rs                 # 按工作区共享的 Unix Socket 栅栏守护进程与内核自动发现
 │       ├── hook.rs                   # Claude Code / Cursor PreToolUse Hook 处理器与 setup-claude
 │       ├── kernel_client.rs          # 常驻 Lean 4 内核 NDJSON stdio IPC 客户端
 │       ├── mcp.rs                    # 透明 MCP JSON-RPC 2.0 代理与修复反馈
-│       └── main.rs                   # CLI（daemon、hook、proxy、approve、run-test、verify-audit 等）
+│       └── main.rs                   # CLI（draft、phase、lock-scope、daemon、hook、proxy 等）
 └── scripts/
-    └── build.sh                      # 一键 Lean 证明构建 + 签名 + Rust 单测与 Release 构建
+    ├── build.sh                      # 一键 Lean 证明构建 + 签名 + Rust 单测与 Release 构建
+    ├── install.sh                    # 一键安装 agent-guard-proxy + agent-guard-kernel 到本地 PATH
+    └── package-release.sh            # 打包自包含的 Release tar.gz 与 SHA-256 校验文件
 ```
 
 ---

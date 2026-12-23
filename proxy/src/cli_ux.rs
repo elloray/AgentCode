@@ -266,6 +266,105 @@ pub fn write_claude_settings(workspace: &Path, kernel_bin: &Path) -> Result<(), 
     Ok(())
 }
 
+/// Safely merge LeanAgentGuard MCP wrapper into `.cursor/mcp.json` without erasing existing MCP servers.
+pub fn merge_cursor_mcp_json(
+    existing: Option<Value>,
+    exe_str: &str,
+    workspace_str: &str,
+    kernel_str: &str,
+) -> Result<Value, String> {
+    let mut root = match existing {
+        Some(Value::Object(map)) => Value::Object(map),
+        Some(_) => return Err("existing .cursor/mcp.json is not a JSON object".to_string()),
+        None => json!({}),
+    };
+
+    let servers_val = root
+        .as_object_mut()
+        .unwrap()
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}));
+    let servers_obj = servers_val
+        .as_object_mut()
+        .ok_or("'mcpServers' in .cursor/mcp.json is not a JSON object")?;
+
+    servers_obj.insert(
+        "lean-agent-guard-fs".to_string(),
+        json!({
+            "command": exe_str,
+            "args": [
+                "proxy",
+                "--workspace", workspace_str,
+                "--kernel", kernel_str,
+                "--",
+                "npx", "-y", "@modelcontextprotocol/server-filesystem", workspace_str
+            ]
+        }),
+    );
+
+    Ok(root)
+}
+
+pub fn print_cursor_setup(workspace: &Path, kernel_bin: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("failed resolving current executable: {e}"))?;
+    let merged = merge_cursor_mcp_json(
+        None,
+        &exe.display().to_string(),
+        &workspace.display().to_string(),
+        &kernel_bin.display().to_string(),
+    )?;
+    println!("=== Cursor MCP Fence Configuration (.cursor/mcp.json) ===");
+    println!(
+        "{}\n",
+        serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?
+    );
+    println!("Tip: Run with '--write' to safely merge into .cursor/mcp.json automatically:");
+    println!(
+        "  {} setup-cursor --workspace {} --write",
+        exe.display(),
+        workspace.display()
+    );
+    Ok(())
+}
+
+pub fn write_cursor_settings(workspace: &Path, kernel_bin: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("failed resolving current executable: {e}"))?;
+    let mcp_path = workspace.join(".cursor").join("mcp.json");
+    let existing = if mcp_path.exists() {
+        let raw = std::fs::read_to_string(&mcp_path)
+            .map_err(|e| format!("failed reading '{}': {e}", mcp_path.display()))?;
+        Some(
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid JSON in '{}': {e}", mcp_path.display()))?,
+        )
+    } else {
+        None
+    };
+
+    let merged = merge_cursor_mcp_json(
+        existing,
+        &exe.display().to_string(),
+        &workspace.display().to_string(),
+        &kernel_bin.display().to_string(),
+    )?;
+    if let Some(parent) = mcp_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating '{}': {e}", parent.display()))?;
+    }
+    let pretty = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
+    std::fs::write(&mcp_path, format!("{pretty}\n"))
+        .map_err(|e| format!("failed writing '{}': {e}", mcp_path.display()))?;
+
+    println!(
+        "Successfully configured LeanAgentGuard MCP fence in '{}'.",
+        mcp_path.display()
+    );
+    println!("Reload Cursor MCP servers and run 'agent-guard-proxy doctor' to verify.");
+    Ok(())
+}
+
 /// 5-point workspace health check telling users exactly what is ready and what to run next.
 pub fn run_doctor(
     workspace: &Path,
@@ -352,8 +451,17 @@ pub fn run_doctor(
             let steps = st["state"]["stepCount"].as_u64().unwrap_or(0);
             let tainted = st["state"]["secretTainted"].as_bool().unwrap_or(false);
             let tests = st["state"]["testsPassed"].as_bool().unwrap_or(false);
+            let phase = st["state"]["phase"].as_str().unwrap_or("unrestricted");
+            let mod_files = st["state"]["modifiedFiles"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let scopes = st["state"]["lockedScopes"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
             println!(
-                "[OK  ] 4. Fence Daemon RUNNING at {} (steps={steps}, tainted={tainted}, testsPassed={tests})",
+                "[OK  ] 4. Fence Daemon RUNNING at {} (phase={phase}, scopes={scopes}, modifiedFiles={mod_files}, steps={steps}, tainted={tainted}, testsPassed={tests})",
                 sock.display()
             );
         }
@@ -394,9 +502,13 @@ pub fn print_syntax_cheatsheet() {
     println!(
         r#"=== LeanAgentGuard Quick Syntax & Command Cheat Sheet ===
 
-1) ZERO-CONFIG START (no syntax memorization needed!)
+1) ZERO-CONFIG & NATURAL-LANGUAGE START (no syntax memorization needed!)
+   agent-guard-proxy draft "禁止改 migrations，先读后写，最多改 10 个文件，只允许访问 api.github.com"
+                                                  # Auto-generates rules + runs Lean 4 self-check!
+   agent-guard-proxy draft --from-file rules.md --out AGENTS.md
    agent-guard-proxy init --profile coding        # Auto-detects repo files & writes AGENTS.md
    agent-guard-proxy setup-claude --write         # Safely wires Claude Code PreToolUse hook
+   agent-guard-proxy setup-cursor --write         # Safely wires Cursor .cursor/mcp.json fence
    agent-guard-proxy doctor                       # Verifies everything is green
 
 2) MINIMAL AGENTS.md BLOCK (paste inside ```agent-guard ... ```)
@@ -406,9 +518,16 @@ pub fn print_syntax_cheatsheet() {
    protect_paths:                                 # Immutable files/dirs (read OK, write/delete blocked)
      - migrations
      - Cargo.lock
+   safe_commands:                                 # Optional clean local check/test prefixes (0 shell metachars!)
+     - "cargo check"
+     - "cargo test"
    allowed_hosts:                                 # Outbound HTTP allowlist (blocked after reading .env)
      - api.github.com
+   initial_phase: explore                         # Long-horizon phase gate: unrestricted|explore|implement|verify|release
+   lock_scope: [src/auth, tests/auth]             # Lock writes/deletes to specific task directories
    max_steps: 100                                 # Hard step budget per session
+   max_modified_files: 15                         # Blast-radius cap (max distinct files modified)
+   max_consecutive_same_file_writes: 5            # Anti-loop circuit breaker (max consecutive rewrites)
 
 3) CUSTOM RULES (optional, inside the same ```agent-guard block)
    rules:
@@ -420,8 +539,13 @@ pub fn print_syntax_cheatsheet() {
        message: "Do not delete SQL files."        #       sql_destructive, state_tainted, state_tests_passed, min_step_count
        hint: "Add a rollback migration instead."  # effect: 'deny' OR 'require_approval' (single-use tag rule:<id>)
 
-4) DAILY OPERATOR COMMANDS
-   agent-guard-proxy status                       # View taint, readPaths, testsPassed, approvals
+4) DAILY & LONG-HORIZON OPERATOR COMMANDS
+   agent-guard-proxy phase explore|implement|verify|release
+                                                  # Switch trusted workflow phase (unforgeable by agent)
+   agent-guard-proxy lock-scope src/auth          # Lock agent edits to specific task directories
+   agent-guard-proxy unlock-scope                 # Clear locked task scope
+   agent-guard-proxy status [--session <ID>]      # View phase, scopes, blast-radius, streak, taint, testsPassed
+   agent-guard-proxy sessions                     # List all isolated sessions active in this workspace
    agent-guard-proxy run-test -- cargo test       # Run tests; exit 0 unlocks protected git push
    agent-guard-proxy approve <TAG>                # Grant one-time approval requested by a blocked tool
    agent-guard-proxy verify-audit                 # Offline SHA-256 + Lean 4 replay audit check
@@ -470,5 +594,26 @@ mod tests {
         let arr2 = merged2["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(arr2.len(), 2);
         assert!(arr2[1]["hooks"][0]["command"].as_str().unwrap().contains("/repo2"));
+    }
+
+    #[test]
+    fn test_merge_cursor_mcp_preserves_existing_servers() {
+        let existing = json!({
+            "mcpServers": {
+                "existing-server": { "command": "node", "args": ["server.js"] }
+            }
+        });
+        let merged = merge_cursor_mcp_json(
+            Some(existing),
+            "/bin/agent-guard-proxy",
+            "/repo",
+            "/bin/agent-guard-kernel",
+        )
+        .unwrap();
+        assert!(merged["mcpServers"]["existing-server"].is_object());
+        assert_eq!(
+            merged["mcpServers"]["lean-agent-guard-fs"]["command"],
+            "/bin/agent-guard-proxy"
+        );
     }
 }

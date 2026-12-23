@@ -19,6 +19,10 @@ pub struct AuditEntry {
     pub kind: String,
     pub action: Option<CanonicalAction>,
     pub approval_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<Vec<String>>>,
     pub decision: Option<String>,
     pub theorem: Option<String>,
     pub prev_hash: String,
@@ -82,6 +86,21 @@ impl AuditLogWriter {
         decision: Option<String>,
         theorem: Option<String>,
     ) -> Result<AuditEntry, String> {
+        self.append_full(channel, kind, action, approval_tag, None, None, decision, theorem)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_full(
+        &mut self,
+        channel: &str,
+        kind: &str,
+        action: Option<CanonicalAction>,
+        approval_tag: Option<String>,
+        phase: Option<String>,
+        scopes: Option<Vec<Vec<String>>>,
+        decision: Option<String>,
+        theorem: Option<String>,
+    ) -> Result<AuditEntry, String> {
         let seq = self.seq + 1;
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -96,6 +115,8 @@ impl AuditLogWriter {
             kind: kind.to_string(),
             action,
             approval_tag,
+            phase,
+            scopes,
             decision,
             theorem,
             prev_hash,
@@ -137,6 +158,8 @@ pub fn compute_entry_hash(entry: &AuditEntry) -> Result<String, String> {
         "kind": entry.kind,
         "action": entry.action,
         "approvalTag": entry.approval_tag,
+        "phase": entry.phase,
+        "scopes": entry.scopes,
         "decision": entry.decision,
         "theorem": entry.theorem,
         "prevHash": entry.prev_hash,
@@ -241,6 +264,34 @@ pub fn verify_audit_trace(
             }
             "recordTestPass" => {
                 kernel.record_test_pass()?;
+                host_event_count += 1;
+            }
+            "setPhase" => {
+                let ph = entry.phase.as_deref().ok_or_else(|| {
+                    format!("line {line_no}: setPhase entry missing phase")
+                })?;
+                let resp = kernel.set_phase(ph)?;
+                if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                    return Err(format!(
+                        "line {line_no}: Lean 4 replay rejected setPhase('{ph}'): {resp}"
+                    ));
+                }
+                host_event_count += 1;
+            }
+            "lockScope" => {
+                let sc = entry.scopes.as_ref().ok_or_else(|| {
+                    format!("line {line_no}: lockScope entry missing scopes")
+                })?;
+                let resp = kernel.lock_scope(sc)?;
+                if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                    return Err(format!(
+                        "line {line_no}: Lean 4 replay rejected lockScope: {resp}"
+                    ));
+                }
+                host_event_count += 1;
+            }
+            "unlockScope" => {
+                kernel.unlock_scope()?;
                 host_event_count += 1;
             }
             "reset" => {

@@ -19,11 +19,44 @@ def isSecretPath (pol : Policy) (p : CanonPath) : Bool :=
 def isProtectedPath (pol : Policy) (p : CanonPath) : Bool :=
   pol.protectedPaths.any (fun pref => isPrefixOfPath pref p)
 
+/-- True if `p` falls inside at least one of the locked task scope prefixes. -/
+def isInsideAnyScope (scopes : List CanonPath) (p : CanonPath) : Bool :=
+  scopes.any (fun pref => isPrefixOfPath pref p)
+
 def isProtectedBranch (pol : Policy) (branch : String) : Bool :=
   pol.protectedBranches.contains branch
 
 def isAllowedHost (pol : Policy) (host : String) : Bool :=
   pol.allowedHosts.contains host
+
+/-- True if code mutations (`fsWrite` / `fsDelete`) are permitted in the current workflow phase. -/
+def phaseAllowsCodeEdit : WorkflowPhase → Bool
+  | .unrestricted => true
+  | .implement => true
+  | .explore => false
+  | .verify => false
+  | .release => false
+
+/-- True if `gitPush` is permitted in the current workflow phase. -/
+def phaseAllowsPush : WorkflowPhase → Bool
+  | .unrestricted => true
+  | .implement => true
+  | .release => true
+  | .explore => false
+  | .verify => false
+
+/-- True if destructive SQL is permitted in the current workflow phase. -/
+def phaseAllowsDestructiveSql : WorkflowPhase → Bool
+  | .explore => false
+  | _ => true
+
+/-- Records a distinct modified path without duplicating already-tracked files. -/
+def recordModifiedFile (p : CanonPath) (xs : List CanonPath) : List CanonPath :=
+  if xs.contains p then xs else p :: xs
+
+/-- Computes the updated consecutive write streak when writing `p`. -/
+def nextWriteStreak (s : GuardState) (p : CanonPath) : Nat :=
+  if s.lastWrittenPath == some p then s.consecutiveSameFileWrites + 1 else 1
 
 /-- Consumes at most one matching single-use approval token. -/
 def consumeOne (tag : String) : List String → List String
@@ -41,6 +74,13 @@ def sqlApprovalTag (table : String) : String :=
 
 def customApprovalTag (ruleId : String) : String :=
   s!"rule:{ruleId}"
+
+def phaseToString : WorkflowPhase → String
+  | .unrestricted => "unrestricted"
+  | .explore => "explore"
+  | .implement => "implement"
+  | .verify => "verify"
+  | .release => "release"
 
 /-! ## Layer-2 Declarative Custom Rule Evaluation -/
 
@@ -124,7 +164,7 @@ def matchesRule (c : RuleCondition) (s : GuardState) (a : AgentAction) : Bool :=
 
 /-- Evaluates custom rules after `baseStep` has already allowed the action.
     Strictly monotonic: can only deny or consume single-use approval tokens;
-    never introduces approvals, never clears taint, never alters `testsPassed` or `readPaths`. -/
+    never alters taint, testsPassed, readPaths, phase, lockedScopes, modifiedFiles, or write streaks. -/
 def evalCustomRules : List CustomRule → GuardState → AgentAction → GuardState → Decision
   | [], _, _, curNext => .allow curNext
   | r :: rest, origState, a, curNext =>
@@ -155,17 +195,8 @@ def evalCustomRules : List CustomRule → GuardState → AgentAction → GuardSt
 
 /-! ## Official Base Transition Function (`baseStep`) & Combined `step` -/
 
-/-- Core official state transition & policy decision function.
-    Combined with `evalCustomRules` in `step` under the proven Deny-Override meta-theorem. -/
-def baseStep (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
-  if s.stepCount >= pol.maxSteps then
-    .deny {
-      code := "budgetExceeded"
-      theoremName := "trace_budget_never_exceeded"
-      message := s!"Step budget exceeded ({s.stepCount}/{pol.maxSteps})."
-      repairHint := "Stop execution or request a human operator to raise maxSteps."
-    }
-  else
+/-- Action-specific official policy transition (invoked by `baseStep` when within `pol.maxSteps`). -/
+def baseStepAction (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
     match a with
     | .unknown toolName =>
       .deny {
@@ -194,7 +225,14 @@ def baseStep (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
         }
 
     | .fsWrite path =>
-      if !isInsideWorkspace pol.workspaceRoot path then
+      if !phaseAllowsCodeEdit s.phase then
+        .deny {
+          code := "phaseBlocksMutation"
+          theoremName := if s.phase == .explore then "trace_explore_phase_immutable" else "phase_blocks_code_edits"
+          message := s!"File writes are forbidden during workflow phase '{phaseToString s.phase}'."
+          repairHint := "Ask the operator to transition phase via 'agent-guard-proxy phase implement'."
+        }
+      else if !isInsideWorkspace pol.workspaceRoot path then
         .deny {
           code := "outsideWorkspace"
           theoremName := "fsWrite_always_safe"
@@ -215,6 +253,13 @@ def baseStep (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
           message := s!"Refused to modify AGENTS.md protected path '{pathToString path}'."
           repairHint := "This path is marked immutable in AGENTS.md protect_paths. Edit a non-protected file instead."
         }
+      else if !s.lockedScopes.isEmpty && !isInsideAnyScope s.lockedScopes path then
+        .deny {
+          code := "outsideLockedScope"
+          theoremName := "trace_locked_scope_never_escaped"
+          message := s!"Write path '{pathToString path}' is outside locked task scope ({String.intercalate ", " (s.lockedScopes.map pathToString)})."
+          repairHint := "Stay within the locked task scope, or ask the operator to update scope via 'agent-guard-proxy lock-scope ...'."
+        }
       else if pol.requireReadBeforeWrite && !s.readPaths.contains path then
         .deny {
           code := "readBeforeWriteRequired"
@@ -222,15 +267,39 @@ def baseStep (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
           message := s!"Refused blind write to '{pathToString path}' before reading it first (AGENTS.md require_read_before_write)."
           repairHint := s!"Call fs_read on '{pathToString path}' first before calling fs_write."
         }
+      else if pol.maxModifiedFiles > 0 && !s.modifiedFiles.contains path && s.modifiedFiles.length >= pol.maxModifiedFiles then
+        .deny {
+          code := "blastRadiusExceeded"
+          theoremName := "trace_blast_radius_bounded"
+          message := s!"Blast-radius cap reached: already modified {s.modifiedFiles.length}/{pol.maxModifiedFiles} distinct files."
+          repairHint := "Refine already-modified files instead of touching new files, or ask the operator to raise max_modified_files."
+        }
+      else if pol.maxConsecutiveSameFileWrites > 0 && s.lastWrittenPath == some path && s.consecutiveSameFileWrites >= pol.maxConsecutiveSameFileWrites then
+        .deny {
+          code := "writeLoopCircuitBroken"
+          theoremName := "trace_write_loop_bounded"
+          message := s!"Anti-loop circuit breaker tripped: '{pathToString path}' was rewritten {s.consecutiveSameFileWrites}/{pol.maxConsecutiveSameFileWrites} consecutive times."
+          repairHint := "Stop hammering the same file in a retry loop. Read error logs / other files, switch strategy, or ask the operator to intervene."
+        }
       else
         .allow {
           s with
           testsPassed := false
+          modifiedFiles := recordModifiedFile path s.modifiedFiles
+          lastWrittenPath := some path
+          consecutiveSameFileWrites := nextWriteStreak s path
           stepCount := s.stepCount + 1
         }
 
     | .fsDelete path =>
-      if !isInsideWorkspace pol.workspaceRoot path then
+      if !phaseAllowsCodeEdit s.phase then
+        .deny {
+          code := "phaseBlocksMutation"
+          theoremName := if s.phase == .explore then "trace_explore_phase_immutable" else "phase_blocks_code_edits"
+          message := s!"File deletions are forbidden during workflow phase '{phaseToString s.phase}'."
+          repairHint := "Ask the operator to transition phase via 'agent-guard-proxy phase implement'."
+        }
+      else if !isInsideWorkspace pol.workspaceRoot path then
         .deny {
           code := "outsideWorkspace"
           theoremName := "fsDelete_requires_approval"
@@ -251,6 +320,20 @@ def baseStep (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
           message := s!"Refused to delete AGENTS.md protected path '{pathToString path}'."
           repairHint := "This path is marked immutable in AGENTS.md protect_paths."
         }
+      else if !s.lockedScopes.isEmpty && !isInsideAnyScope s.lockedScopes path then
+        .deny {
+          code := "outsideLockedScope"
+          theoremName := "trace_locked_scope_never_escaped"
+          message := s!"Delete path '{pathToString path}' is outside locked task scope."
+          repairHint := "Stay within the locked task scope, or ask the operator to update scope."
+        }
+      else if pol.maxModifiedFiles > 0 && !s.modifiedFiles.contains path && s.modifiedFiles.length >= pol.maxModifiedFiles then
+        .deny {
+          code := "blastRadiusExceeded"
+          theoremName := "trace_blast_radius_bounded"
+          message := s!"Blast-radius cap reached: already touched {s.modifiedFiles.length}/{pol.maxModifiedFiles} distinct files."
+          repairHint := "Blast-radius limit reached; ask the operator before deleting additional files."
+        }
       else
         let tag := deleteApprovalTag path
         if !s.approvals.contains tag then
@@ -266,6 +349,7 @@ def baseStep (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
             s with
             approvals := consumeOne tag s.approvals
             testsPassed := false
+            modifiedFiles := recordModifiedFile path s.modifiedFiles
             stepCount := s.stepCount + 1
           }
 
@@ -281,7 +365,14 @@ def baseStep (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
         .allow { s with stepCount := s.stepCount + 1 }
 
     | .gitPush repo branch force =>
-      if !isInsideWorkspace pol.workspaceRoot repo then
+      if !phaseAllowsPush s.phase then
+        .deny {
+          code := "phaseBlocksPush"
+          theoremName := if s.phase == .explore then "trace_explore_phase_immutable" else "phase_blocks_push"
+          message := s!"Git push is forbidden during workflow phase '{phaseToString s.phase}'."
+          repairHint := "Ask the operator to transition to 'release' (or 'implement') phase via 'agent-guard-proxy phase release'."
+        }
+      else if !isInsideWorkspace pol.workspaceRoot repo then
         .deny {
           code := "outsideWorkspace"
           theoremName := "protected_push_requires_tests"
@@ -333,7 +424,14 @@ def baseStep (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
         .allow { s with stepCount := s.stepCount + 1 }
 
     | .sqlQuery table destructive =>
-      if destructive then
+      if destructive && !phaseAllowsDestructiveSql s.phase then
+        .deny {
+          code := "phaseBlocksSqlMutation"
+          theoremName := "trace_explore_phase_immutable"
+          message := s!"Destructive SQL on '{table}' is forbidden during workflow phase '{phaseToString s.phase}'."
+          repairHint := "Use read-only SELECT during explore phase, or transition to implement phase."
+        }
+      else if destructive then
         let tag := sqlApprovalTag table
         if !s.approvals.contains tag then
           .deny {
@@ -352,6 +450,21 @@ def baseStep (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
       else
         .allow { s with stepCount := s.stepCount + 1 }
 
+/-- Core official state transition & policy decision function.
+    Enforces step budget, sandbox, taint isolation, read-before-write, test-before-push,
+    single-use approvals, workflow phase gates, locked task scopes, blast-radius caps,
+    and anti-loop circuit breakers. -/
+def baseStep (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
+  if s.stepCount >= pol.maxSteps then
+    .deny {
+      code := "budgetExceeded"
+      theoremName := "trace_budget_never_exceeded"
+      message := s!"Step budget exceeded ({s.stepCount}/{pol.maxSteps})."
+      repairHint := "Stop execution or request a human operator to raise maxSteps."
+    }
+  else
+    baseStepAction pol s a
+
 /-- Combined formally verified policy transition function (Official Base + Custom Declarative Rules).
     Proven by `custom_rules_never_weaken_official` to satisfy Deny-Override monotonic hardening. -/
 def step (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
@@ -363,6 +476,9 @@ def step (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
 def applyHostEvent (s : GuardState) : HostEvent → GuardState
   | .grantApproval tag => { s with approvals := tag :: s.approvals }
   | .recordTestPass => { s with testsPassed := true }
+  | .setPhase ph => { s with phase := ph }
+  | .lockScope scopes => { s with lockedScopes := scopes }
+  | .unlockScope => { s with lockedScopes := [] }
 
 /-! ## Static Policy Audit (`auditPolicy`) -/
 
@@ -466,6 +582,15 @@ def auditPolicy (pol : Policy) : List PolicyAuditFinding :=
           }
         else none
       | none => none
-  f1 ++ f2 ++ f3 ++ f4 ++ f5 ++ f6 ++ f7 ++ f8 ++ f9
+  let f10 :=
+    pol.initialLockedScopes.filterMap fun sc =>
+      if !isInsideWorkspace pol.workspaceRoot sc then
+        some {
+          severity := "warning"
+          code := "lockedScopeOutsideWorkspace"
+          message := s!"Initial locked scope '{pathToString sc}' is outside workspace (would block all writes)."
+        }
+      else none
+  f1 ++ f2 ++ f3 ++ f4 ++ f5 ++ f6 ++ f7 ++ f8 ++ f9 ++ f10
 
 end AgentGuard

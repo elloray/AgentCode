@@ -1,14 +1,19 @@
 use crate::agents_md::load_policy_for_workspace;
 use crate::audit::{sha256_hex, AuditLogWriter};
-use crate::canonicalizer::{canonicalize_mcp_tool_call, canonicalize_path, CanonicalAction};
+use crate::canonicalizer::{
+    canonicalize_mcp_tool_call_with_safe_commands, canonicalize_path, CanonicalAction, PolicyConfig,
+};
 use crate::kernel_client::{EvalResponse, KernelClient};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+pub const DEFAULT_SESSION_ID: &str = "default";
 
 /// Deterministic workspace hash (16 hex chars) so Unix socket paths stay well below macOS's 104-byte limit.
 pub fn workspace_id(workspace: &Path) -> Result<String, String> {
@@ -37,6 +42,24 @@ pub fn default_audit_path(workspace: &Path) -> Result<PathBuf, String> {
     Ok(runtime_base_dir()
         .join("audit")
         .join(format!("{id}.jsonl")))
+}
+
+/// Computes the audit log file path for a specific `session_id` derived from `base_audit_path`.
+/// `"default"` uses `base_audit_path` verbatim; any other session gets an isolated sibling file.
+pub fn audit_path_for_session(base_audit_path: &Path, session_id: &str) -> PathBuf {
+    if session_id.is_empty() || session_id == DEFAULT_SESSION_ID {
+        return base_audit_path.to_path_buf();
+    }
+    let sid_hash = &sha256_hex(session_id.as_bytes())[..12];
+    let stem = base_audit_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("audit");
+    let file_name = format!("{stem}-s-{sid_hash}.jsonl");
+    match base_audit_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
 }
 
 /// Auto-discover `agent-guard-kernel` so users rarely have to pass `--kernel` manually.
@@ -113,11 +136,89 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+struct SessionRuntime {
+    kernel: KernelClient,
+    audit: AuditLogWriter,
+    audit_path: PathBuf,
+    used: bool,
+}
+
+struct DaemonState {
+    workspace: PathBuf,
+    kernel_bin: PathBuf,
+    policy: PolicyConfig,
+    plugins: Vec<String>,
+    safe_commands: Vec<String>,
+    policy_source: String,
+    socket_path: PathBuf,
+    base_audit_path: PathBuf,
+    sessions: BTreeMap<String, SessionRuntime>,
+}
+
+impl DaemonState {
+    fn get_or_spawn_session(&mut self, sid: &str) -> Result<&mut SessionRuntime, String> {
+        if !self.sessions.contains_key(sid) {
+            let ap = audit_path_for_session(&self.base_audit_path, sid);
+            let kernel = KernelClient::spawn(&self.kernel_bin, &self.policy, &self.plugins)?;
+            let audit = AuditLogWriter::open_or_create(&ap)?;
+            self.sessions.insert(
+                sid.to_string(),
+                SessionRuntime {
+                    kernel,
+                    audit,
+                    audit_path: ap,
+                    used: false,
+                },
+            );
+        }
+        self.sessions
+            .get_mut(sid)
+            .ok_or_else(|| format!("internal session lookup error for '{sid}'"))
+    }
+
+    /// Resolve target session for operator commands (`status`, `approve`, `phase`, `lockScope`, etc.).
+    /// - Explicit `sessionId` is always honored strictly.
+    /// - Omitted `sessionId`: uses `"default"` if it has been used or no other session exists;
+    ///   auto-selects the sole active non-default session (e.g. a single Claude Code window);
+    ///   fails closed if multiple distinct sessions are active so approvals never hit the wrong agent!
+    fn resolve_operator_session_id(&self, explicit: Option<&str>) -> Result<String, String> {
+        if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(s.to_string());
+        }
+        let default_used = self
+            .sessions
+            .get(DEFAULT_SESSION_ID)
+            .map(|r| r.used)
+            .unwrap_or(false);
+        if default_used {
+            return Ok(DEFAULT_SESSION_ID.to_string());
+        }
+        let active_named: Vec<&String> = self
+            .sessions
+            .iter()
+            .filter(|(k, v)| k.as_str() != DEFAULT_SESSION_ID && v.used)
+            .map(|(k, _)| k)
+            .collect();
+        match active_named.as_slice() {
+            [] => Ok(DEFAULT_SESSION_ID.to_string()),
+            [sole] => Ok((*sole).clone()),
+            many => {
+                let ids: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
+                Err(format!(
+                    "multiple active sessions detected ({:?}); specify '--session <ID>' (or inspect via 'agent-guard-proxy sessions')",
+                    ids
+                ))
+            }
+        }
+    }
+}
+
 /// Runs the authoritative local Unix-socket Runtime Fence Daemon for a workspace.
 ///
 /// All channels — Claude Code / Cursor `PreToolUse` hooks, MCP stdio proxies, and operator CLI
-/// (`approve`, `run-test`, `status`, `reset`) — connect here and share ONE warm Lean 4 kernel
-/// and ONE cryptographically hash-chained audit trail.
+/// (`phase`, `lock-scope`, `approve`, `run-test`, `status`, `sessions`, `reset`) — connect here.
+/// Each distinct `session_id` gets its own isolated warm Lean 4 kernel & SHA-256 audit log
+/// sharing the same compiled `AGENTS.md` policy contract.
 pub fn serve_daemon(
     workspace: &Path,
     kernel_bin: &Path,
@@ -152,18 +253,42 @@ pub fn serve_daemon(
         let _ = std::fs::remove_file(socket_path);
     }
 
-    let mut kernel = KernelClient::spawn(kernel_bin, &compiled.policy, &plugins)?;
-    let mut audit = AuditLogWriter::open_or_create(audit_path)?;
+    // Validate & pre-warm the default session kernel up front so policy errors fail immediately at startup.
+    let default_kernel = KernelClient::spawn(kernel_bin, &compiled.policy, &plugins)?;
+    let default_audit = AuditLogWriter::open_or_create(audit_path)?;
+    let mut sessions = BTreeMap::new();
+    sessions.insert(
+        DEFAULT_SESSION_ID.to_string(),
+        SessionRuntime {
+            kernel: default_kernel,
+            audit: default_audit,
+            audit_path: audit_path.to_path_buf(),
+            used: false,
+        },
+    );
+
+    let mut state = DaemonState {
+        workspace: workspace.to_path_buf(),
+        kernel_bin: kernel_bin.to_path_buf(),
+        policy: compiled.policy,
+        plugins,
+        safe_commands: compiled.safe_commands,
+        policy_source: compiled.source_file,
+        socket_path: socket_path.to_path_buf(),
+        base_audit_path: audit_path.to_path_buf(),
+        sessions,
+    };
 
     let listener = UnixListener::bind(socket_path)
         .map_err(|e| format!("failed to bind Unix socket '{}': {e}", socket_path.display()))?;
     let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
 
     eprintln!(
-        "[LeanAgentGuard Daemon] Listening on {} | workspace={} | policy={} | audit={}",
+        "[LeanAgentGuard Daemon] Listening on {} | workspace={} | policy={} | safe_commands={:?} | audit={}",
         socket_path.display(),
         workspace.display(),
-        compiled.source_file,
+        state.policy_source,
+        state.safe_commands,
         audit_path.display()
     );
 
@@ -205,15 +330,7 @@ pub fn serve_daemon(
                         }
                     };
 
-                    let (resp, should_stop) = handle_daemon_request(
-                        &req,
-                        workspace,
-                        socket_path,
-                        audit_path,
-                        &compiled.source_file,
-                        &mut kernel,
-                        &mut audit,
-                    );
+                    let (resp, should_stop) = handle_daemon_request(&req, &mut state);
                     let _ = send_json_line(&mut writer, &resp);
                     if should_stop {
                         running = false;
@@ -229,34 +346,55 @@ pub fn serve_daemon(
     Ok(())
 }
 
-fn handle_daemon_request(
-    req: &Value,
-    workspace: &Path,
-    socket_path: &Path,
-    audit_path: &Path,
-    policy_source: &str,
-    kernel: &mut KernelClient,
-    audit: &mut AuditLogWriter,
-) -> (Value, bool) {
+fn handle_daemon_request(req: &Value, state: &mut DaemonState) -> (Value, bool) {
     let cmd = req.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
     let channel = req
         .get("channel")
         .and_then(|v| v.as_str())
         .unwrap_or("client");
+    let req_session = req
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     match cmd {
         "ping" => (
             json!({
                 "ok": true,
                 "cmd": "ping",
-                "workspace": workspace.display().to_string(),
-                "socket": socket_path.display().to_string(),
-                "auditLog": audit_path.display().to_string(),
+                "workspace": state.workspace.display().to_string(),
+                "socket": state.socket_path.display().to_string(),
+                "auditLog": state.base_audit_path.display().to_string(),
+                "sessionCount": state.sessions.len(),
             }),
             false,
         ),
 
+        "listSessions" => {
+            let mut list = Vec::new();
+            for (sid, rt) in &mut state.sessions {
+                let st = rt.kernel.status().unwrap_or_else(|_| json!({}));
+                list.push(json!({
+                    "sessionId": sid,
+                    "used": rt.used,
+                    "auditLog": rt.audit_path.display().to_string(),
+                    "state": st.get("state").cloned().unwrap_or(Value::Null),
+                }));
+            }
+            (
+                json!({
+                    "ok": true,
+                    "cmd": "listSessions",
+                    "workspace": state.workspace.display().to_string(),
+                    "sessions": list,
+                }),
+                false,
+            )
+        }
+
         "evalTool" => {
+            let sid = req_session.unwrap_or(DEFAULT_SESSION_ID).to_string();
             let tool_name = req
                 .get("toolName")
                 .and_then(|v| v.as_str())
@@ -265,11 +403,23 @@ fn handle_daemon_request(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let action = canonicalize_mcp_tool_call(tool_name, &arguments, workspace);
-            eval_and_log(channel, action, kernel, audit)
+            let action = canonicalize_mcp_tool_call_with_safe_commands(
+                tool_name,
+                &arguments,
+                &state.workspace,
+                &state.safe_commands,
+            );
+            match state.get_or_spawn_session(&sid) {
+                Ok(rt) => {
+                    rt.used = true;
+                    eval_and_log(channel, action, &mut rt.kernel, &mut rt.audit)
+                }
+                Err(e) => (json!({"ok": false, "error": e}), false),
+            }
         }
 
         "evalAction" => {
+            let sid = req_session.unwrap_or(DEFAULT_SESSION_ID).to_string();
             let action_val = req.get("action").cloned().unwrap_or(Value::Null);
             let action: CanonicalAction = match serde_json::from_value(action_val) {
                 Ok(a) => a,
@@ -277,73 +427,273 @@ fn handle_daemon_request(
                     tool_name: format!("malformed_action:{e}"),
                 },
             };
-            eval_and_log(channel, action, kernel, audit)
+            match state.get_or_spawn_session(&sid) {
+                Ok(rt) => {
+                    rt.used = true;
+                    eval_and_log(channel, action, &mut rt.kernel, &mut rt.audit)
+                }
+                Err(e) => (json!({"ok": false, "error": e}), false),
+            }
         }
 
         "grantApproval" => {
             let Some(tag) = req.get("tag").and_then(|v| v.as_str()) else {
                 return (json!({"ok": false, "error": "missing 'tag'"}), false);
             };
-            match kernel.grant_approval(tag) {
-                Ok(resp) => {
-                    let _ = audit.append(
-                        "host",
-                        "grantApproval",
-                        None,
-                        Some(tag.to_string()),
-                        None,
-                        None,
-                    );
-                    (resp, false)
+            let sid = match state.resolve_operator_session_id(req_session) {
+                Ok(s) => s,
+                Err(e) => return (json!({"ok": false, "error": e}), false),
+            };
+            match state.get_or_spawn_session(&sid) {
+                Ok(rt) => {
+                    rt.used = true;
+                    match rt.kernel.grant_approval(tag) {
+                        Ok(mut resp) => {
+                            let _ = rt.audit.append(
+                                "host",
+                                "grantApproval",
+                                None,
+                                Some(tag.to_string()),
+                                None,
+                                None,
+                            );
+                            attach_session_meta(&mut resp, &sid);
+                            (resp, false)
+                        }
+                        Err(e) => (json!({"ok": false, "error": e}), false),
+                    }
                 }
                 Err(e) => (json!({"ok": false, "error": e}), false),
             }
         }
 
-        "recordTestPass" => match kernel.record_test_pass() {
-            Ok(resp) => {
-                let _ = audit.append("host", "recordTestPass", None, None, None, None);
-                (resp, false)
-            }
-            Err(e) => (json!({"ok": false, "error": e}), false),
-        },
-
-        "status" => match kernel.status() {
-            Ok(mut resp) => {
-                if let Some(obj) = resp.as_object_mut() {
-                    obj.insert(
-                        "workspace".to_string(),
-                        json!(workspace.display().to_string()),
-                    );
-                    obj.insert("policySource".to_string(), json!(policy_source));
-                    obj.insert(
-                        "socketPath".to_string(),
-                        json!(socket_path.display().to_string()),
-                    );
-                    obj.insert(
-                        "auditLog".to_string(),
-                        json!(audit_path.display().to_string()),
-                    );
+        "recordTestPass" => {
+            let sid = match state.resolve_operator_session_id(req_session) {
+                Ok(s) => s,
+                Err(e) => return (json!({"ok": false, "error": e}), false),
+            };
+            match state.get_or_spawn_session(&sid) {
+                Ok(rt) => {
+                    rt.used = true;
+                    match rt.kernel.record_test_pass() {
+                        Ok(mut resp) => {
+                            let _ = rt.audit.append(
+                                "host",
+                                "recordTestPass",
+                                None,
+                                None,
+                                None,
+                                None,
+                            );
+                            attach_session_meta(&mut resp, &sid);
+                            (resp, false)
+                        }
+                        Err(e) => (json!({"ok": false, "error": e}), false),
+                    }
                 }
-                (resp, false)
+                Err(e) => (json!({"ok": false, "error": e}), false),
             }
-            Err(e) => (json!({"ok": false, "error": e}), false),
-        },
+        }
+
+        "setPhase" => {
+            let Some(phase) = req.get("phase").and_then(|v| v.as_str()) else {
+                return (json!({"ok": false, "error": "missing 'phase'"}), false);
+            };
+            let sid = match state.resolve_operator_session_id(req_session) {
+                Ok(s) => s,
+                Err(e) => return (json!({"ok": false, "error": e}), false),
+            };
+            match state.get_or_spawn_session(&sid) {
+                Ok(rt) => {
+                    rt.used = true;
+                    match rt.kernel.set_phase(phase) {
+                        Ok(mut resp) => {
+                            if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                let _ = rt.audit.append_full(
+                                    "host",
+                                    "setPhase",
+                                    None,
+                                    None,
+                                    Some(phase.to_string()),
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                            attach_session_meta(&mut resp, &sid);
+                            (resp, false)
+                        }
+                        Err(e) => (json!({"ok": false, "error": e}), false),
+                    }
+                }
+                Err(e) => (json!({"ok": false, "error": e}), false),
+            }
+        }
+
+        "lockScope" => {
+            let mut scopes: Vec<Vec<String>> = Vec::new();
+            if let Some(paths_arr) = req.get("paths").and_then(|v| v.as_array()) {
+                for p_val in paths_arr {
+                    let Some(raw) = p_val.as_str() else {
+                        return (
+                            json!({"ok": false, "error": "lockScope 'paths' entries must be strings"}),
+                            false,
+                        );
+                    };
+                    match canonicalize_path(Path::new(raw), &state.workspace) {
+                        Ok(canon) => {
+                            if !scopes.contains(&canon) {
+                                scopes.push(canon);
+                            }
+                        }
+                        Err(e) => {
+                            return (
+                                json!({"ok": false, "error": format!("invalid lockScope path '{raw}': {e}")}),
+                                false,
+                            );
+                        }
+                    }
+                }
+            } else if let Some(sc_val) = req.get("scopes") {
+                match serde_json::from_value::<Vec<Vec<String>>>(sc_val.clone()) {
+                    Ok(parsed) => scopes = parsed,
+                    Err(e) => {
+                        return (
+                            json!({"ok": false, "error": format!("invalid lockScope 'scopes': {e}")}),
+                            false,
+                        );
+                    }
+                }
+            } else {
+                return (
+                    json!({"ok": false, "error": "missing 'paths' or 'scopes' for lockScope"}),
+                    false,
+                );
+            }
+
+            if scopes.is_empty() {
+                return (
+                    json!({"ok": false, "error": "lockScope requires at least one path; use unlockScope to clear"}),
+                    false,
+                );
+            }
+
+            let sid = match state.resolve_operator_session_id(req_session) {
+                Ok(s) => s,
+                Err(e) => return (json!({"ok": false, "error": e}), false),
+            };
+            match state.get_or_spawn_session(&sid) {
+                Ok(rt) => {
+                    rt.used = true;
+                    match rt.kernel.lock_scope(&scopes) {
+                        Ok(mut resp) => {
+                            if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                let _ = rt.audit.append_full(
+                                    "host",
+                                    "lockScope",
+                                    None,
+                                    None,
+                                    None,
+                                    Some(scopes),
+                                    None,
+                                    None,
+                                );
+                            }
+                            attach_session_meta(&mut resp, &sid);
+                            (resp, false)
+                        }
+                        Err(e) => (json!({"ok": false, "error": e}), false),
+                    }
+                }
+                Err(e) => (json!({"ok": false, "error": e}), false),
+            }
+        }
+
+        "unlockScope" => {
+            let sid = match state.resolve_operator_session_id(req_session) {
+                Ok(s) => s,
+                Err(e) => return (json!({"ok": false, "error": e}), false),
+            };
+            match state.get_or_spawn_session(&sid) {
+                Ok(rt) => {
+                    rt.used = true;
+                    match rt.kernel.unlock_scope() {
+                        Ok(mut resp) => {
+                            if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                let _ = rt.audit.append(
+                                    "host",
+                                    "unlockScope",
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                            attach_session_meta(&mut resp, &sid);
+                            (resp, false)
+                        }
+                        Err(e) => (json!({"ok": false, "error": e}), false),
+                    }
+                }
+                Err(e) => (json!({"ok": false, "error": e}), false),
+            }
+        }
+
+        "status" => {
+            let sid = match state.resolve_operator_session_id(req_session) {
+                Ok(s) => s,
+                Err(e) => return (json!({"ok": false, "error": e}), false),
+            };
+            let ws_str = state.workspace.display().to_string();
+            let pol_src = state.policy_source.clone();
+            let sock_str = state.socket_path.display().to_string();
+            let safe_cmds = state.safe_commands.clone();
+            let sess_count = state.sessions.len();
+            match state.get_or_spawn_session(&sid) {
+                Ok(rt) => {
+                    let audit_str = rt.audit_path.display().to_string();
+                    match rt.kernel.status() {
+                        Ok(mut resp) => {
+                            if let Some(obj) = resp.as_object_mut() {
+                                obj.insert("sessionId".to_string(), json!(sid));
+                                obj.insert("activeSessionCount".to_string(), json!(sess_count));
+                                obj.insert("workspace".to_string(), json!(ws_str));
+                                obj.insert("policySource".to_string(), json!(pol_src));
+                                obj.insert("safeCommands".to_string(), json!(safe_cmds));
+                                obj.insert("socketPath".to_string(), json!(sock_str));
+                                obj.insert("auditLog".to_string(), json!(audit_str));
+                            }
+                            (resp, false)
+                        }
+                        Err(e) => (json!({"ok": false, "error": e}), false),
+                    }
+                }
+                Err(e) => (json!({"ok": false, "error": e}), false),
+            }
+        }
 
         "reset" => {
             let clear_audit = req
                 .get("clearAudit")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            match kernel.reset() {
-                Ok(resp) => {
-                    if clear_audit {
-                        let _ = audit.reset_file();
-                    } else {
-                        let _ = audit.append("host", "reset", None, None, None, None);
+            let sid = match state.resolve_operator_session_id(req_session) {
+                Ok(s) => s,
+                Err(e) => return (json!({"ok": false, "error": e}), false),
+            };
+            match state.get_or_spawn_session(&sid) {
+                Ok(rt) => match rt.kernel.reset() {
+                    Ok(mut resp) => {
+                        if clear_audit {
+                            let _ = rt.audit.reset_file();
+                        } else {
+                            let _ = rt.audit.append("host", "reset", None, None, None, None);
+                        }
+                        attach_session_meta(&mut resp, &sid);
+                        (resp, false)
                     }
-                    (resp, false)
-                }
+                    Err(e) => (json!({"ok": false, "error": e}), false),
+                },
                 Err(e) => (json!({"ok": false, "error": e}), false),
             }
         }
@@ -357,6 +707,12 @@ fn handle_daemon_request(
             json!({"ok": false, "error": format!("unknown daemon cmd '{other}'")}),
             false,
         ),
+    }
+}
+
+fn attach_session_meta(resp: &mut Value, sid: &str) {
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert("sessionId".to_string(), json!(sid));
     }
 }
 
@@ -397,6 +753,7 @@ fn send_json_line(writer: &mut UnixStream, v: &Value) -> Result<(), String> {
 pub struct FenceClient {
     stream: UnixStream,
     reader: BufReader<UnixStream>,
+    session_id: Option<String>,
 }
 
 impl FenceClient {
@@ -413,7 +770,17 @@ impl FenceClient {
         Ok(Self {
             stream,
             reader: BufReader::new(cloned),
+            session_id: None,
         })
+    }
+
+    pub fn with_session(mut self, session_id: Option<String>) -> Self {
+        self.session_id = session_id.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    pub fn set_session(&mut self, session_id: Option<String>) {
+        self.session_id = session_id.filter(|s| !s.trim().is_empty());
     }
 
     /// Connect to an already-running Fence Daemon, or automatically launch a detached background
@@ -477,7 +844,7 @@ impl FenceClient {
         tool_name: &str,
         arguments: &Value,
     ) -> Result<EvalResponse, String> {
-        let resp = self.send_raw(&json!({
+        let resp = self.send_with_session(json!({
             "cmd": "evalTool",
             "channel": channel,
             "toolName": tool_name,
@@ -488,24 +855,48 @@ impl FenceClient {
     }
 
     pub fn grant_approval(&mut self, tag: &str) -> Result<Value, String> {
-        self.send_raw(&json!({
+        self.send_with_session(json!({
             "cmd": "grantApproval",
             "tag": tag,
         }))
     }
 
     pub fn record_test_pass(&mut self) -> Result<Value, String> {
-        self.send_raw(&json!({
+        self.send_with_session(json!({
             "cmd": "recordTestPass",
         }))
     }
 
+    pub fn set_phase(&mut self, phase: &str) -> Result<Value, String> {
+        self.send_with_session(json!({
+            "cmd": "setPhase",
+            "phase": phase,
+        }))
+    }
+
+    pub fn lock_scope(&mut self, paths: &[String]) -> Result<Value, String> {
+        self.send_with_session(json!({
+            "cmd": "lockScope",
+            "paths": paths,
+        }))
+    }
+
+    pub fn unlock_scope(&mut self) -> Result<Value, String> {
+        self.send_with_session(json!({
+            "cmd": "unlockScope",
+        }))
+    }
+
     pub fn status(&mut self) -> Result<Value, String> {
-        self.send_raw(&json!({ "cmd": "status" }))
+        self.send_with_session(json!({ "cmd": "status" }))
+    }
+
+    pub fn list_sessions(&mut self) -> Result<Value, String> {
+        self.send_raw(&json!({ "cmd": "listSessions" }))
     }
 
     pub fn reset(&mut self, clear_audit: bool) -> Result<Value, String> {
-        self.send_raw(&json!({
+        self.send_with_session(json!({
             "cmd": "reset",
             "clearAudit": clear_audit,
         }))
@@ -513,6 +904,15 @@ impl FenceClient {
 
     pub fn shutdown(&mut self) -> Result<Value, String> {
         self.send_raw(&json!({ "cmd": "shutdown" }))
+    }
+
+    fn send_with_session(&mut self, mut req: Value) -> Result<Value, String> {
+        if let Some(ref sid) = self.session_id {
+            if let Some(obj) = req.as_object_mut() {
+                obj.insert("sessionId".to_string(), json!(sid));
+            }
+        }
+        self.send_raw(&req)
     }
 
     fn send_raw(&mut self, req: &Value) -> Result<Value, String> {

@@ -66,11 +66,12 @@ def officialPresetCatalog : List PresetMeta := [
   {
     id := "coding/strict"
     version := "v1"
-    summary := "Strict coding-agent discipline: read-before-write, test-before-push on main/master/production, immutable migrations/lockfiles/CI."
+    summary := "Strict long-horizon coding discipline: read-before-write, test-before-push, immutable migrations/lockfiles/CI, blast-radius cap (25 files), and anti-loop breaker (6 consecutive edits)."
     theorems := [
       "trace_no_blind_write",
       "trace_write_blocks_protected_push_until_host_test",
-      "fsWrite_always_safe",
+      "trace_blast_radius_bounded",
+      "trace_write_loop_bounded",
       "trace_no_exfiltration_after_secret_read"
     ]
   },
@@ -86,11 +87,12 @@ def officialPresetCatalog : List PresetMeta := [
   {
     id := "ops/high-assurance"
     version := "v1"
-    summary := "High-assurance operations mode: tight step cap (30), read-before-write, test gate, and human approval required on every write & push."
+    summary := "High-assurance operations mode: tight step cap (30), max 5 modified files, max 3 consecutive edits, and human approval required on every write & push."
     theorems := [
       "preset_ops_high_assurance_caps_steps",
       "preset_ops_high_assurance_requires_write_approval",
-      "custom_approval_rule_enforced"
+      "trace_blast_radius_bounded",
+      "trace_write_loop_bounded"
     ]
   }
 ]
@@ -107,6 +109,8 @@ def presetPolicy (root : CanonPath) (rawName : String) : Except String Policy :=
       requireTestsBeforePush := false
       requireReadBeforeWrite := false
       maxSteps := 100
+      maxModifiedFiles := 0
+      maxConsecutiveSameFileWrites := 0
       customRules := []
     }
   | "core/anti-exfiltration" | "core/anti-exfiltration@v1" =>
@@ -119,6 +123,8 @@ def presetPolicy (root : CanonPath) (rawName : String) : Except String Policy :=
       requireTestsBeforePush := false
       requireReadBeforeWrite := false
       maxSteps := 100
+      maxModifiedFiles := 0
+      maxConsecutiveSameFileWrites := 0
       customRules := []
     }
   | "coding/strict" | "coding/strict@v1" =>
@@ -138,6 +144,8 @@ def presetPolicy (root : CanonPath) (rawName : String) : Except String Policy :=
       requireTestsBeforePush := true
       requireReadBeforeWrite := true
       maxSteps := 100
+      maxModifiedFiles := 25
+      maxConsecutiveSameFileWrites := 6
       customRules := []
     }
   | "db/readonly" | "db/readonly@v1" =>
@@ -150,6 +158,8 @@ def presetPolicy (root : CanonPath) (rawName : String) : Except String Policy :=
       requireTestsBeforePush := false
       requireReadBeforeWrite := false
       maxSteps := 100
+      maxModifiedFiles := 0
+      maxConsecutiveSameFileWrites := 0
       customRules := [dbReadonlyRule]
     }
   | "ops/high-assurance" | "ops/high-assurance@v1" =>
@@ -165,6 +175,8 @@ def presetPolicy (root : CanonPath) (rawName : String) : Except String Policy :=
       requireTestsBeforePush := true
       requireReadBeforeWrite := true
       maxSteps := 30
+      maxModifiedFiles := 5
+      maxConsecutiveSameFileWrites := 3
       customRules := [opsApproveWriteRule, opsApprovePushRule]
     }
   | other =>
@@ -177,8 +189,14 @@ def appendUnique [BEq α] (xs ys : List α) : List α :=
 def appendUniqueRules (xs ys : List CustomRule) : List CustomRule :=
   xs ++ ys.filter (fun y => !xs.any (fun x => x.id == y.id))
 
+/-- Monotonic join for optional positive caps (`0` = unlimited). Takes stricter nonzero minimum. -/
+def joinPositiveCap (a b : Nat) : Nat :=
+  if a == 0 then b
+  else if b == 0 then a
+  else Nat.min a b
+
 /-- Monotonic join of two policies: unions all protections/rules, ORs boolean safety gates,
-    and takes the stricter (minimum) step budget. -/
+    and takes the stricter (minimum) step, blast-radius, and loop limits. -/
 def joinPolicyHardening (a b : Policy) : Policy := {
   workspaceRoot := a.workspaceRoot
   secretNames := appendUnique a.secretNames b.secretNames
@@ -188,6 +206,10 @@ def joinPolicyHardening (a b : Policy) : Policy := {
   requireTestsBeforePush := a.requireTestsBeforePush || b.requireTestsBeforePush
   requireReadBeforeWrite := a.requireReadBeforeWrite || b.requireReadBeforeWrite
   maxSteps := Nat.min a.maxSteps b.maxSteps
+  maxModifiedFiles := joinPositiveCap a.maxModifiedFiles b.maxModifiedFiles
+  maxConsecutiveSameFileWrites := joinPositiveCap a.maxConsecutiveSameFileWrites b.maxConsecutiveSameFileWrites
+  initialPhase := if a.initialPhase == .unrestricted then b.initialPhase else a.initialPhase
+  initialLockedScopes := appendUnique a.initialLockedScopes b.initialLockedScopes
   customRules := appendUniqueRules a.customRules b.customRules
 }
 
