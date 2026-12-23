@@ -1,8 +1,7 @@
 use crate::agents_md::load_policy_for_workspace;
-use crate::daemon::{
-    default_audit_path, default_socket_path, resolve_kernel_binary, FenceClient,
-};
+use crate::daemon::{default_audit_path, resolve_kernel_binary};
 use crate::kernel_client::KernelClient;
+use crate::store::FenceStore;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -394,7 +393,7 @@ pub fn run_doctor(
     workspace: &Path,
     explicit_kernel: Option<&Path>,
     agents_md: Option<&Path>,
-    explicit_socket: Option<&Path>,
+    _explicit_socket: Option<&Path>,
     explicit_audit: Option<&Path>,
 ) -> Result<(), String> {
     println!("=== LeanAgentGuard Doctor ===");
@@ -464,44 +463,42 @@ pub fn run_doctor(
         );
     }
 
-    // 4. Fence Daemon status
-    let sock = match explicit_socket {
-        Some(s) => s.to_path_buf(),
-        None => default_socket_path(workspace)?,
-    };
-    match FenceClient::connect(&sock) {
-        Ok(mut c) => {
-            let st = c.status()?;
-            let steps = st["state"]["stepCount"].as_u64().unwrap_or(0);
-            let tainted = st["state"]["secretTainted"].as_bool().unwrap_or(false);
-            let tests = st["state"]["testsPassed"].as_bool().unwrap_or(false);
-            let phase = st["state"]["phase"].as_str().unwrap_or("unrestricted");
-            let mod_files = st["state"]["modifiedFiles"]
-                .as_array()
-                .map(|a| a.len())
-                .unwrap_or(0);
-            let scopes = st["state"]["lockedScopes"]
-                .as_array()
-                .map(|a| a.len())
-                .unwrap_or(0);
-            println!(
-                "[OK  ] 4. Fence Daemon RUNNING at {} (phase={phase}, scopes={scopes}, modifiedFiles={mod_files}, steps={steps}, tainted={tainted}, testsPassed={tests})",
-                sock.display()
-            );
-        }
-        Err(_) => {
-            println!(
-                "[INFO] 4. Fence Daemon idle (will auto-start on first hook/proxy call, or run: agent-guard-proxy daemon start --workspace {})",
-                workspace.display()
-            );
-        }
-    }
-
-    // 5. Audit log status
+    // 4. Zero-Daemon Fence Store status
     let audit = match explicit_audit {
         Some(a) => a.to_path_buf(),
         None => default_audit_path(workspace)?,
     };
+    match &kernel_res {
+        Ok(k) => match FenceStore::open(workspace, k, agents_md, &[], &audit) {
+            Ok(mut store) => match store.status() {
+                Ok(st) => {
+                    let steps = st["state"]["stepCount"].as_u64().unwrap_or(0);
+                    let tainted = st["state"]["secretTainted"].as_bool().unwrap_or(false);
+                    let tests = st["state"]["testsPassed"].as_bool().unwrap_or(false);
+                    let phase = st["state"]["phase"].as_str().unwrap_or("unrestricted");
+                    let mod_files = st["state"]["modifiedFiles"]
+                        .as_array()
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let scopes = st["state"]["lockedScopes"]
+                        .as_array()
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    println!(
+                        "[OK  ] 4. Zero-daemon Fence Store READY (0 background processes; flock={}; phase={phase}, scopes={scopes}, modifiedFiles={mod_files}, steps={steps}, tainted={tainted}, testsPassed={tests})",
+                        store.lock_path().display()
+                    );
+                }
+                Err(e) => println!("[WARN] 4. Zero-daemon Fence Store check warning: {e}"),
+            },
+            Err(e) => println!("[WARN] 4. Zero-daemon Fence Store unavailable: {e}"),
+        },
+        Err(_) => {
+            println!("[WARN] 4. Skipped Fence Store check (kernel binary missing).");
+        }
+    }
+
+    // 5. Audit log status
     if audit.exists() {
         let lines = std::fs::read_to_string(&audit)
             .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
@@ -536,7 +533,7 @@ pub fn print_syntax_cheatsheet() {
    agent-guard-proxy doctor                       # Verifies everything is green
 
 2) PURE MICROKERNEL MODE (`use:` — ZERO hardcoded base axioms; pick ONLY the plugins you want!)
-   use:                                           # Run `agent-guard-proxy list-plugins` for all 17 atomic plugins
+   use:                                           # Run `agent-guard-proxy list-plugins` for all 20 atomic plugins
      - guard/workspace-sandbox
      - coding/read-before-overwrite               # Allows brand-new files, blocks blind overwrites of existing files!
      - flow/phase-gate
@@ -597,7 +594,7 @@ pub fn print_syntax_cheatsheet() {
    agent-guard-proxy run-test -- cargo test       # Run tests; exit 0 unlocks protected git push
    agent-guard-proxy approve <TAG>                # Grant one-time approval requested by a blocked tool
    agent-guard-proxy verify-audit                 # Offline SHA-256 + Lean 4 replay audit check
-   agent-guard-proxy daemon stop                  # Stop workspace Fence Daemon
+   (Zero-daemon mode: 0 background processes; state is synchronized atomically via POSIX flock!)
 
 Full handbook: docs/manual.zh-CN.md (中文) | docs/manual.md (English)"#
     );

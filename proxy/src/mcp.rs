@@ -1,6 +1,6 @@
 use crate::canonicalizer::canonicalize_mcp_tool_call;
-use crate::daemon::FenceClient;
 use crate::kernel_client::{EvalResponse, KernelClient};
+use crate::store::FenceStore;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-/// Abstraction over either a shared workspace `FenceClient` (Unix socket daemon)
+/// Abstraction over either the shared zero-daemon `FenceStore` (`flock` + atomic state snapshots)
 /// or a standalone embedded `KernelClient`.
 pub trait ToolGate {
     fn evaluate_tool(
@@ -31,7 +31,7 @@ impl ToolGate for KernelClient {
     }
 }
 
-impl ToolGate for FenceClient {
+impl ToolGate for FenceStore {
     fn evaluate_tool(
         &mut self,
         tool_name: &str,

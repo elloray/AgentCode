@@ -368,8 +368,7 @@ agent-guard-proxy extend-files [--workspace <DIR>] [--session <ID>] <EXTRA>
 agent-guard-proxy declassify [--workspace <DIR>] [--session <ID>]
 agent-guard-proxy sessions [--workspace <DIR>]
 agent-guard-proxy proxy [--workspace <DIR>] [--session <ID>] -- <MCP_SERVER_CMD...>
-agent-guard-proxy daemon <start|stop|status> [--workspace <DIR>]
-agent-guard-proxy status [--workspace <DIR>] [--session <ID>]
+agent-guard-proxy status [--workspace <DIR>] [--session <ID>]     # 零常驻模式：无需先启动任何后台进程！
 agent-guard-proxy run-test [--workspace <DIR>] [--session <ID>] -- <TEST_CMD...>
 agent-guard-proxy approve [--workspace <DIR>] [--session <ID>] <APPROVAL_TAG>
 agent-guard-proxy reset [--workspace <DIR>] [--session <ID>] [--clear-audit]

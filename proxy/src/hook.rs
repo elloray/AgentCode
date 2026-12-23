@@ -1,24 +1,24 @@
-use crate::daemon::{
-    default_audit_path, default_socket_path, resolve_kernel_binary, FenceClient, DEFAULT_SESSION_ID,
-};
+use crate::daemon::{default_audit_path, resolve_kernel_binary, DEFAULT_SESSION_ID};
 use crate::kernel_client::EvalResponse;
+use crate::store::FenceStore;
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Runs as a Claude Code / Cursor `PreToolUse` hook.
+/// Runs as a Claude Code / Cursor `PreToolUse` hook (Zero-Daemon Mode).
 ///
 /// Reads a single JSON event from stdin (e.g. `{"tool_name": "Edit", "tool_input": {...}, "cwd": "..."}`),
-/// evaluates it against the workspace's shared Unix-socket Fence Daemon (auto-starting it if needed),
-/// and prints the official `PreToolUse` `hookSpecificOutput` JSON decision.
+/// acquires the workspace `flock`, evaluates via the slim 2.7 MB Lean 4 microkernel, atomically updates
+/// the session snapshot + SHA-256 audit log, prints the official `PreToolUse` `hookSpecificOutput` JSON,
+/// and exits immediately (0 background daemon processes, 0 MB idle RAM).
 ///
-/// Any malformed input, canonicalization error, or daemon communication failure FAILS CLOSED (denies).
+/// Any malformed input, canonicalization error, or kernel failure FAILS CLOSED (denies).
 pub fn run_pre_tool_use_hook(
     explicit_workspace: Option<&Path>,
     explicit_kernel: Option<&Path>,
     agents_md: Option<&Path>,
     plugins: &[String],
-    explicit_socket: Option<&Path>,
+    _explicit_socket: Option<&Path>,
     explicit_audit: Option<&Path>,
     explicit_session: Option<&str>,
     exit_code_on_deny: bool,
@@ -77,12 +77,17 @@ pub fn run_pre_tool_use_hook(
                 .filter(|s| !s.is_empty())
         });
 
+    let hook_cwd: Option<PathBuf> = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
     let workspace: PathBuf = match explicit_workspace {
         Some(w) => w.to_path_buf(),
-        None => payload
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from)
+        None => hook_cwd
+            .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
     };
 
@@ -99,24 +104,6 @@ pub fn run_pre_tool_use_hook(
                 exit_code_on_deny,
             );
         }
-    };
-
-    let socket_path = match explicit_socket {
-        Some(s) => s.to_path_buf(),
-        None => match default_socket_path(&workspace) {
-            Ok(s) => s,
-            Err(e) => {
-                return emit_deny(
-                    "socketPathError",
-                    "fail_closed_runtime",
-                    &e,
-                    None,
-                    session_id.as_deref(),
-                    "Verify workspace path exists.",
-                    exit_code_on_deny,
-                );
-            }
-        },
     };
 
     let audit_path = match explicit_audit {
@@ -137,37 +124,38 @@ pub fn run_pre_tool_use_hook(
         },
     };
 
-    let mut client = match FenceClient::connect_or_autostart(
+    let mut store = match FenceStore::open(
         &workspace,
         &kernel_bin,
         agents_md,
         plugins,
-        &socket_path,
         &audit_path,
     ) {
-        Ok(c) => c.with_session(session_id.clone()),
+        Ok(s) => s.with_session(session_id.clone()),
         Err(e) => {
             return emit_deny(
-                "daemonUnavailable",
+                "fenceStoreError",
                 "fail_closed_runtime",
                 &e,
                 None,
                 session_id.as_deref(),
-                "Check AGENTS.md syntax via 'agent-guard-proxy check-policy' and verify daemon health.",
+                "Check AGENTS.md syntax via 'agent-guard-proxy check-policy'.",
                 exit_code_on_deny,
             );
         }
     };
 
-    match client.eval_tool("hook", tool_name, &tool_input) {
+    // Resolve relative paths in Read/Edit/Write/Bash against `payload["cwd"]` when provided,
+    // while Lean 4's `guard/workspace-sandbox` strictly checks containment against `--workspace`!
+    match store.eval_tool_with_cwd("hook", tool_name, &tool_input, hook_cwd.as_deref()) {
         Ok(eval) => emit_hook_eval_response(&eval, session_id.as_deref(), exit_code_on_deny),
         Err(e) => emit_deny(
-            "daemonEvalError",
+            "fenceEvalError",
             "fail_closed_runtime",
             &e,
             None,
             session_id.as_deref(),
-            "Verify LeanAgentGuard daemon health.",
+            "Verify AGENTS.md policy via 'agent-guard-proxy doctor'.",
             exit_code_on_deny,
         ),
     }

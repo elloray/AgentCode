@@ -105,18 +105,47 @@ impl KernelClient {
         policy: &PolicyConfig,
         plugins: &[String],
     ) -> Result<Self, String> {
+        let (client, _) = Self::spawn_with_resume(kernel_bin, policy, plugins, None, false)?;
+        Ok(client)
+    }
+
+    pub fn spawn_with_resume(
+        kernel_bin: &Path,
+        policy: &PolicyConfig,
+        plugins: &[String],
+        resume: Option<&Value>,
+        include_runtime: bool,
+    ) -> Result<(Self, Value), String> {
         let mut client = Self::spawn_raw(kernel_bin)?;
-        let init_req = json!({
+        let mut init_req = json!({
             "cmd": "init",
             "policy": policy,
             "plugins": plugins,
+            "includeRuntime": include_runtime,
         });
+        if let Some(rt) = resume {
+            if let Some(obj) = init_req.as_object_mut() {
+                obj.insert("resume".to_string(), rt.clone());
+            }
+        }
         let resp = client.send_raw(&init_req)?;
         if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             return Err(format!("Lean 4 kernel init failed: {resp}"));
         }
         client.resolved_policy = resp.get("policy").cloned();
-        Ok(client)
+        Ok((client, resp))
+    }
+
+    pub fn restore_runtime(&mut self, runtime: &Value) -> Result<Value, String> {
+        let resp = self.send_raw(&json!({
+            "cmd": "restoreRuntime",
+            "runtime": runtime,
+            "includeRuntime": true,
+        }))?;
+        if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(format!("Lean 4 kernel restoreRuntime failed: {resp}"));
+        }
+        Ok(resp)
     }
 
     pub fn resolved_policy(&self) -> Option<&Value> {
@@ -159,6 +188,36 @@ impl KernelClient {
         let resp = self.send_raw(&req)?;
         serde_json::from_value(resp)
             .map_err(|e| format!("failed to decode Lean 4 eval response: {e}"))
+    }
+
+    pub fn evaluate_with_runtime(
+        &mut self,
+        action: &CanonicalAction,
+    ) -> Result<(EvalResponse, Value), String> {
+        let req = json!({
+            "cmd": "eval",
+            "action": action,
+            "includeRuntime": true,
+        });
+        let resp = self.send_raw(&req)?;
+        let runtime = resp
+            .get("runtime")
+            .cloned()
+            .ok_or_else(|| "Lean 4 eval response missing runtime snapshot".to_string())?;
+        let eval: EvalResponse = serde_json::from_value(resp)
+            .map_err(|e| format!("failed to decode Lean 4 eval response: {e}"))?;
+        Ok((eval, runtime))
+    }
+
+    pub fn host_event_with_runtime(&mut self, event: Value) -> Result<(Value, Value), String> {
+        let req = json!({
+            "cmd": "hostEvent",
+            "event": event,
+            "includeRuntime": true,
+        });
+        let resp = self.send_raw(&req)?;
+        let runtime = resp.get("runtime").cloned().unwrap_or(Value::Null);
+        Ok((resp, runtime))
     }
 
     pub fn grant_approval(&mut self, tag: &str) -> Result<Value, String> {
@@ -260,8 +319,21 @@ impl KernelClient {
         self.send_raw(&json!({ "cmd": "status" }))
     }
 
+    pub fn status_with_runtime(&mut self) -> Result<Value, String> {
+        self.send_raw(&json!({ "cmd": "status", "includeRuntime": true }))
+    }
+
     pub fn reset(&mut self) -> Result<Value, String> {
         self.send_raw(&json!({ "cmd": "reset" }))
+    }
+
+    pub fn reset_with_runtime(&mut self) -> Result<(Value, Value), String> {
+        let resp = self.send_raw(&json!({ "cmd": "reset", "includeRuntime": true }))?;
+        let runtime = resp
+            .get("runtime")
+            .cloned()
+            .ok_or_else(|| "Lean 4 reset response missing runtime snapshot".to_string())?;
+        Ok((resp, runtime))
     }
 
     fn send_raw(&mut self, req: &Value) -> Result<Value, String> {

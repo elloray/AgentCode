@@ -1,11 +1,9 @@
-import Lean.Data.Json
+import AgentGuard.MiniJson
 import AgentGuard.Types
 import AgentGuard.Presets
 import AgentGuard.AtomicPlugins
 
 namespace AgentGuard
-
-open Lean
 
 def parseWorkflowPhase (s : String) : Except String WorkflowPhase :=
   match s with
@@ -498,5 +496,136 @@ def parseHostEvent (j : Json) : Except String HostEvent := do
     pure (.recordMilestone name)
   | other =>
     throw s!"unknown hostEvent kind: {other}"
+
+/-! ## Lossless `MicroRuntimeState` Snapshot Codec (Zero-Daemon O(1) State Restore) -/
+
+def sliceKindTag : PluginSlice → String
+  | .stateless => "stateless"
+  | .stepCounter _ => "stepCounter"
+  | .taint _ _ => "taint"
+  | .readHistory _ => "readHistory"
+  | .testGate _ => "testGate"
+  | .approvals _ => "approvals"
+  | .phase _ => "phase"
+  | .scopeLock _ => "scopeLock"
+  | .blastRadius _ _ => "blastRadius"
+  | .writeLoop _ _ => "writeLoop"
+  | .actionQuotas _ => "actionQuotas"
+  | .prerequisites _ => "prerequisites"
+
+def pluginSliceToJson : PluginSlice → Json
+  | .stateless =>
+    Json.mkObj [("kind", toJson "stateless")]
+  | .stepCounter n =>
+    Json.mkObj [("kind", toJson "stepCounter"), ("count", toJson n)]
+  | .taint t srcs =>
+    Json.mkObj [("kind", toJson "taint"), ("tainted", toJson t), ("sources", toJson srcs)]
+  | .readHistory rps =>
+    Json.mkObj [("kind", toJson "readHistory"), ("readPaths", toJson rps)]
+  | .testGate tp =>
+    Json.mkObj [("kind", toJson "testGate"), ("testsPassed", toJson tp)]
+  | .approvals toks =>
+    Json.mkObj [("kind", toJson "approvals"), ("tokens", toJson toks)]
+  | .phase ph =>
+    Json.mkObj [("kind", toJson "phase"), ("current", toJson (phaseToString ph))]
+  | .scopeLock scs =>
+    Json.mkObj [("kind", toJson "scopeLock"), ("scopes", toJson scs)]
+  | .blastRadius mods extraCap =>
+    Json.mkObj [("kind", toJson "blastRadius"), ("modified", toJson mods), ("extraCap", toJson extraCap)]
+  | .writeLoop last streak =>
+    Json.mkObj [("kind", toJson "writeLoop"), ("lastPath", optToJson last), ("streak", toJson streak)]
+  | .actionQuotas cts =>
+    Json.mkObj [
+      ("kind", toJson "actionQuotas"),
+      ("counts", Json.mkObj (cts.map fun (k, v) => (k, toJson v)))
+    ]
+  | .prerequisites ms =>
+    Json.mkObj [("kind", toJson "prerequisites"), ("milestones", toJson ms)]
+
+def parsePluginSlice (j : Json) : Except String PluginSlice := do
+  let kind ← (← j.getObjVal? "kind").getStr?
+  match kind with
+  | "stateless" => pure .stateless
+  | "stepCounter" =>
+    let n ← (← j.getObjVal? "count").getNat?
+    pure (.stepCounter n)
+  | "taint" =>
+    let t ← (← j.getObjVal? "tainted").getBool?
+    let srcs ← parsePathListOpt j "sources"
+    pure (.taint t srcs)
+  | "readHistory" =>
+    let rps ← parsePathListOpt j "readPaths"
+    pure (.readHistory rps)
+  | "testGate" =>
+    let tp ← (← j.getObjVal? "testsPassed").getBool?
+    pure (.testGate tp)
+  | "approvals" =>
+    let toks ← parseStringListOpt j "tokens"
+    pure (.approvals toks)
+  | "phase" =>
+    let phStr ← (← j.getObjVal? "current").getStr?
+    let ph ← parseWorkflowPhase phStr
+    pure (.phase ph)
+  | "scopeLock" =>
+    let scs ← parsePathListOpt j "scopes"
+    pure (.scopeLock scs)
+  | "blastRadius" =>
+    let mods ← parsePathListOpt j "modified"
+    let extraCap ← (← j.getObjVal? "extraCap").getNat?
+    pure (.blastRadius mods extraCap)
+  | "writeLoop" =>
+    let last ← parseOptPath j "lastPath"
+    let streak ← (← j.getObjVal? "streak").getNat?
+    pure (.writeLoop last streak)
+  | "actionQuotas" =>
+    let countsObj ← (← j.getObjVal? "counts").getObj?
+    let cts ← countsObj.mapM fun (k, v) => do
+      let n ← v.getNat?
+      pure (k, n)
+    pure (.actionQuotas cts)
+  | "prerequisites" =>
+    let ms ← parseStringListOpt j "milestones"
+    pure (.prerequisites ms)
+  | other =>
+    throw s!"unknown PluginSlice kind '{other}'"
+
+def microRuntimeToJson (rt : MicroRuntimeState) (auditCounter : Nat) : Json :=
+  let slotObjs := rt.slots.map fun (g, sl) =>
+    Json.mkObj [
+      ("id", toJson g.id),
+      ("slice", pluginSliceToJson sl)
+    ]
+  Json.mkObj [
+    ("slots", Json.arr slotObjs.toArray),
+    ("extraApprovals", toJson rt.extraApprovals),
+    ("auditCounter", toJson auditCounter)
+  ]
+
+private def restoreSlotsLoop :
+    List GuardSlot → List Json → Except String (List GuardSlot)
+  | [], [] => .ok []
+  | (g, initSl) :: restFresh, sj :: restSaved => do
+    let sid ← (← sj.getObjVal? "id").getStr?
+    if sid != g.id then
+      throw s!"runtime snapshot plugin mismatch: expected '{g.id}', got '{sid}'"
+    let slJson ← sj.getObjVal? "slice"
+    let sl ← parsePluginSlice slJson
+    if sliceKindTag sl != sliceKindTag initSl then
+      throw s!"runtime snapshot slice kind mismatch for '{g.id}': expected '{sliceKindTag initSl}', got '{sliceKindTag sl}'"
+    let restRestored ← restoreSlotsLoop restFresh restSaved
+    pure ((g, sl) :: restRestored)
+  | _, _ =>
+    .error "runtime snapshot slot count does not match compiled policy"
+
+/-- Restores saved plugin slices onto a freshly compiled `MicroRuntimeState`.
+    Executable `AtomicGuard` closures always originate from compiled Lean 4 code;
+    every plugin ID and slice tag is strictly checked (fail-closed on mismatch). -/
+def restoreMicroRuntime (fresh : MicroRuntimeState) (j : Json) :
+    Except String (MicroRuntimeState × Nat) := do
+  let savedSlotsArr ← (← j.getObjVal? "slots").getArr?
+  let restoredSlots ← restoreSlotsLoop fresh.slots savedSlotsArr.toList
+  let extraApprovals ← parseStringListOpt j "extraApprovals"
+  let auditCounter := (← parseOptNat j "auditCounter").getD 0
+  pure ({ slots := restoredSlots, extraApprovals }, auditCounter)
 
 end AgentGuard

@@ -11,15 +11,17 @@ mod policy_diff;
 mod report;
 mod safe_exec;
 mod sim;
+mod store;
 
 use agents_md::{compile_agents_md_str, load_policy_for_workspace};
 use audit::verify_audit_trace;
 use canonicalizer::canonicalize_mcp_tool_call;
 use daemon::{
     audit_path_for_session, default_audit_path, default_socket_path, resolve_kernel_binary,
-    runtime_base_dir, serve_daemon, FenceClient,
+    runtime_base_dir,
 };
 use kernel_client::KernelClient;
+use store::FenceStore;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -36,8 +38,7 @@ fn usage() -> &'static str {
     agent-guard-proxy doctor       [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
     agent-guard-proxy syntax
 
-  Runtime Fence, Microkernel Plugins & Human Checkpoints (Unix Socket Daemon + Hooks + MCP):
-    agent-guard-proxy daemon <start|serve|stop|status> [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
+  Runtime Fence, Microkernel Plugins & Human Checkpoints (Zero-Daemon flock Store + Hooks + MCP):
     agent-guard-proxy hook         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--exit-code-on-deny]
     agent-guard-proxy proxy        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--standalone] -- <MCP_CMD...>
     agent-guard-proxy phase        [--workspace <DIR>] [--session <ID>] <unrestricted|explore|implement|verify|release>
@@ -56,6 +57,7 @@ fn usage() -> &'static str {
     agent-guard-proxy reset        [--workspace <DIR>] [--session <ID>] [--clear-audit]
     agent-guard-proxy verify-audit [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--agents-md <FILE>] [--audit-log <FILE>]
     agent-guard-proxy report       [--workspace <DIR>] [--session <ID>] [--format <md|html>] [--out <FILE>] [--agents-md <FILE>] [--audit-log <FILE>]
+    agent-guard-proxy daemon <status|start|stop> [--workspace <DIR>]   (zero-daemon compatibility helper)
 
   Policy Inspection, Simulation, Regression Gate & Demos:
     agent-guard-proxy list-plugins      [--kernel <BIN>]
@@ -390,79 +392,74 @@ fn merge_plugins(from_md: &[String], from_cli: &[String]) -> Vec<String> {
     out
 }
 
-fn resolve_socket(flags: &CommonFlags) -> Result<PathBuf, String> {
-    match &flags.socket {
-        Some(s) => Ok(s.clone()),
-        None => default_socket_path(&flags.workspace),
+fn resolve_base_audit(flags: &CommonFlags) -> Result<PathBuf, String> {
+    match &flags.audit_log {
+        Some(a) => Ok(a.clone()),
+        None => default_audit_path(&flags.workspace),
     }
 }
 
 fn resolve_audit(flags: &CommonFlags) -> Result<PathBuf, String> {
-    let base = match &flags.audit_log {
-        Some(a) => a.clone(),
-        None => default_audit_path(&flags.workspace)?,
-    };
+    let base = resolve_base_audit(flags)?;
     match flags.session.as_deref() {
         Some(sid) => Ok(audit_path_for_session(&base, sid)),
         None => Ok(base),
     }
 }
 
+fn open_store(flags: &CommonFlags) -> Result<FenceStore, String> {
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let base_audit = resolve_base_audit(flags)?;
+    Ok(FenceStore::open(
+        &flags.workspace,
+        &kernel_bin,
+        flags.agents_md.as_deref(),
+        &flags.plugins,
+        &base_audit,
+    )?
+    .with_session(flags.session.clone()))
+}
+
 fn cmd_daemon(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("expected daemon subcommand: start | serve | stop | status".to_string());
+        return Err("expected daemon subcommand: status | start | stop".to_string());
     }
     let sub = args[0].as_str();
     let flags = parse_common_flags(&args[1..])?;
-    let socket = resolve_socket(&flags)?;
-    let audit = resolve_audit(&flags)?;
 
     match sub {
-        "serve" => {
-            let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
-            serve_daemon(
-                &flags.workspace,
-                &kernel_bin,
-                flags.agents_md.as_deref(),
-                &flags.plugins,
-                &socket,
-                &audit,
-            )
-        }
-        "start" => {
-            let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
-            let mut client = FenceClient::connect_or_autostart(
-                &flags.workspace,
-                &kernel_bin,
-                flags.agents_md.as_deref(),
-                &flags.plugins,
-                &socket,
-                &audit,
-            )?;
-            let st = client.status()?;
-            println!(
-                "LeanAgentGuard Fence Daemon active:\n{}",
-                serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?
-            );
-            Ok(())
-        }
-        "stop" => {
-            let mut client = FenceClient::connect(&socket)?;
-            let resp = client.shutdown()?;
-            println!("{}", resp);
-            Ok(())
-        }
         "status" => {
-            let mut client = FenceClient::connect(&socket)?;
-            let st = client.status()?;
+            let mut store = open_store(&flags)?;
+            let st = store.status()?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?
             );
             Ok(())
         }
+        "start" | "serve" => {
+            let mut store = open_store(&flags)?;
+            let st = store.status()?;
+            println!(
+                "LeanAgentGuard runs in zero-daemon mode (0 background processes; state synchronized atomically via POSIX flock).\n\
+                 No background daemon needs to be started.\n{}",
+                serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "stop" => {
+            if let Ok(legacy_sock) = default_socket_path(&flags.workspace) {
+                if legacy_sock.exists() {
+                    let _ = std::fs::remove_file(&legacy_sock);
+                }
+            }
+            println!(
+                "LeanAgentGuard runs in zero-daemon mode (0 background processes running). Any legacy socket file has been cleaned up."
+            );
+            Ok(())
+        }
         other => Err(format!(
-            "unknown daemon subcommand '{other}' (expected start | serve | stop | status)"
+            "unknown daemon subcommand '{other}' (expected status | start | stop)"
         )),
     }
 }
@@ -510,9 +507,8 @@ fn cmd_phase(args: &[String]) -> Result<(), String> {
     let phase = flags.positional.first().ok_or(
         "missing required <PHASE> (valid: unrestricted, explore, implement, verify, release)",
     )?;
-    let socket = resolve_socket(&flags)?;
-    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
-    let resp = client.set_phase(phase)?;
+    let mut store = open_store(&flags)?;
+    let resp = store.set_phase(phase)?;
     if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return Err(format!("failed to set phase '{phase}': {resp}"));
     }
@@ -528,9 +524,8 @@ fn cmd_lock_scope(args: &[String]) -> Result<(), String> {
                 .to_string(),
         );
     }
-    let socket = resolve_socket(&flags)?;
-    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
-    let resp = client.lock_scope(&flags.positional)?;
+    let mut store = open_store(&flags)?;
+    let resp = store.lock_scope(&flags.positional)?;
     if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return Err(format!("failed to lock scope: {resp}"));
     }
@@ -540,9 +535,8 @@ fn cmd_lock_scope(args: &[String]) -> Result<(), String> {
 
 fn cmd_unlock_scope(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
-    let socket = resolve_socket(&flags)?;
-    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
-    let resp = client.unlock_scope()?;
+    let mut store = open_store(&flags)?;
+    let resp = store.unlock_scope()?;
     println!("Unlocked task scope:\n{resp}");
     Ok(())
 }
@@ -553,21 +547,19 @@ fn cmd_approve(args: &[String]) -> Result<(), String> {
         .positional
         .first()
         .ok_or("missing required <APPROVAL_TAG>, e.g. 'agent-guard-proxy approve rule:prod-table-approval'")?;
-    let socket = resolve_socket(&flags)?;
-    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
-    let resp = client.grant_approval(tag)?;
+    let mut store = open_store(&flags)?;
+    let resp = store.grant_approval(tag)?;
     println!("Granted single-use approval '{tag}':\n{resp}");
     Ok(())
 }
 
 /// Trusted host test runner: executes `<TEST_CMD...>`, and ONLY if exit status == 0,
-/// injects out-of-band `HostEvent.recordTestPass` into the workspace's Fence Daemon.
+/// injects out-of-band `HostEvent.recordTestPass` into the workspace's FenceStore.
 fn cmd_run_test(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     if flags.upstream.is_empty() {
         return Err("missing test command after '--', e.g. 'agent-guard-proxy run-test -- cargo test'".to_string());
     }
-    let socket = resolve_socket(&flags)?;
 
     println!(
         "[LeanAgentGuard Host] Running verified test command: {}",
@@ -585,8 +577,8 @@ fn cmd_run_test(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
-    let resp = client.record_test_pass()?;
+    let mut store = open_store(&flags)?;
+    let resp = store.record_test_pass()?;
     println!("[LeanAgentGuard Host] Tests passed! Recorded trusted HostEvent.recordTestPass:\n{resp}");
     Ok(())
 }
@@ -597,9 +589,8 @@ fn cmd_record_milestone(args: &[String]) -> Result<(), String> {
         .positional
         .first()
         .ok_or("missing <MILESTONE> name, e.g. 'agent-guard-proxy record-milestone security_scan'")?;
-    let socket = resolve_socket(&flags)?;
-    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
-    let resp = client.record_milestone(name)?;
+    let mut store = open_store(&flags)?;
+    let resp = store.record_milestone(name)?;
     println!("Recorded verified milestone '{name}':\n{resp}");
     Ok(())
 }
@@ -613,7 +604,6 @@ fn cmd_run_milestone(args: &[String]) -> Result<(), String> {
     if flags.upstream.is_empty() {
         return Err("missing command after '--'".to_string());
     }
-    let socket = resolve_socket(&flags)?;
     println!(
         "[LeanAgentGuard Host] Running verified milestone '{name}': {}",
         flags.upstream.join(" ")
@@ -628,8 +618,8 @@ fn cmd_run_milestone(args: &[String]) -> Result<(), String> {
             "milestone command failed with status {status}; milestone '{name}' NOT recorded"
         ));
     }
-    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
-    let resp = client.record_milestone(name)?;
+    let mut store = open_store(&flags)?;
+    let resp = store.record_milestone(name)?;
     println!("[LeanAgentGuard Host] Milestone '{name}' verified & recorded:\n{resp}");
     Ok(())
 }
@@ -641,9 +631,8 @@ fn cmd_spawn_session(args: &[String]) -> Result<(), String> {
         .child_session
         .as_deref()
         .ok_or("missing required '--child <CHILD_ID>'")?;
-    let socket = resolve_socket(&flags)?;
-    let mut client = FenceClient::connect(&socket)?;
-    let resp = client.spawn_subsession(parent, child, &flags.positional)?;
+    let mut store = open_store(&flags)?;
+    let resp = store.spawn_subsession(parent, child, &flags.positional)?;
     if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return Err(format!("spawn-session rejected: {resp}"));
     }
@@ -756,18 +745,16 @@ fn cmd_repl(args: &[String]) -> Result<(), String> {
 
 fn cmd_declassify(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
-    let socket = resolve_socket(&flags)?;
-    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
-    let resp = client.declassify()?;
+    let mut store = open_store(&flags)?;
+    let resp = store.declassify()?;
     println!("Cleared secret taint (HostEvent.declassify):\n{resp}");
     Ok(())
 }
 
 fn cmd_continue_loop(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
-    let socket = resolve_socket(&flags)?;
-    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
-    let resp = client.reset_write_streak()?;
+    let mut store = open_store(&flags)?;
+    let resp = store.reset_write_streak()?;
     println!("Reset anti-loop write streak (HostEvent.resetWriteStreak):\n{resp}");
     Ok(())
 }
@@ -781,18 +768,16 @@ fn cmd_extend_files(args: &[String]) -> Result<(), String> {
     let extra: u64 = extra_str
         .parse()
         .map_err(|_| format!("invalid integer '{extra_str}' for <EXTRA_FILES>"))?;
-    let socket = resolve_socket(&flags)?;
-    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
-    let resp = client.extend_blast_radius(extra)?;
+    let mut store = open_store(&flags)?;
+    let resp = store.extend_blast_radius(extra)?;
     println!("Extended blast-radius cap by +{extra} file(s) (HostEvent.extendBlastRadius):\n{resp}");
     Ok(())
 }
 
 fn cmd_status(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
-    let socket = resolve_socket(&flags)?;
-    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
-    let st = client.status()?;
+    let mut store = open_store(&flags)?;
+    let st = store.status()?;
     println!(
         "{}",
         serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?
@@ -802,9 +787,8 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
 
 fn cmd_sessions(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
-    let socket = resolve_socket(&flags)?;
-    let mut client = FenceClient::connect(&socket)?;
-    let resp = client.list_sessions()?;
+    let mut store = open_store(&flags)?;
+    let resp = store.list_sessions()?;
     println!(
         "{}",
         serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
@@ -814,9 +798,8 @@ fn cmd_sessions(args: &[String]) -> Result<(), String> {
 
 fn cmd_reset(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
-    let socket = resolve_socket(&flags)?;
-    let mut client = FenceClient::connect(&socket)?.with_session(flags.session.clone());
-    let resp = client.reset(flags.clear_audit)?;
+    let mut store = open_store(&flags)?;
+    let resp = store.reset(flags.clear_audit)?;
     println!("Reset fence session:\n{resp}");
     Ok(())
 }
@@ -1033,20 +1016,18 @@ fn cmd_proxy(args: &[String]) -> Result<(), String> {
         );
         mcp::run_mcp_proxy(&mut kernel, &flags.workspace, &flags.upstream)
     } else {
-        let socket = resolve_socket(&flags)?;
-        let audit = resolve_audit(&flags)?;
-        let mut fence = FenceClient::connect_or_autostart(
+        let base_audit = resolve_base_audit(&flags)?;
+        let mut fence = FenceStore::open(
             &flags.workspace,
             &kernel_bin,
             flags.agents_md.as_deref(),
             &plugins,
-            &socket,
-            &audit,
+            &base_audit,
         )?
         .with_session(flags.session.clone());
         eprintln!(
-            "[LeanAgentGuard] Shared-daemon MCP proxy connected to {} | policy={}",
-            socket.display(),
+            "[LeanAgentGuard] Zero-daemon MCP proxy (flock={}) | policy={}",
+            fence.lock_path().display(),
             compiled.source_file
         );
         mcp::run_mcp_proxy(&mut fence, &flags.workspace, &flags.upstream)
@@ -1301,26 +1282,20 @@ fn cmd_demo_fence(args: &[String]) -> Result<(), String> {
     let plugins = merge_plugins(&compiled.plugins, &flags.plugins);
 
     let pid = std::process::id();
-    let sock_path = runtime_base_dir()
-        .join("run")
-        .join(format!("demo-fence-{pid}.sock"));
-    let audit_path = runtime_base_dir()
-        .join("audit")
-        .join(format!("demo-fence-{pid}.jsonl"));
-    let _ = std::fs::remove_file(&sock_path);
-    let _ = std::fs::remove_file(&audit_path);
+    let demo_dir = runtime_base_dir().join("tmp").join(format!("demo-fence-{pid}"));
+    let _ = std::fs::remove_dir_all(&demo_dir);
+    std::fs::create_dir_all(&demo_dir).map_err(|e| e.to_string())?;
+    let audit_path = demo_dir.join("demo-fence.jsonl");
 
-    println!("=== LeanAgentGuard Live Runtime Fence Demo (Unix Socket Daemon) ===");
+    println!("=== LeanAgentGuard Live Runtime Fence Demo (Zero-Daemon flock Store) ===");
     println!("Workspace : {}", flags.workspace.display());
-    println!("Socket    : {}", sock_path.display());
     println!("Audit log : {}\n", audit_path.display());
 
-    let mut client = FenceClient::connect_or_autostart(
+    let mut client = FenceStore::open(
         &flags.workspace,
         &kernel_bin,
         flags.agents_md.as_deref(),
         &plugins,
-        &sock_path,
         &audit_path,
     )?;
 
@@ -1421,11 +1396,8 @@ fn cmd_demo_fence(args: &[String]) -> Result<(), String> {
         Ok(())
     })();
 
-    // Always gracefully shut down the temporary demo daemon.
-    let _ = client.shutdown();
-    let _ = std::fs::remove_file(&sock_path);
-    let _ = std::fs::remove_file(audit_path_for_session(&audit_path, "agent-a"));
-    let _ = std::fs::remove_file(audit_path_for_session(&audit_path, "agent-b"));
+    // Drop warm handle cleanly (zero background daemon to stop!).
+    drop(client);
     run_res?;
 
     // 11. Offline cryptographic SHA-256 + full Lean 4 kernel replay audit verification!
@@ -1439,21 +1411,18 @@ fn cmd_demo_fence(args: &[String]) -> Result<(), String> {
     // 12. Tamper-detection negative test: modify 1 byte in audit log and ensure verify_audit_trace rejects it!
     let original = std::fs::read_to_string(&audit_path).map_err(|e| e.to_string())?;
     let tampered = original.replacen("\"deny\"", "\"allow\"", 1);
-    let tampered_path = runtime_base_dir()
-        .join("audit")
-        .join(format!("demo-fence-{pid}-tampered.jsonl"));
+    let tampered_path = demo_dir.join("demo-fence-tampered.jsonl");
     std::fs::write(&tampered_path, tampered).map_err(|e| e.to_string())?;
     let tamper_err = verify_audit_trace(&tampered_path, &kernel_bin, &compiled.policy, &plugins)
         .expect_err("tampered audit log MUST be detected fail-closed");
     println!("[PASS ] 15. Tamper-detection verified -> {tamper_err}");
 
-    let _ = std::fs::remove_file(&audit_path);
-    let _ = std::fs::remove_file(&tampered_path);
+    let _ = std::fs::remove_dir_all(&demo_dir);
     println!("\nALL 15 LIVE RUNTIME FENCE ASSERTIONS PASSED!");
     Ok(())
 }
 
-/// Long-Horizon Temporal Runtime Fence Demo over a live Unix-socket Daemon:
+/// Long-Horizon Temporal Runtime Fence Demo (Zero-Daemon flock Store):
 /// exercises Phase Gate (`explore` -> `implement` -> `verify` -> `release`),
 /// Task Scope Lock (`src/auth`), Anti-Loop Circuit Breaker (`max_consecutive_same_file_writes: 3`),
 /// Cumulative Blast-Radius Cap (`max_modified_files: 2`), and full SHA-256 + Lean 4 replay audit!
@@ -1462,16 +1431,12 @@ fn cmd_demo_long_horizon(args: &[String]) -> Result<(), String> {
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
 
     let pid = std::process::id();
-    let run_dir = runtime_base_dir().join("run");
-    let audit_dir = runtime_base_dir().join("audit");
-    std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&audit_dir).map_err(|e| e.to_string())?;
+    let demo_dir = runtime_base_dir().join("tmp").join(format!("demo-lh-{pid}"));
+    let _ = std::fs::remove_dir_all(&demo_dir);
+    std::fs::create_dir_all(&demo_dir).map_err(|e| e.to_string())?;
 
-    let policy_path = run_dir.join(format!("demo-lh-{pid}.md"));
-    let sock_path = run_dir.join(format!("demo-lh-{pid}.sock"));
-    let audit_path = audit_dir.join(format!("demo-lh-{pid}.jsonl"));
-    let _ = std::fs::remove_file(&sock_path);
-    let _ = std::fs::remove_file(&audit_path);
+    let policy_path = demo_dir.join("policy.md");
+    let audit_path = demo_dir.join("demo-lh.jsonl");
 
     let lh_policy_md = r#"# Temporary Long-Horizon Demo Policy
 ```agent-guard
@@ -1489,18 +1454,16 @@ protect_paths:
     std::fs::write(&policy_path, lh_policy_md).map_err(|e| e.to_string())?;
     let compiled = load_policy_for_workspace(&flags.workspace, Some(&policy_path))?;
 
-    println!("=== LeanAgentGuard Long-Horizon Temporal Runtime Fence Demo ===");
+    println!("=== LeanAgentGuard Long-Horizon Temporal Runtime Fence Demo (Zero-Daemon) ===");
     println!("Workspace  : {}", flags.workspace.display());
     println!("Initial    : phase=explore | max_modified_files=2 | max_consecutive_same_file_writes=3");
-    println!("Socket     : {}", sock_path.display());
     println!("Audit log  : {}\n", audit_path.display());
 
-    let mut client = FenceClient::connect_or_autostart(
+    let mut client = FenceStore::open(
         &flags.workspace,
         &kernel_bin,
         Some(&policy_path),
         &[],
-        &sock_path,
         &audit_path,
     )?;
 
@@ -1598,8 +1561,7 @@ protect_paths:
         Ok(())
     })();
 
-    let _ = client.shutdown();
-    let _ = std::fs::remove_file(&sock_path);
+    drop(client);
     run_res?;
 
     // 16: Offline SHA-256 + full Lean 4 kernel replay verification across all phase/scope/eval events!
@@ -1610,8 +1572,7 @@ protect_paths:
         report.total_entries, report.allow_count, report.deny_count, report.host_event_count
     );
 
-    let _ = std::fs::remove_file(&audit_path);
-    let _ = std::fs::remove_file(&policy_path);
+    let _ = std::fs::remove_dir_all(&demo_dir);
     println!("\nALL 15 LONG-HORIZON TEMPORAL FENCE ASSERTIONS PASSED!");
     Ok(())
 }
@@ -1627,10 +1588,9 @@ fn cmd_demo_microkernel(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
     let pid = std::process::id();
-    let run_dir = runtime_base_dir().join("run");
-    let audit_dir = runtime_base_dir().join("audit");
-    std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&audit_dir).map_err(|e| e.to_string())?;
+    let demo_dir = runtime_base_dir().join("tmp").join(format!("demo-mk-{pid}"));
+    let _ = std::fs::remove_dir_all(&demo_dir);
+    std::fs::create_dir_all(&demo_dir).map_err(|e| e.to_string())?;
 
     println!("=== LeanAgentGuard v1.0 Zero-Opinion Microkernel Demo ===\n");
 
@@ -1681,13 +1641,10 @@ max_steps: 5
     println!("[DENY ] 7. [guard/step-budget] Step 6/5 blocked ({})", r7.violation.as_ref().unwrap().theorem);
     drop(rk);
 
-    // --- PART B: Practical Coding Agent + Human Checkpoints over live Unix-Socket Daemon ---
+    // --- PART B: Practical Coding Agent + Human Checkpoints (Zero-Daemon flock Store) ---
     println!("\n--- Part B: Practical Coding Agent (`coding/read-before-overwrite` + Human Checkpoints) ---");
-    let pol_path = run_dir.join(format!("demo-mk-{pid}.md"));
-    let sock_path = run_dir.join(format!("demo-mk-{pid}.sock"));
-    let audit_path = audit_dir.join(format!("demo-mk-{pid}.jsonl"));
-    let _ = std::fs::remove_file(&sock_path);
-    let _ = std::fs::remove_file(&audit_path);
+    let pol_path = demo_dir.join("policy.md");
+    let audit_path = demo_dir.join("demo-mk.jsonl");
 
     let coding_md = r#"# Practical Composable Coding Agent
 ```agent-guard
@@ -1708,12 +1665,11 @@ max_consecutive_same_file_writes: 2
     std::fs::write(&pol_path, coding_md).map_err(|e| e.to_string())?;
     let coding_compiled = load_policy_for_workspace(&flags.workspace, Some(&pol_path))?;
 
-    let mut client = FenceClient::connect_or_autostart(
+    let mut client = FenceStore::open(
         &flags.workspace,
         &kernel_bin,
         Some(&pol_path),
         &[],
-        &sock_path,
         &audit_path,
     )?;
 
@@ -1761,8 +1717,7 @@ max_consecutive_same_file_writes: 2
         Ok(())
     })();
 
-    let _ = client.shutdown();
-    let _ = std::fs::remove_file(&sock_path);
+    drop(client);
     run_res?;
 
     // 13. Offline SHA-256 + Lean 4 replay verifies all microkernel & checkpoint host events!
@@ -1773,13 +1728,12 @@ max_consecutive_same_file_writes: 2
         report.total_entries, report.allow_count, report.deny_count, report.host_event_count
     );
 
-    let _ = std::fs::remove_file(&audit_path);
-    let _ = std::fs::remove_file(&pol_path);
+    let _ = std::fs::remove_dir_all(&demo_dir);
     println!("\nALL 13 ZERO-OPINION MICROKERNEL ASSERTIONS PASSED!");
     Ok(())
 }
 
-/// Comprehensive v1.1 End-to-End Verification Demo exercising ALL 6 new optimizations:
+/// Comprehensive v1.1+ End-to-End Verification Demo exercising ALL 6 new optimizations (Zero-Daemon):
 /// 1. Third-party MCP `tool_capabilities` + cross-MCP exfiltration isolation
 /// 2. `guard/mcp-privileged-approval` single-use gate
 /// 3. `flow/action-quota` generalized session count caps
@@ -1790,19 +1744,15 @@ fn cmd_demo_v1(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
     let pid = std::process::id();
-    let run_dir = runtime_base_dir().join("run");
-    let audit_dir = runtime_base_dir().join("audit");
-    std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&audit_dir).map_err(|e| e.to_string())?;
+    let demo_dir = runtime_base_dir().join("tmp").join(format!("demo-v1-{pid}"));
+    let _ = std::fs::remove_dir_all(&demo_dir);
+    std::fs::create_dir_all(&demo_dir).map_err(|e| e.to_string())?;
 
-    let pol_path = run_dir.join(format!("demo-v1-{pid}.md"));
-    let weaker_path = run_dir.join(format!("demo-v1-weaker-{pid}.md"));
-    let sock_path = run_dir.join(format!("demo-v1-{pid}.sock"));
-    let audit_path = audit_dir.join(format!("demo-v1-{pid}.jsonl"));
-    let report_md_path = run_dir.join(format!("demo-v1-proof-{pid}.md"));
-    let report_html_path = run_dir.join(format!("demo-v1-proof-{pid}.html"));
-    let _ = std::fs::remove_file(&sock_path);
-    let _ = std::fs::remove_file(&audit_path);
+    let pol_path = demo_dir.join("policy.md");
+    let weaker_path = demo_dir.join("weaker.md");
+    let audit_path = demo_dir.join("demo-v1.jsonl");
+    let report_md_path = demo_dir.join("proof.md");
+    let report_html_path = demo_dir.join("proof.html");
 
     let v1_md = r#"# v1.1 Full-Optimization Demo Policy
 ```agent-guard
@@ -1850,14 +1800,13 @@ max_steps: 100
     std::fs::write(&weaker_path, weaker_md).map_err(|e| e.to_string())?;
     let compiled = load_policy_for_workspace(&flags.workspace, Some(&pol_path))?;
 
-    println!("=== LeanAgentGuard v1.1 Full-Optimization E2E Demo ===\n");
+    println!("=== LeanAgentGuard v1.1+ Full-Optimization E2E Demo (Zero-Daemon) ===\n");
 
-    let mut client = FenceClient::connect_or_autostart(
+    let mut client = FenceStore::open(
         &flags.workspace,
         &kernel_bin,
         Some(&pol_path),
         &[],
-        &sock_path,
         &audit_path,
     )?;
 
@@ -1936,8 +1885,7 @@ max_steps: 100
         Ok(())
     })();
 
-    let _ = client.shutdown();
-    let _ = std::fs::remove_file(&sock_path);
+    drop(client);
     let child_audit = audit_path_for_session(&audit_path, "worker-jwt");
     run_res?;
 
@@ -1980,12 +1928,7 @@ max_steps: 100
     );
 
     // 10. Clean up temporary demo artifacts
-    let _ = std::fs::remove_file(&audit_path);
-    let _ = std::fs::remove_file(&child_audit);
-    let _ = std::fs::remove_file(&pol_path);
-    let _ = std::fs::remove_file(&weaker_path);
-    let _ = std::fs::remove_file(&report_md_path);
-    let _ = std::fs::remove_file(&report_html_path);
+    let _ = std::fs::remove_dir_all(&demo_dir);
 
     println!("\nALL 13 V1.1 FULL-OPTIMIZATION ASSERTIONS PASSED!");
     Ok(())

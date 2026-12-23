@@ -198,8 +198,12 @@ pub fn canonicalize_path(raw: &Path, workspace_root: &Path) -> Result<Vec<String
 
     let base = if raw.is_absolute() {
         raw.to_path_buf()
-    } else {
+    } else if workspace_root.is_absolute() {
         workspace_root.join(raw)
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("failed resolving current directory: {e}"))?;
+        cwd.join(workspace_root).join(raw)
     };
 
     // First lexically resolve `.` and `..` so we can locate the deepest existing ancestor safely.
@@ -650,5 +654,11 @@ mod tests {
                 tool_name: "bash_exec".to_string()
             }
         );
+    }
+
+    #[test]
+    fn test_relative_dot_workspace_canonicalizes_cleanly() {
+        let segs = canonicalize_path(Path::new("."), Path::new(".")).unwrap();
+        assert!(!segs.is_empty());
     }
 }

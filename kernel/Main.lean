@@ -1,6 +1,6 @@
 import AgentGuard
 
-open Lean AgentGuard
+open AgentGuard
 
 structure DaemonState where
   policy : Policy
@@ -35,7 +35,19 @@ def currentSnapshot (st : DaemonState) : GuardState :=
 def activeAtomicIds (rt : MicroRuntimeState) : List String :=
   rt.slots.map (fun s => s.1.id)
 
+def wantRuntimeField (req : Json) : Bool :=
+  match (req.getObjVal? "includeRuntime").bind Json.getBool? with
+  | .ok true => true
+  | _ => false
+
+def withOptRuntime (want : Bool) (st : DaemonState) (fields : List (String × Json)) : Json :=
+  if want then
+    Json.mkObj (fields ++ [("runtime", microRuntimeToJson st.runtime st.auditCounter)])
+  else
+    Json.mkObj fields
+
 def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
+  let wantRt := wantRuntimeField req
   match (req.getObjVal? "cmd").bind Json.getStr? with
   | .error e => (st, errResp s!"missing cmd: {e}")
 
@@ -105,23 +117,50 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
             ]
             (st, resp)
           else
-            let st' : DaemonState := {
-              policy := pol
-              plugins := activePlugins
-              runtime := freshRt
-              auditCounter := 0
-            }
-            let snap := snapshotFromSlices freshRt.slots freshRt.extraApprovals
-            let resp := Json.mkObj [
-              ("ok", toJson true),
-              ("cmd", toJson "init"),
-              ("policy", policyToJson pol),
-              ("activePlugins", toJson (activePlugins.map (·.name))),
-              ("activeAtomicPlugins", toJson (activeAtomicIds freshRt)),
-              ("state", stateToJson snap),
-              ("findings", Json.arr (findings.map findingToJson).toArray)
-            ]
-            (st', resp)
+            let resumeRes : Except String (MicroRuntimeState × Nat) :=
+              match req.getObjVal? "resume" with
+              | .error _ | .ok Json.null => .ok (freshRt, 0)
+              | .ok resumeJson => restoreMicroRuntime freshRt resumeJson
+            match resumeRes with
+            | .error e => (st, errResp s!"invalid runtime snapshot: {e}")
+            | .ok (activeRt, counter) =>
+              let st' : DaemonState := {
+                policy := pol
+                plugins := activePlugins
+                runtime := activeRt
+                auditCounter := counter
+              }
+              let snap := snapshotFromSlices activeRt.slots activeRt.extraApprovals
+              let resp := withOptRuntime wantRt st' [
+                ("ok", toJson true),
+                ("cmd", toJson "init"),
+                ("policy", policyToJson pol),
+                ("activePlugins", toJson (activePlugins.map (·.name))),
+                ("activeAtomicPlugins", toJson (activeAtomicIds activeRt)),
+                ("state", stateToJson snap),
+                ("findings", Json.arr (findings.map findingToJson).toArray)
+              ]
+              (st', resp)
+
+  | .ok "restoreRuntime" =>
+    match req.getObjVal? "runtime" with
+    | .error e => (st, errResp s!"missing runtime snapshot: {e}")
+    | .ok rtJson =>
+      match initialMicroRuntime st.policy with
+      | .error e => (st, errResp e)
+      | .ok freshRt =>
+        match restoreMicroRuntime freshRt rtJson with
+        | .error e => (st, errResp s!"invalid runtime snapshot: {e}")
+        | .ok (activeRt, counter) =>
+          let st' := { st with runtime := activeRt, auditCounter := counter }
+          let snap := snapshotFromSlices activeRt.slots activeRt.extraApprovals
+          let resp := withOptRuntime wantRt st' [
+            ("ok", toJson true),
+            ("cmd", toJson "restoreRuntime"),
+            ("activeAtomicPlugins", toJson (activeAtomicIds activeRt)),
+            ("state", stateToJson snap)
+          ]
+          (st', resp)
 
   | .ok "compilePolicy" | .ok "auditPolicy" =>
     match (req.getObjVal? "policy").bind parseAndResolvePolicy with
@@ -150,7 +189,7 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
         message := s!"Malformed action JSON rejected (fail-closed): {e}"
         repairHint := "Provide a valid canonical action payload."
       }
-      let resp := Json.mkObj [
+      let resp := withOptRuntime wantRt st [
         ("ok", toJson true),
         ("decision", toJson "deny"),
         ("violation", violationToJson v),
@@ -164,7 +203,7 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
         let aid := st.auditCounter + 1
         let st' := { st with runtime := nextRt, auditCounter := aid }
         let snap := snapshotFromSlices nextRt.slots nextRt.extraApprovals
-        let resp := Json.mkObj [
+        let resp := withOptRuntime wantRt st' [
           ("ok", toJson true),
           ("decision", toJson "allow"),
           ("violation", Json.null),
@@ -173,7 +212,7 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
         ]
         (st', resp)
       | .error viol =>
-        let resp := Json.mkObj [
+        let resp := withOptRuntime wantRt st [
           ("ok", toJson true),
           ("decision", toJson "deny"),
           ("violation", violationToJson viol),
@@ -189,7 +228,7 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
       let nextRt := composedHostEvent st.runtime ev
       let st' := { st with runtime := nextRt }
       let snap := snapshotFromSlices nextRt.slots nextRt.extraApprovals
-      let resp := Json.mkObj [
+      let resp := withOptRuntime wantRt st' [
         ("ok", toJson true),
         ("cmd", toJson "hostEvent"),
         ("state", stateToJson snap)
@@ -197,7 +236,7 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
       (st', resp)
 
   | .ok "status" =>
-    let resp := Json.mkObj [
+    let resp := withOptRuntime wantRt st [
       ("ok", toJson true),
       ("cmd", toJson "status"),
       ("activePlugins", toJson (st.plugins.map (·.name))),
@@ -211,7 +250,7 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
     let freshRt := (initialMicroRuntime st.policy).toOption.getD { slots := [], extraApprovals := [] }
     let st' := { st with runtime := freshRt, auditCounter := 0 }
     let snap := snapshotFromSlices freshRt.slots freshRt.extraApprovals
-    let resp := Json.mkObj [
+    let resp := withOptRuntime wantRt st' [
       ("ok", toJson true),
       ("cmd", toJson "reset"),
       ("activeAtomicPlugins", toJson (activeAtomicIds freshRt)),

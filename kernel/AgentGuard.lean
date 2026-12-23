@@ -6,4 +6,5 @@ import AgentGuard.Examples.FinancePlugin
 import AgentGuard.Theorems
 import AgentGuard.Microkernel
 import AgentGuard.AtomicPlugins
+import AgentGuard.MiniJson
 import AgentGuard.Codec

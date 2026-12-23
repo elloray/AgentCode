@@ -86,19 +86,22 @@ Lean 4 零假设微内核 (`agent-guard-kernel`) · 20 个原子带证明插件 
 
 ### 性能与核验实测
 
-在 **Apple Silicon（arm64-apple-darwin）** 上基于常驻原生 `agent-guard-kernel` 与 release 构建 `agent-guard-proxy` 实测：
+在 **Apple Silicon（arm64-apple-darwin）** 上基于**零常驻进程 `flock` 模式**与纯 `Init` **2.7 MB** Lean 4 微内核（**0 `import Lean.*` / 彻底移除 `libLean`**）+ **1.8 MB** release `agent-guard-proxy` 实测：
 
 | 核验项 | 结果 | 说明 |
 | :--- | :--- | :--- |
-| **Lean 4 微内核构建与证明检查** | **37 / 37 目标通过** | 零错误、零警告、**96 条定理、0 `sorryAx`**（3 条核心组合定理 **0 公理依赖**） |
-| **Rust Safe-Exec / 防降级 / 自然语言 / 编译器单测** | **26 / 26 单元测试通过** | 覆盖 `--no-verify`、`rg`/`sed`/`find`、`safe_commands`、`tool_capabilities`、`action_quotas`、`prerequisites`、`policy-diff`、NIST SHA-256 |
-| **v1.1 全量优化端到端（`demo-v1`）** | **13 / 13 断言通过** | 验证跨 MCP 泄密阻断、高危 MCP 单次审批、动作配额、Past-LTL 前置里程碑、子 Agent 权限衰减与污点继承、`report` 证明卡、`policy-diff` |
+| **体积与内存占用** | **2.7 MB 内核 + 1.8 MB 代理** | 纯 `Init` JSON（`MiniJson.lean`，内核从 **111 MB → 2.7 MB**，瘦身 41 倍）；峰值内存 **4.5 MB**；空闲 **0 后台进程 / 0 MB** |
+| **零常驻 Hook 端到端冷启耗时** | **中位数 ~5.1 ms**（最快 4.86 ms） | 完整单次链路：拉起 proxy → `flock` 加锁 → 启动 2.7 MB Lean 内核 → O(1) 快照恢复 → 证明核裁决 → 审计落盘 + 原子改名 → 退出 |
+| **Lean 4 微内核构建与证明检查** | **40 / 40 目标通过** | 零错误、零警告、**96 条定理、0 `sorryAx`**（3 条核心组合定理 **0 公理依赖**） |
+| **Rust Safe-Exec / `flock` 存储 / 防降级 / 编译器单测** | **28 / 28 单元测试通过** | 覆盖并发 `flock`、`--no-verify`、`rg`/`sed`/`find`、`safe_commands`、`tool_capabilities`、`action_quotas`、`prerequisites`、`policy-diff`、NIST SHA-256 |
+| **v1.1+ 全量优化端到端（`demo-v1`）** | **13 / 13 断言通过** | 验证跨 MCP 泄密阻断、高危 MCP 单次审批、动作配额、Past-LTL 前置里程碑、子 Agent 权限衰减与污点继承、`report` 证明卡、`policy-diff` |
 | **零假设微内核端到端（`demo-microkernel`）** | **13 / 13 断言通过** | 验证零强制公理调研 Agent + `coding/read-before-overwrite` 新建放行 + 人工检查点（`continue-loop`/`extend-files`/`declassify`）+ Lean 重放 |
-| **沙盘模拟器回放（`simulate`）** | **11 / 11 步骤通过** | 回放 `examples/trace.sample.json`，单步 23–87 µs |
-| **根目录 `AGENTS.md` 端到端测试（`demo`）** | **19 / 19 断言通过** | 在微内核上单次端到端判定耗时 **15–76 µs** |
+| **沙盘模拟器回放（`simulate`）** | **11 / 11 步骤通过** | 回放 `examples/trace.sample.json`，热态单步 19–60 µs |
+| **根目录 `AGENTS.md` 端到端测试（`demo`）** | **19 / 19 断言通过** | 纯 `Init` Lean 4 微内核全量验证 |
 | **三层规则端到端测试（`demo-layers`）** | **10 / 10 断言通过** | 验证官方规则集防削弱、`db/readonly`、自定义规则、防重放与 `finance` 插件 |
-| **实时 Unix Socket 栅栏测试（`demo-fence`）** | **15 / 15 断言通过** | 验证跨通道 `Bash cat .env` → MCP `http_fetch` 污点拦死、按 `session_id` 多会话隔离 + SHA-256 与 Lean 重放校验 |
+| **零常驻实时栅栏测试（`demo-fence`）** | **15 / 15 断言通过** | 验证跨通道 `Bash cat .env` → MCP `http_fetch` 污点拦死、按 `session_id` 多会话隔离 + SHA-256 与 Lean 重放校验 |
 | **超长流程时序栅栏测试（`demo-long-horizon`）** | **15 / 15 断言通过** | 验证 `explore`→`implement`→`verify`→`release` 相位门、`lock-scope`、`rg` 与 `safe_commands`、防死循环、爆炸半径 + 26 条 Lean 重放 |
+| **并发压测 + 崩溃自愈核验** | **100% 通过（0 死锁）** | MCP 长连接打开期间同时并发 8 个 Hook 与状态 CLI 无阻塞；删除 `.state.json` 自动重放 `audit.jsonl` 恢复污点，篡改审计 Fail-Closed 拒放 |
 
 ---
 
@@ -277,25 +280,25 @@ agent-guard-proxy syntax
 # 超长流程时序栅栏验证（explore->implement->verify->release 相位门 + lock-scope + 防死循环 + 爆炸半径 + Lean 重放）
 ./proxy/target/release/agent-guard-proxy demo-long-horizon
 
-# 跨通道实时栅栏验证（Unix Socket 守护进程 + Hooks + MCP + SHA-256 离线重放审计）
+# 跨通道实时栅栏验证（零常驻 flock 存储 + Hooks + MCP + SHA-256 离线重放审计）
 ./proxy/target/release/agent-guard-proxy demo-fence
 
-# 根目录 AGENTS.md 19 项端到端验证（15-76 us/次）
+# 根目录 AGENTS.md 19 项端到端验证
 ./proxy/target/release/agent-guard-proxy demo
 
 # 三层规则全量验证（官方规则集 + 自定义规则 + finance Lean 4 插件）
 ./proxy/target/release/agent-guard-proxy demo-layers --agents-md examples/AGENTS.custom.md
 ```
 
-### 运行时栅栏接入
+### 运行时栅栏接入（零常驻进程模式）
 
-LeanAgentGuard 为每个工作区运行一个**共享 Unix Socket 栅栏守护进程**（`~/.agent-guard/run/<hash>.sock`），让 **Coding Agent 内置工具**（Claude Code / Cursor `PreToolUse` Hook）、**外部 MCP Server**（MCP stdio 透明代理）与**人工终端控制面**共享同一个 Lean 4 内核状态与同一份防篡改 SHA-256 审计日志：
+LeanAgentGuard **不需要任何后台常驻守护进程**（空闲 **0 进程 / 0 MB 内存**、无并发死锁、修改 `AGENTS.md` 实时热生效）。所有通道——**Coding Agent 内置工具**（Claude Code / Cursor `PreToolUse` Hook）、**外部 MCP Server**（MCP stdio 透明代理）与**人工终端控制面**——统一通过工作区 POSIX `flock` 原子状态快照（`~/.agent-guard/state/<hash>.state.json`）与防篡改 SHA-256 审计日志（`~/.agent-guard/audit/<hash>.jsonl`）实时同步：
 
 ```sh
 # 1. 一键生成可直接粘贴的 Claude Code `.claude/settings.json` Hook 配置
 ./proxy/target/release/agent-guard-proxy setup-claude --workspace /path/to/your/repo
 
-# 2. 透明包裹任意 stdio MCP Server（自动接入同一个工作区栅栏守护进程）
+# 2. 透明包裹任意 stdio MCP Server（自动接入同一个工作区零常驻 flock 状态存储）
 ./proxy/target/release/agent-guard-proxy proxy --workspace /path/to/your/repo \
   -- npx -y @modelcontextprotocol/server-filesystem /path/to/your/repo
 
@@ -355,17 +358,18 @@ LeanAgentGuard 为每个工作区运行一个**共享 Unix Socket 栅栏守护�
 
 ```mermaid
 flowchart LR
-    Claude["Claude Code / Cursor<br/>(PreToolUse Hook)"] -->|"Unix Socket"| Daemon["Rust 运行时栅栏守护进程<br/>(Safe-Exec + 规范化边界)"]
-    MCP["MCP stdio 透明代理"] -->|"Unix Socket"| Daemon
-    Host["操作员 / 可信宿主 CLI<br/>(phase / lock-scope / run-test / approve)"] -.->|"带外 HostEvent"| Daemon
-    Contract["AGENTS.md 策略契约"] -->|"Fail-Closed 编译器"| Daemon
-    Daemon -->|"强类型动作 (NDJSON IPC)"| Kernel["Lean 4 零业务公理微内核<br/>(96 条定理, 0 sorry, 20 原子插件)"]
-    Kernel -->|"Allow / Deny + 修复建议"| Daemon
-    Daemon --> Audit["SHA-256 哈希链审计日志<br/>(verify-audit Lean 重放校验)"]
+    Claude["Claude Code / Cursor<br/>(PreToolUse Hook)"] -->|"POSIX flock"| Store["零常驻 Rust FenceStore<br/>(Safe-Exec + 规范化 + 原子状态快照)"]
+    MCP["MCP stdio 透明代理"] -->|"POSIX flock"| Store
+    Host["操作员 / 可信宿主 CLI<br/>(phase / lock-scope / run-test / approve)"] -.->|"带外 HostEvent"| Store
+    Contract["AGENTS.md 策略契约"] -->|"实时热编译 (Fail-Closed)"| Store
+    Store -->|"O(1) 快照恢复 + 动作 (NDJSON)"| Kernel["2.7 MB 纯 Init Lean 4 微内核<br/>(96 条定理, 0 sorry, 20 原子插件)"]
+    Kernel -->|"Allow / Deny + 新快照"| Store
+    Store --> Audit["SHA-256 哈希链审计日志<br/>(崩溃自动重放自愈 + verify-audit)"]
 ```
 
-- **信任根（TCB）与 Safe-Exec（`proxy/src/canonicalizer.rs`、`proxy/src/safe_exec.rs`）** —— 将不可信 Hook/MCP 参数投影为强类型规范动作：通过 OS `realpath` 消解最深祖先软链、把路径转为 `Vec<String>` 段列表、拒绝 URL userinfo 欺骗、剥离 SQL 注释并标记多语句 SQL，并执行 Fail-Closed 的 Safe-Exec 受限命令解析（堵死 `--no-verify`、管道/分号/命令替换、`rm -rf`、`git -c`、`curl -d @.env`，同时把 `cat .env` 投影为 `FsRead(.env)` 使整个共享会话永久染污）。
-- **统一 Unix Socket 栅栏守护进程与防篡改审计（`proxy/src/daemon.rs`、`proxy/src/audit.rs`）** —— 所有通道共享同一个常驻 Lean 4 `agent-guard-kernel`，并将每次判定与 `HostEvent` 写入纯 Rust FIPS 180-4 SHA-256 哈希链 `.jsonl` 轨迹，支持随时用 `verify-audit` 离线重放核验。
+- **信任根（TCB）与 Safe-Exec（`proxy/src/canonicalizer.rs`、`proxy/src/safe_exec.rs`）** —— 将不可信 Hook/MCP 参数投影为强类型规范动作：通过 OS `realpath` 消解最深祖先软链、在 Hook 中优先基于 `payload["cwd"]` 解析相对路径并由 Lean 严格校检工作区边界、拒绝 URL userinfo 欺骗、剥离 SQL 注释并标记多语句 SQL，并执行 Fail-Closed 的 Safe-Exec 受限命令解析（堵死 `--no-verify`、管道/分号/命令替换、`rm -rf`、`git -c`、`curl -d @.env`，同时把 `cat .env` 投影为 `FsRead(.env)` 使整个共享会话永久染污）。
+- **零常驻 `flock` 状态存储与崩溃自愈审计（`proxy/src/store.rs`、`proxy/src/audit.rs`）** —— **0 后台常驻进程、0 MB 空闲内存、彻底消除单线程并发死锁**。每次调用先加 POSIX `flock`，从原子快照 O(1) 恢复 Lean 4 `MicroRuntimeState`（单次 Hook 完整冷启仅 ~5 ms），写入纯 Rust FIPS 180-4 SHA-256 哈希链审计日志后原子替换快照；若遇断电/异常导致快照缺失，自动校验哈希链并经 Lean 4 重放自愈。
+- **纯 `Init` 超轻 Lean 4 微内核（`kernel/AgentGuard/MiniJson.lean`）** —— 零 `import Lean.*` 依赖（体积从 111 MB 压缩至 **2.7 MB**，峰值内存 **4.5 MB**），线上直接执行经 Lean 4 证明的 `composedStep` 微内核。
 - **证明驱动反馈（`proxy/src/mcp.rs`、`proxy/src/hook.rs`）** —— 拦截时返回结构化 MCP `isError: true` 或 Claude Code `PreToolUse` `permissionDecision: "deny"` 响应，明确告知违背定理、错误码、审批命令与具体修复建议。
 
 ---
@@ -389,9 +393,10 @@ AgentCode/
 │   │   ├── Plugin.lean               # 第 3 层 GuardPlugin 接口与组合元定理
 │   │   ├── Examples/FinancePlugin.lean # 带独立领域定理的编译级金融示例插件
 │   │   ├── Theorems.lean             # 单步、元定理、规则集与 8 条超长流程 ValidTrace 归纳证明
-│   │   └── Codec.lean                # JSON 编解码与 Fail-Closed 插件/规则集解析器
-│   └── Main.lean                     # 原生 NDJSON 微内核守护进程（agent-guard-kernel）
-├── proxy/                            # Rust 运行时栅栏守护进程、Hooks、MCP 代理与编译器（edition 2024）
+│   │   ├── MiniJson.lean             # 纯 Init RFC 8259 JSON 编解码（0 libLean 依赖 -> 2.7 MB 内核！）
+│   │   └── Codec.lean                # JSON 编解码、无损 MicroRuntimeState 快照与 Fail-Closed 解析器
+│   └── Main.lean                     # 2.7 MB 原生 NDJSON 微内核可执行文件（agent-guard-kernel）
+├── proxy/                            # 1.8 MB 零常驻 Rust 栅栏存储、Hooks、MCP 代理与编译器
 │   └── src/
 │       ├── agents_md.rs              # Fail-Closed AGENTS.md 解析器（use/tool_capabilities/quotas/prerequisites）
 │       ├── canonicalizer.rs          # 防软链路径、FsCreate/FsWrite、URL、SQL 与第三方 MCP 能力映射
@@ -402,9 +407,10 @@ AgentCode/
 │       ├── sim.rs                    # 策略回放模拟器（simulate）与交互式沙盘（repl）
 │       ├── safe_exec.rs              # Fail-Closed Safe-Exec 解析器 + 可配置 safe_commands 白名单
 │       ├── audit.rs                  # 纯 Rust SHA-256 哈希链审计日志与 Lean 4 重放校验器
-│       ├── daemon.rs                 # 多会话与父子权限衰减 Unix Socket 栅栏守护进程
-│       ├── hook.rs                   # Claude Code / Cursor PreToolUse Hook 处理器（自动 session_id）
-│       ├── kernel_client.rs          # 常驻 Lean 4 微内核 NDJSON stdio IPC 客户端
+│       ├── store.rs                  # 零常驻 POSIX flock 状态存储、原子快照与崩溃重放自愈
+│       ├── daemon.rs                 # 工作区哈希、审计路径与内核发现工具
+│       ├── hook.rs                   # Claude Code / Cursor PreToolUse Hook（支持 cwd 相对路径 + session_id）
+│       ├── kernel_client.rs          # 支持 O(1) MicroRuntimeState 恢复的 Lean 4 NDJSON 客户端
 │       ├── mcp.rs                    # 透明 MCP JSON-RPC 2.0 代理与修复反馈
 │       └── main.rs                   # CLI（draft、simulate、repl、report、policy-diff、spawn-session 等）
 └── scripts/

@@ -86,19 +86,22 @@ These **8 crown-jewel theorems** quantify over **arbitrary finite sequences of p
 
 ### Performance & Verification
 
-Measured locally on **Apple Silicon (arm64-apple-darwin)** with the warm native `agent-guard-kernel` daemon and release `agent-guard-proxy`:
+Measured locally on **Apple Silicon (arm64-apple-darwin)** with the ultra-lightweight **2.7 MB** pure-`Init` Lean 4 `agent-guard-kernel` (**0 `import Lean.*` / 0 `libLean`**) and **1.8 MB** release `agent-guard-proxy` in **Zero-Daemon `flock` Mode** (**0 background processes, 0 MB idle RAM**):
 
 | Check | Result | Notes |
 | :--- | :--- | :--- |
-| **Lean 4 microkernel & proof check** | **37 / 37 jobs passed** | Zero errors, zero warnings, **96 theorems, 0 `sorryAx`** (core lifting theorems: **0 axioms**) |
-| **Rust Safe-Exec, Policy-Diff, NL Drafter & compiler tests** | **26 / 26 unit tests passed** | Covers `--no-verify`, `rg`/`sed`/`find`, `safe_commands`, `tool_capabilities`, `action_quotas`, `prerequisites`, `policy-diff`, NIST SHA-256 |
-| **v1.1 Full-Optimization E2E (`demo-v1`)** | **13 / 13 assertions passed** | Cross-MCP anti-exfil, privileged MCP approval, `action-quota`, Past-LTL `prerequisite`, attenuated `spawn-session`, `report` (md+html), `policy-diff` |
+| **Binary Footprint & Peak RAM** | **2.7 MB kernel + 1.8 MB proxy** | Pure-`Init` JSON (`MiniJson.lean`, shrunk **111 MB → 2.7 MB**, 41× smaller); **4.5 MB** peak RSS; **0 MB** idle RAM |
+| **End-to-End Zero-Daemon Hook Latency** | **~5.1 ms median** (min 4.86 ms) | Full cold cycle: spawn proxy → `flock` → spawn 2.7 MB Lean 4 kernel → O(1) snapshot restore → formal `composedStep` → SHA-256 audit + atomic rename → exit |
+| **Lean 4 microkernel & proof check** | **40 / 40 jobs passed** | Zero errors, zero warnings, **96 theorems, 0 `sorryAx`** (core lifting theorems: **0 axioms**) |
+| **Rust Safe-Exec, `flock` Store, Policy-Diff & compiler tests** | **28 / 28 unit tests passed** | Covers concurrent `flock`, `--no-verify`, `rg`/`sed`/`find`, `safe_commands`, `tool_capabilities`, `action_quotas`, `prerequisites`, `policy-diff`, NIST SHA-256 |
+| **v1.1+ Full-Optimization E2E (`demo-v1`)** | **13 / 13 assertions passed** | Cross-MCP anti-exfil, privileged MCP approval, `action-quota`, Past-LTL `prerequisite`, attenuated `spawn-session`, `report` (md+html), `policy-diff` |
 | **Zero-Opinion Microkernel E2E (`demo-microkernel`)** | **13 / 13 assertions passed** | Research Agent (0 forced base axioms) + Practical Coding (`coding/read-before-overwrite`) + checkpoints (`continue-loop`/`extend-files`/`declassify`) + Lean replay |
-| **Policy Simulator (`simulate --trace examples/trace.sample.json`)** | **11 / 11 steps passed** | 23–87 µs/step dry-run trace verification |
-| **Root `AGENTS.md` E2E suite (`demo`)** | **19 / 19 assertions passed** | **15–76 µs** end-to-end per decision on the Microkernel |
+| **Policy Simulator (`simulate --trace examples/trace.sample.json`)** | **11 / 11 steps passed** | 19–60 µs/step warm trace verification |
+| **Root `AGENTS.md` E2E suite (`demo`)** | **19 / 19 assertions passed** | Sub-millisecond warm decisions on the pure-`Init` Lean 4 microkernel |
 | **3-Layer E2E suite (`demo-layers`)** | **10 / 10 assertions passed** | Tests preset anti-weakening, `db/readonly`, custom rules, replay guard & `finance` plugin |
-| **Live Unix-Socket Fence E2E (`demo-fence`)** | **15 / 15 assertions passed** | Cross-channel `Bash cat .env` → MCP `http_fetch` taint block, per-`session_id` isolation + SHA-256 & Lean replay audit |
+| **Live Zero-Daemon Fence E2E (`demo-fence`)** | **15 / 15 assertions passed** | Cross-channel `Bash cat .env` → MCP `http_fetch` taint block, per-`session_id` isolation + SHA-256 & Lean replay audit |
 | **Long-Horizon Fence E2E (`demo-long-horizon`)** | **15 / 15 assertions passed** | `explore`→`implement`→`verify`→`release` phase gate, `lock-scope`, `rg` & `safe_commands`, anti-loop, blast-radius + 26-entry Lean replay |
+| **Concurrent MCP + 8 Parallel Hooks + Crash Self-Heal** | **100% passed (0 deadlocks)** | Live MCP proxy kept open while 8 concurrent hooks & operator CLI execute; deleting `.state.json` auto-replays `audit.jsonl` fail-closed |
 
 ---
 
@@ -277,25 +280,25 @@ agent-guard-proxy syntax
 # Long-Horizon Temporal Fence demo (explore->implement->verify->release, lock-scope, anti-loop, blast-radius + Lean replay)
 ./proxy/target/release/agent-guard-proxy demo-long-horizon
 
-# Live cross-channel Runtime Fence demo (Unix socket daemon + Hooks + MCP + SHA-256 audit replay)
+# Live cross-channel Runtime Fence demo (Zero-Daemon flock store + Hooks + MCP + SHA-256 audit replay)
 ./proxy/target/release/agent-guard-proxy demo-fence
 
-# 19-scenario root AGENTS.md verification demo (15-76 us/decision)
+# 19-scenario root AGENTS.md verification demo
 ./proxy/target/release/agent-guard-proxy demo
 
 # 10-scenario 3-layer demo (Presets + Custom Rules + Finance Lean 4 Plugin)
 ./proxy/target/release/agent-guard-proxy demo-layers --agents-md examples/AGENTS.custom.md
 ```
 
-### Runtime Fence Integration
+### Runtime Fence Integration (Zero-Daemon Mode)
 
-LeanAgentGuard runs a **shared per-workspace Unix-socket Fence Daemon** (`~/.agent-guard/run/<hash>.sock`) so **built-in Coding Agent tools** (Claude Code / Cursor `PreToolUse` hooks), **external MCP servers** (MCP stdio proxy), and **human operator commands** share ONE Lean 4 kernel state and ONE tamper-evident SHA-256 audit log:
+LeanAgentGuard requires **ZERO background daemon processes** (0 MB idle RAM, zero deadlocks, instant `AGENTS.md` hot-reload). All channels — **built-in Coding Agent tools** (Claude Code / Cursor `PreToolUse` hooks), **external MCP servers** (MCP stdio proxy), and **human operator commands** — synchronize atomically through a per-workspace POSIX `flock` state store (`~/.agent-guard/state/<hash>.state.json`) and a tamper-evident SHA-256 audit log (`~/.agent-guard/audit/<hash>.jsonl`):
 
 ```sh
 # 1. Generate ready-to-paste Claude Code `.claude/settings.json` hook config
 ./proxy/target/release/agent-guard-proxy setup-claude --workspace /path/to/your/repo
 
-# 2. Wrap any stdio MCP server transparently (shares the same workspace Fence Daemon)
+# 2. Wrap any stdio MCP server transparently (shares the same zero-daemon flock store)
 ./proxy/target/release/agent-guard-proxy proxy --workspace /path/to/your/repo \
   -- npx -y @modelcontextprotocol/server-filesystem /path/to/your/repo
 
@@ -355,17 +358,18 @@ LeanAgentGuard runs a **shared per-workspace Unix-socket Fence Daemon** (`~/.age
 
 ```mermaid
 flowchart LR
-    Claude["Claude Code / Cursor<br/>(PreToolUse Hook)"] -->|"Unix Socket"| Daemon["Rust Runtime Fence Daemon<br/>(Safe-Exec + Canonicalizer)"]
-    MCP["MCP stdio Proxy"] -->|"Unix Socket"| Daemon
-    Host["Operator / Host CLI<br/>(phase / lock-scope / run-test / approve)"] -.->|"Out-of-Band HostEvent"| Daemon
-    Contract["AGENTS.md Contract"] -->|"Fail-Closed Compiler"| Daemon
-    Daemon -->|"Typed Action (NDJSON IPC)"| Kernel["Lean 4 Zero-Opinion Microkernel<br/>(96 Theorems, 0 sorry, 20 Atomic Plugins)"]
-    Kernel -->|"Allow / Deny + Repair Hint"| Daemon
-    Daemon --> Audit["SHA-256 Hash-Chained Audit Log<br/>(verify-audit Lean Replay)"]
+    Claude["Claude Code / Cursor<br/>(PreToolUse Hook)"] -->|"POSIX flock"| Store["Zero-Daemon Rust FenceStore<br/>(Safe-Exec + Canonicalizer + Atomic Snapshot)"]
+    MCP["MCP stdio Proxy"] -->|"POSIX flock"| Store
+    Host["Operator / Host CLI<br/>(phase / lock-scope / run-test / approve)"] -.->|"Out-of-Band HostEvent"| Store
+    Contract["AGENTS.md Contract"] -->|"Live Fail-Closed Compiler"| Store
+    Store -->|"O(1) Resume + Action (NDJSON)"| Kernel["2.7 MB Pure-Init Lean 4 Microkernel<br/>(96 Theorems, 0 sorry, 20 Atomic Plugins)"]
+    Kernel -->|"Allow / Deny + Next Snapshot"| Store
+    Store --> Audit["SHA-256 Hash-Chained Audit Log<br/>(Self-Healing Replay + verify-audit)"]
 ```
 
-- **Trusted Computing Base (TCB) & Safe-Exec (`proxy/src/canonicalizer.rs`, `proxy/src/safe_exec.rs`)** — Projects untrusted hook/MCP arguments into canonical typed actions: resolves deepest-ancestor symlinks via OS `realpath`, converts paths to `Vec<String>` segment lists, rejects URL userinfo tricks, strips SQL comments & flags multi-statement queries, and enforces a fail-closed Safe-Exec shell subset (blocking `--no-verify`, pipes/chaining/subshells, `rm -rf`, `git -c`, `curl -d @.env`, while projecting `cat .env` → `FsRead(.env)` so shell secret reads taint the shared session).
-- **Unified Unix-Socket Fence Daemon & Tamper-Evident Audit (`proxy/src/daemon.rs`, `proxy/src/audit.rs`)** — Shares one warm compiled Lean 4 `agent-guard-kernel` across all channels and records every decision & `HostEvent` into a FIPS 180-4 SHA-256 hash-chained `.jsonl` trace independently replayable via `verify-audit`.
+- **Trusted Computing Base (TCB) & Safe-Exec (`proxy/src/canonicalizer.rs`, `proxy/src/safe_exec.rs`)** — Projects untrusted hook/MCP arguments into canonical typed actions: resolves deepest-ancestor symlinks via OS `realpath`, honors `payload["cwd"]` for relative paths while enforcing `--workspace` containment, rejects URL userinfo tricks, strips SQL comments & flags multi-statement queries, and enforces a fail-closed Safe-Exec shell subset (blocking `--no-verify`, pipes/chaining/subshells, `rm -rf`, `git -c`, `curl -d @.env`, while projecting `cat .env` → `FsRead(.env)` so shell secret reads taint the shared session).
+- **Zero-Daemon `flock` FenceStore & Self-Healing Audit (`proxy/src/store.rs`, `proxy/src/audit.rs`)** — Synchronizes hooks, MCP proxies, and operator CLI with **0 background processes** and **0 MB idle RAM**. Restores the exact Lean 4 `MicroRuntimeState` in O(1) from an atomically renamed snapshot (~5 ms end-to-end per hook), appends every decision & `HostEvent` to a FIPS 180-4 SHA-256 hash-chained `.jsonl` trace, and automatically self-heals via verified Lean 4 replay if a snapshot is ever missing or interrupted by a crash.
+- **Pure-`Init` Lean 4 Microkernel (`kernel/AgentGuard/MiniJson.lean`)** — Zero `import Lean.*` compiler linkage (shrunk from 111 MB to **2.7 MB** native binary, **4.5 MB** peak RSS) while executing the exact machine-checked `composedStep` proof kernel.
 - **Proof-Guided Feedback (`proxy/src/mcp.rs`, `proxy/src/hook.rs`)** — On denial, returns structured MCP `isError: true` or Claude Code `PreToolUse` `permissionDecision: "deny"` payloads citing the violated Lean theorem, code, approval command, and concrete repair hint.
 
 ---
@@ -389,9 +393,10 @@ AgentCode/
 │   │   ├── Plugin.lean               # Layer-3 GuardPlugin interface & composition meta-theorems
 │   │   ├── Examples/FinancePlugin.lean # Compiled Lean 4 domain plugin with domain theorems
 │   │   ├── Theorems.lean             # Single-step, meta-, preset & 8 long-horizon ValidTrace proofs
-│   │   └── Codec.lean                # JSON codec & fail-closed preset/plugin resolver
-│   └── Main.lean                     # Native NDJSON microkernel daemon (`agent-guard-kernel`)
-├── proxy/                            # Rust runtime fence daemon, hooks, MCP proxy & compiler (edition 2024)
+│   │   ├── MiniJson.lean             # Pure-Init RFC 8259 JSON parser/serializer (0 libLean deps -> 2.7 MB binary!)
+│   │   └── Codec.lean                # JSON codec, lossless MicroRuntimeState snapshots & fail-closed resolver
+│   └── Main.lean                     # 2.7 MB native NDJSON microkernel executable (`agent-guard-kernel`)
+├── proxy/                            # 1.8 MB Zero-Daemon Rust fence store, hooks, MCP proxy & compiler
 │   └── src/
 │       ├── agents_md.rs              # Fail-closed AGENTS.md parser (use, tool_capabilities, quotas, prerequisites)
 │       ├── canonicalizer.rs          # Symlink-safe path, FsCreate/FsWrite, URL, SQL & third-party MCP mapping
@@ -402,9 +407,10 @@ AgentCode/
 │       ├── sim.rs                    # Dry-run trace simulator (`simulate`) & interactive sandbox (`repl`)
 │       ├── safe_exec.rs              # Fail-closed Bash subset parser + configurable safe_commands
 │       ├── audit.rs                  # Pure-Rust SHA-256 hash-chain audit log & Lean 4 replay verifier
-│       ├── daemon.rs                 # Multi-session & attenuated subagent Unix-socket Fence Daemon
-│       ├── hook.rs                   # Claude Code / Cursor PreToolUse hook handler (auto session_id)
-│       ├── kernel_client.rs          # Warm NDJSON stdio IPC client for Lean 4 microkernel
+│       ├── store.rs                  # Zero-Daemon POSIX flock FenceStore, atomic snapshots & crash self-heal
+│       ├── daemon.rs                 # Workspace ID, audit path & kernel binary discovery helpers
+│       ├── hook.rs                   # Claude Code / Cursor PreToolUse hook handler (cwd-aware + session_id)
+│       ├── kernel_client.rs          # NDJSON stdio IPC client with O(1) MicroRuntimeState restore
 │       ├── mcp.rs                    # Transparent MCP JSON-RPC 2.0 proxy + repair feedback
 │       └── main.rs                   # CLI (`draft`, `simulate`, `repl`, `report`, `policy-diff`, `spawn-session`, ...)
 └── scripts/
