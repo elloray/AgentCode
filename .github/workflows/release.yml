@@ -1,0 +1,94 @@
+name: Release Prebuilt Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.4.0)'
+        required: true
+        default: 'v1.4.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-package:
+    name: Build (${{ matrix.os_label }}-${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14
+            os_label: darwin
+            arch: arm64
+          - runner: ubuntu-latest
+            os_label: linux
+            arch: x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            proxy/target
+          key: cargo-${{ matrix.runner }}-${{ hashFiles('proxy/Cargo.lock') }}
+
+      - name: Install Elan (Lean 4)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Lean 4 toolchain & Lake build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            kernel/.lake/build
+          key: lean-${{ matrix.runner }}-${{ hashFiles('kernel/lean-toolchain', 'kernel/lakefile.toml', 'kernel/AgentGuard/**/*.lean', 'kernel/Main.lean') }}
+          restore-keys: |
+            lean-${{ matrix.runner }}-${{ hashFiles('kernel/lean-toolchain') }}
+
+      - name: Build, verify Lean 4 proofs & package archive
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          chmod +x scripts/build.sh scripts/package-release.sh
+          ./scripts/package-release.sh "$TAG"
+          cp "dist/lean-agent-guard-${TAG}-${{ matrix.os_label }}-${{ matrix.arch }}.tar.gz" \
+             "dist/lean-agent-guard-${{ matrix.os_label }}-${{ matrix.arch }}.tar.gz"
+
+      - name: Upload packaged artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os_label }}-${{ matrix.arch }}
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-and-package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release & upload binaries
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: artifacts/*
