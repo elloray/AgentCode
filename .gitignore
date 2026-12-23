@@ -1,0 +1,14 @@
+# Generated files
+/kernel/.lake/
+/proxy/target/
+.DS_Store
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+credentials.json
+id_rsa
+id_ed25519
+*.pem
+*.key

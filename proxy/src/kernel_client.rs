@@ -1,0 +1,166 @@
+use crate::canonicalizer::{CanonicalAction, PolicyConfig};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardStateSummary {
+    pub secret_tainted: bool,
+    pub taint_sources: Vec<Vec<String>>,
+    #[serde(default)]
+    pub read_paths: Vec<Vec<String>>,
+    pub approvals: Vec<String>,
+    pub tests_passed: bool,
+    pub step_count: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyAuditFinding {
+    pub severity: String,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViolationInfo {
+    pub code: String,
+    pub theorem: String,
+    pub message: String,
+    pub needed_approval: Option<String>,
+    pub repair_hint: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvalResponse {
+    pub ok: bool,
+    pub decision: String,
+    pub violation: Option<ViolationInfo>,
+    pub state: GuardStateSummary,
+    pub audit_id: Option<u64>,
+}
+
+/// Persistent client communicating with the compiled Lean 4 native kernel binary over NDJSON stdio.
+/// Because the Lean 4 kernel stays warm as a child process, each decision takes sub-millisecond time.
+pub struct KernelClient {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl KernelClient {
+    pub fn spawn(kernel_bin: &Path, policy: &PolicyConfig) -> Result<Self, String> {
+        let mut child = Command::new(kernel_bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("failed to spawn Lean 4 kernel '{}': {e}", kernel_bin.display()))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "kernel stdin unavailable".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "kernel stdout unavailable".to_string())?;
+
+        let mut client = Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        };
+
+        let init_req = json!({
+            "cmd": "init",
+            "policy": policy,
+        });
+        let resp = client.send_raw(&init_req)?;
+        if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(format!("Lean 4 kernel init failed: {resp}"));
+        }
+        Ok(client)
+    }
+
+    pub fn evaluate(&mut self, action: &CanonicalAction) -> Result<EvalResponse, String> {
+        let req = json!({
+            "cmd": "eval",
+            "action": action,
+        });
+        let resp = self.send_raw(&req)?;
+        serde_json::from_value(resp)
+            .map_err(|e| format!("failed to decode Lean 4 eval response: {e}"))
+    }
+
+    pub fn grant_approval(&mut self, tag: &str) -> Result<Value, String> {
+        let req = json!({
+            "cmd": "hostEvent",
+            "event": {
+                "kind": "grantApproval",
+                "tag": tag,
+            }
+        });
+        self.send_raw(&req)
+    }
+
+    pub fn record_test_pass(&mut self) -> Result<Value, String> {
+        let req = json!({
+            "cmd": "hostEvent",
+            "event": {
+                "kind": "recordTestPass",
+            }
+        });
+        self.send_raw(&req)
+    }
+
+    pub fn status(&mut self) -> Result<Value, String> {
+        self.send_raw(&json!({ "cmd": "status" }))
+    }
+
+    pub fn audit_policy(&mut self, policy: &PolicyConfig) -> Result<Vec<PolicyAuditFinding>, String> {
+        let resp = self.send_raw(&json!({
+            "cmd": "auditPolicy",
+            "policy": policy,
+        }))?;
+        let findings_val = resp.get("findings").cloned().unwrap_or_else(|| json!([]));
+        serde_json::from_value(findings_val)
+            .map_err(|e| format!("failed to decode auditPolicy findings: {e}"))
+    }
+
+    fn send_raw(&mut self, req: &Value) -> Result<Value, String> {
+        let mut line = serde_json::to_string(req)
+            .map_err(|e| format!("failed to serialize kernel request: {e}"))?;
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("failed to write to Lean 4 kernel: {e}"))?;
+        self.stdin
+            .flush()
+            .map_err(|e| format!("failed to flush Lean 4 kernel stdin: {e}"))?;
+
+        let mut resp_line = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut resp_line)
+            .map_err(|e| format!("failed to read from Lean 4 kernel: {e}"))?;
+        if n == 0 {
+            return Err("Lean 4 kernel closed stdout unexpectedly (fail-closed)".to_string());
+        }
+
+        serde_json::from_str(&resp_line)
+            .map_err(|e| format!("invalid JSON from Lean 4 kernel '{resp_line}': {e}"))
+    }
+}
+
+impl Drop for KernelClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

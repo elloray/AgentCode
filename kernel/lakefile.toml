@@ -1,0 +1,10 @@
+name = "agent-guard-kernel"
+version = "0.1.0"
+defaultTargets = ["agent-guard-kernel"]
+
+[[lean_lib]]
+name = "AgentGuard"
+
+[[lean_exe]]
+name = "agent-guard-kernel"
+root = "Main"
