@@ -28,7 +28,62 @@ inductive HostEvent where
   | recordTestPass
   deriving Repr, BEq, DecidableEq
 
-/-- Declarative policy configuration compiled from `AGENTS.md` and enforced by the kernel. -/
+/-- Action kind matcher for Layer-2 declarative custom rules. -/
+inductive ActionKindFilter where
+  | any
+  | fsRead
+  | fsWrite
+  | fsDelete
+  | gitRead
+  | gitPush
+  | httpRequest
+  | sqlQuery
+  deriving Repr, BEq, DecidableEq
+
+/-- Decidable conjunction of predicates for Layer-2 declarative custom rules. -/
+structure RuleCondition where
+  action : ActionKindFilter := .any
+  pathPrefix : Option CanonPath := none
+  pathExt : Option String := none
+  branch : Option String := none
+  branchPrefix : Option String := none
+  forcePush : Option Bool := none
+  host : Option String := none
+  httpMethod : Option String := none
+  table : Option String := none
+  tablePrefix : Option String := none
+  sqlDestructive : Option Bool := none
+  stateTainted : Option Bool := none
+  stateTestsPassed : Option Bool := none
+  minStepCount : Option Nat := none
+  deriving Repr, BEq
+
+/-- Layer-2 custom rule effect: strictly monotonic hardening (`deny` or `requireApproval`).
+    Custom rules can NEVER override an official `deny` into an `allow`. -/
+inductive RuleEffect where
+  | deny
+  | requireApproval
+  deriving Repr, BEq, DecidableEq
+
+/-- User-authored declarative rule compiled from `AGENTS.md` `rules:` blocks. -/
+structure CustomRule where
+  id : String
+  condition : RuleCondition
+  effect : RuleEffect
+  message : String
+  hint : String
+  deriving Repr, BEq
+
+/-- Metadata describing an official verified rule preset (`extends:`). -/
+structure PresetMeta where
+  id : String
+  version : String
+  summary : String
+  theorems : List String
+  deriving Repr, BEq
+
+/-- Declarative policy configuration compiled from official presets + `AGENTS.md` overrides
+    + user custom rules, enforced by the Lean 4 kernel. -/
 structure Policy where
   workspaceRoot : CanonPath
   secretNames : List String
@@ -38,6 +93,7 @@ structure Policy where
   requireTestsBeforePush : Bool
   requireReadBeforeWrite : Bool := false
   maxSteps : Nat
+  customRules : List CustomRule := []
   deriving Repr, BEq
 
 /-- Trusted execution state maintained exclusively inside the policy kernel. -/

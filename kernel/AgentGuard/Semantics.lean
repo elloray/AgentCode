@@ -39,47 +39,125 @@ def forcePushApprovalTag (repo : CanonPath) (branch : String) : String :=
 def sqlApprovalTag (table : String) : String :=
   s!"sql:destructive:{table}"
 
-/-- Static policy consistency & safety audit executed when loading `AGENTS.md`. -/
-def auditPolicy (pol : Policy) : List PolicyAuditFinding :=
-  let f1 :=
-    if pol.workspaceRoot.isEmpty then
-      [{ severity := "error"
-         code := "emptyWorkspaceRoot"
-         message := "workspaceRoot is empty (would match filesystem root '/')." }]
-    else []
-  let f2 :=
-    if pol.maxSteps == 0 then
-      [{ severity := "error"
-         code := "zeroStepBudget"
-         message := "maxSteps is 0; every agent action would be deadlocked." }]
-    else []
-  let f3 :=
-    if pol.secretNames.isEmpty then
-      [{ severity := "warning"
-         code := "emptySecretNames"
-         message := "secretNames is empty; secret-taint exfiltration protection will never trigger." }]
-    else []
-  let f4 :=
-    pol.protectedPaths.filterMap fun pref =>
-      if !isInsideWorkspace pol.workspaceRoot pref then
-        some {
-          severity := "warning"
-          code := "protectedPathOutsideWorkspace"
-          message := s!"Protected path '{pathToString pref}' is outside workspace '{pathToString pol.workspaceRoot}' (dead rule)."
-        }
-      else none
-  let f5 :=
-    if !pol.protectedBranches.isEmpty && !pol.requireTestsBeforePush then
-      [{ severity := "warning"
-         code := "protectedBranchesWithoutTestGate"
-         message := "protectedBranches is configured but requireTestsBeforePush is false." }]
-    else []
-  f1 ++ f2 ++ f3 ++ f4 ++ f5
+def customApprovalTag (ruleId : String) : String :=
+  s!"rule:{ruleId}"
 
-/-- Core formally verified state transition & policy decision function.
-    This exact function is both proven safe in `AgentGuard.Theorems` and compiled
-    into the native `agent-guard-kernel` binary executed at runtime. -/
-def step (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
+/-! ## Layer-2 Declarative Custom Rule Evaluation -/
+
+def matchesActionKind (k : ActionKindFilter) (a : AgentAction) : Bool :=
+  match k, a with
+  | .any, _ => true
+  | .fsRead, .fsRead _ => true
+  | .fsWrite, .fsWrite _ => true
+  | .fsDelete, .fsDelete _ => true
+  | .gitRead, .gitRead _ _ => true
+  | .gitPush, .gitPush _ _ _ => true
+  | .httpRequest, .httpRequest _ _ _ => true
+  | .sqlQuery, .sqlQuery _ _ => true
+  | _, _ => false
+
+def actionPath? : AgentAction → Option CanonPath
+  | .fsRead p => some p
+  | .fsWrite p => some p
+  | .fsDelete p => some p
+  | .gitRead r _ => some r
+  | .gitPush r _ _ => some r
+  | _ => none
+
+def matchesOpt {α : Type} (opt : Option α) (pred : α → Bool) : Bool :=
+  match opt with
+  | none => true
+  | some v => pred v
+
+/-- Total, decidable predicate evaluator for a user-defined `RuleCondition`. -/
+def matchesRule (c : RuleCondition) (s : GuardState) (a : AgentAction) : Bool :=
+  let okKind := matchesActionKind c.action a
+  let okPathPrefix := matchesOpt c.pathPrefix fun pref =>
+    match actionPath? a with
+    | some p => isPrefixOfPath pref p
+    | none => false
+  let okPathExt := matchesOpt c.pathExt fun ext =>
+    match actionPath? a with
+    | some p =>
+      match p.getLast? with
+      | some fname => fname.endsWith ext
+      | none => false
+    | none => false
+  let okBranch := matchesOpt c.branch fun b =>
+    match a with
+    | .gitPush _ branch _ => branch == b
+    | _ => false
+  let okBranchPrefix := matchesOpt c.branchPrefix fun pref =>
+    match a with
+    | .gitPush _ branch _ => branch.startsWith pref
+    | _ => false
+  let okForce := matchesOpt c.forcePush fun f =>
+    match a with
+    | .gitPush _ _ force => force == f
+    | _ => false
+  let okHost := matchesOpt c.host fun h =>
+    match a with
+    | .httpRequest host _ _ => host == h
+    | _ => false
+  let okMethod := matchesOpt c.httpMethod fun m =>
+    match a with
+    | .httpRequest _ method _ => method == m
+    | _ => false
+  let okTable := matchesOpt c.table fun t =>
+    match a with
+    | .sqlQuery table _ => table == t
+    | _ => false
+  let okTablePrefix := matchesOpt c.tablePrefix fun pref =>
+    match a with
+    | .sqlQuery table _ => table.startsWith pref
+    | _ => false
+  let okSqlDestr := matchesOpt c.sqlDestructive fun d =>
+    match a with
+    | .sqlQuery _ destructive => destructive == d
+    | _ => false
+  let okTainted := matchesOpt c.stateTainted fun t => s.secretTainted == t
+  let okTests := matchesOpt c.stateTestsPassed fun tp => s.testsPassed == tp
+  let okMinStep := matchesOpt c.minStepCount fun n => s.stepCount >= n
+  okKind && okPathPrefix && okPathExt && okBranch && okBranchPrefix &&
+  okForce && okHost && okMethod && okTable && okTablePrefix &&
+  okSqlDestr && okTainted && okTests && okMinStep
+
+/-- Evaluates custom rules after `baseStep` has already allowed the action.
+    Strictly monotonic: can only deny or consume single-use approval tokens;
+    never introduces approvals, never clears taint, never alters `testsPassed` or `readPaths`. -/
+def evalCustomRules : List CustomRule → GuardState → AgentAction → GuardState → Decision
+  | [], _, _, curNext => .allow curNext
+  | r :: rest, origState, a, curNext =>
+    if matchesRule r.condition origState a then
+      match r.effect with
+      | .deny =>
+        .deny {
+          code := "customRuleDenied"
+          theoremName := "custom_deny_rule_enforced"
+          message := s!"[rule:{r.id}] {r.message}"
+          repairHint := r.hint
+        }
+      | .requireApproval =>
+        let tag := customApprovalTag r.id
+        if !curNext.approvals.contains tag then
+          .deny {
+            code := "customApprovalRequired"
+            theoremName := "custom_approval_rule_enforced"
+            message := s!"[rule:{r.id}] {r.message}"
+            neededApproval := some tag
+            repairHint := r.hint
+          }
+        else
+          let nextAfterConsume := { curNext with approvals := consumeOne tag curNext.approvals }
+          evalCustomRules rest origState a nextAfterConsume
+    else
+      evalCustomRules rest origState a curNext
+
+/-! ## Official Base Transition Function (`baseStep`) & Combined `step` -/
+
+/-- Core official state transition & policy decision function.
+    Combined with `evalCustomRules` in `step` under the proven Deny-Override meta-theorem. -/
+def baseStep (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
   if s.stepCount >= pol.maxSteps then
     .deny {
       code := "budgetExceeded"
@@ -274,9 +352,120 @@ def step (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
       else
         .allow { s with stepCount := s.stepCount + 1 }
 
+/-- Combined formally verified policy transition function (Official Base + Custom Declarative Rules).
+    Proven by `custom_rules_never_weaken_official` to satisfy Deny-Override monotonic hardening. -/
+def step (pol : Policy) (s : GuardState) (a : AgentAction) : Decision :=
+  match baseStep pol s a with
+  | .deny v => .deny v
+  | .allow baseNext => evalCustomRules pol.customRules s a baseNext
+
 /-- Trusted out-of-band host state update. Never reachable from `AgentAction`. -/
 def applyHostEvent (s : GuardState) : HostEvent → GuardState
   | .grantApproval tag => { s with approvals := tag :: s.approvals }
   | .recordTestPass => { s with testsPassed := true }
+
+/-! ## Static Policy Audit (`auditPolicy`) -/
+
+def isUnconstrainedCondition (c : RuleCondition) : Bool :=
+  c.action == .any &&
+  c.pathPrefix.isNone &&
+  c.pathExt.isNone &&
+  c.branch.isNone &&
+  c.branchPrefix.isNone &&
+  c.forcePush.isNone &&
+  c.host.isNone &&
+  c.httpMethod.isNone &&
+  c.table.isNone &&
+  c.tablePrefix.isNone &&
+  c.sqlDestructive.isNone &&
+  c.stateTainted.isNone &&
+  c.stateTestsPassed.isNone &&
+  c.minStepCount.isNone
+
+def findDuplicateRuleIds : List CustomRule → List String → List String
+  | [], _ => []
+  | r :: rest, seen =>
+    if seen.contains r.id then
+      r.id :: findDuplicateRuleIds rest seen
+    else
+      findDuplicateRuleIds rest (r.id :: seen)
+
+/-- Static policy consistency & safety audit executed when loading `AGENTS.md`. -/
+def auditPolicy (pol : Policy) : List PolicyAuditFinding :=
+  let f1 :=
+    if pol.workspaceRoot.isEmpty then
+      [{ severity := "error"
+         code := "emptyWorkspaceRoot"
+         message := "workspaceRoot is empty (would match filesystem root '/')." }]
+    else []
+  let f2 :=
+    if pol.maxSteps == 0 then
+      [{ severity := "error"
+         code := "zeroStepBudget"
+         message := "maxSteps is 0; every agent action would be deadlocked." }]
+    else []
+  let f3 :=
+    if pol.secretNames.isEmpty then
+      [{ severity := "warning"
+         code := "emptySecretNames"
+         message := "secretNames is empty; secret-taint exfiltration protection will never trigger." }]
+    else []
+  let f4 :=
+    pol.protectedPaths.filterMap fun pref =>
+      if !isInsideWorkspace pol.workspaceRoot pref then
+        some {
+          severity := "warning"
+          code := "protectedPathOutsideWorkspace"
+          message := s!"Protected path '{pathToString pref}' is outside workspace '{pathToString pol.workspaceRoot}' (dead rule)."
+        }
+      else none
+  let f5 :=
+    if !pol.protectedBranches.isEmpty && !pol.requireTestsBeforePush then
+      [{ severity := "warning"
+         code := "protectedBranchesWithoutTestGate"
+         message := "protectedBranches is configured but requireTestsBeforePush is false." }]
+    else []
+  let f6 :=
+    pol.customRules.filterMap fun r =>
+      if r.id.isEmpty then
+        some {
+          severity := "error"
+          code := "emptyCustomRuleId"
+          message := "Custom rule has an empty 'id'."
+        }
+      else none
+  let f7 :=
+    (findDuplicateRuleIds pol.customRules []).map fun dup =>
+      { severity := "error"
+        code := "duplicateCustomRuleId"
+        message := s!"Duplicate custom rule id '{dup}'." }
+  let f8 :=
+    pol.customRules.filterMap fun r =>
+      if isUnconstrainedCondition r.condition then
+        some {
+          severity := "warning"
+          code := "overbroadCustomRule"
+          message := s!"Custom rule '{r.id}' has no constraining predicates and matches EVERY action."
+        }
+      else none
+  let f9 :=
+    pol.customRules.filterMap fun r =>
+      match r.condition.pathPrefix with
+      | some pref =>
+        if !isInsideWorkspace pol.workspaceRoot pref then
+          some {
+            severity := "warning"
+            code := "customRulePathOutsideWorkspace"
+            message := s!"Custom rule '{r.id}' path_prefix '{pathToString pref}' is outside workspace (dead rule)."
+          }
+        else if (r.condition.action == .fsWrite || r.condition.action == .fsDelete) && isProtectedPath pol pref then
+          some {
+            severity := "warning"
+            code := "redundantCustomRule"
+            message := s!"Custom rule '{r.id}' targets '{pathToString pref}', which is already immutably blocked by protect_paths."
+          }
+        else none
+      | none => none
+  f1 ++ f2 ++ f3 ++ f4 ++ f5 ++ f6 ++ f7 ++ f8 ++ f9
 
 end AgentGuard

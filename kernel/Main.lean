@@ -4,19 +4,27 @@ open Lean AgentGuard
 
 structure DaemonState where
   policy : Policy
+  plugins : List GuardPlugin := []
   guard : GuardState
   auditCounter : Nat := 0
 
 def defaultPolicy : Policy := {
   workspaceRoot := []
-  secretNames := [".env", "id_rsa", "credentials.json"]
+  secretNames := officialSecretNames
   protectedPaths := []
   protectedBranches := ["main", "master", "production"]
   allowedHosts := []
   requireTestsBeforePush := true
   requireReadBeforeWrite := false
   maxSteps := 100
+  customRules := []
 }
+
+def resolvePlugins (names : List String) : Except String (List GuardPlugin) :=
+  names.mapM fun name =>
+    match name with
+    | "finance" => .ok AgentGuard.Examples.financeLedgerPlugin
+    | other => .error s!"Unknown Lean 4 plugin '{other}' (fail-closed). Available plugins: finance"
 
 def errResp (msg : String) : Json :=
   Json.mkObj [("ok", toJson false), ("error", toJson msg)]
@@ -24,40 +32,68 @@ def errResp (msg : String) : Json :=
 def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
   match (req.getObjVal? "cmd").bind Json.getStr? with
   | .error e => (st, errResp s!"missing cmd: {e}")
+
+  | .ok "listPresets" =>
+    let resp := Json.mkObj [
+      ("ok", toJson true),
+      ("cmd", toJson "listPresets"),
+      ("presets", Json.arr (officialPresetCatalog.map presetMetaToJson).toArray),
+      ("plugins", Json.arr #[
+        Json.mkObj [
+          ("name", toJson "finance"),
+          ("theoremRef", toJson "finance_plugin_protects_ledger"),
+          ("summary", toJson "Example Layer-3 compiled Lean 4 plugin: dual-control ledger protection & HTTP mutation step cap.")
+        ]
+      ])
+    ]
+    (st, resp)
+
   | .ok "init" =>
-    match (req.getObjVal? "policy").bind parsePolicy with
+    match (req.getObjVal? "policy").bind parseAndResolvePolicy with
     | .error e => (st, errResp s!"invalid policy: {e}")
     | .ok pol =>
-      let findings := auditPolicy pol
-      let hasErrors := findings.any (fun f => f.severity == "error")
-      if hasErrors then
-        let resp := Json.mkObj [
-          ("ok", toJson false),
-          ("cmd", toJson "init"),
-          ("error", toJson "Policy failed Lean static audit (fail-closed)."),
-          ("findings", Json.arr (findings.map findingToJson).toArray)
-        ]
-        (st, resp)
-      else
-        let freshGuard : GuardState := {}
-        let st' : DaemonState := { policy := pol, guard := freshGuard, auditCounter := 0 }
-        let resp := Json.mkObj [
-          ("ok", toJson true),
-          ("cmd", toJson "init"),
-          ("state", stateToJson freshGuard),
-          ("findings", Json.arr (findings.map findingToJson).toArray)
-        ]
-        (st', resp)
+      let pluginNamesRes := parseStringListOpt req "plugins"
+      match pluginNamesRes.bind resolvePlugins with
+      | .error e => (st, errResp e)
+      | .ok activePlugins =>
+        let findings := auditPolicy pol
+        let hasErrors := findings.any (fun f => f.severity == "error")
+        if hasErrors then
+          let resp := Json.mkObj [
+            ("ok", toJson false),
+            ("cmd", toJson "init"),
+            ("error", toJson "Policy failed Lean static audit (fail-closed)."),
+            ("findings", Json.arr (findings.map findingToJson).toArray)
+          ]
+          (st, resp)
+        else
+          let freshGuard : GuardState := {}
+          let st' : DaemonState := {
+            policy := pol
+            plugins := activePlugins
+            guard := freshGuard
+            auditCounter := 0
+          }
+          let resp := Json.mkObj [
+            ("ok", toJson true),
+            ("cmd", toJson "init"),
+            ("policy", policyToJson pol),
+            ("activePlugins", toJson (activePlugins.map (·.name))),
+            ("state", stateToJson freshGuard),
+            ("findings", Json.arr (findings.map findingToJson).toArray)
+          ]
+          (st', resp)
 
-  | .ok "auditPolicy" =>
-    match (req.getObjVal? "policy").bind parsePolicy with
+  | .ok "compilePolicy" | .ok "auditPolicy" =>
+    match (req.getObjVal? "policy").bind parseAndResolvePolicy with
     | .error e => (st, errResp s!"invalid policy: {e}")
     | .ok pol =>
       let findings := auditPolicy pol
       let hasErrors := findings.any (fun f => f.severity == "error")
       let resp := Json.mkObj [
         ("ok", toJson (!hasErrors)),
-        ("cmd", toJson "auditPolicy"),
+        ("cmd", toJson "compilePolicy"),
+        ("policy", policyToJson pol),
         ("findings", Json.arr (findings.map findingToJson).toArray)
       ]
       (st, resp)
@@ -80,7 +116,7 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
       ]
       (st, resp)
     | .ok act =>
-      match step st.policy st.guard act with
+      match stepWithPlugins st.plugins st.policy st.guard act with
       | .allow nextGuard =>
         let aid := st.auditCounter + 1
         let st' := { st with guard := nextGuard, auditCounter := aid }
@@ -119,6 +155,7 @@ def handleRequest (st : DaemonState) (req : Json) : DaemonState × Json :=
     let resp := Json.mkObj [
       ("ok", toJson true),
       ("cmd", toJson "status"),
+      ("activePlugins", toJson (st.plugins.map (·.name))),
       ("state", stateToJson st.guard),
       ("auditCount", toJson st.auditCounter)
     ]

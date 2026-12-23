@@ -1,12 +1,17 @@
 import AgentGuard.Semantics
+import AgentGuard.Presets
 
 namespace AgentGuard
 
 /-!
-# Machine-Checked Runtime Safety Theorems
+# Machine-Checked Runtime Safety Theorems (Zero `sorry`)
 
-Every theorem below is verified by the Lean 4 kernel with zero `sorry`s directly
-against the executable `step` function compiled into `agent-guard-kernel`.
+Covers all three layers:
+1. Official core invariants (`baseStep`) lifted automatically to combined `step`
+   with arbitrary user `pol.customRules` via the **Deny-Override Monotonic Hardening** meta-theorem.
+2. Layer-2 custom rule enforcement (`custom_deny_rule_enforced`, `custom_approval_rule_enforced`).
+3. Layer-1 official preset guarantees (`coding/strict`, `db/readonly`, `ops/high-assurance`).
+4. Multi-step inductive trace theorems (`ValidTrace`) across arbitrary tool-call chains.
 -/
 
 /-- Helper: consuming an approval token can never introduce new tokens. -/
@@ -21,25 +26,173 @@ theorem mem_consumeOne_imp_mem (tag x : String) :
       | head => exact List.mem_cons_self
       | tail _ htail => exact List.mem_cons_of_mem y (mem_consumeOne_imp_mem tag x ys htail)
 
-/-- Theorem 1 (Fail-Closed): Unknown / unparsed tools are ALWAYS denied. -/
-theorem unknown_always_denied (pol : Policy) (s : GuardState) (name : String) :
-    (step pol s (.unknown name)).isAllow = false := by
+/-! ## Layer-2 Meta-Theorems: Custom Rule Monotonic Hardening (Deny-Override) -/
+
+theorem evalCustomRules_preserves_invariants
+    (rules : List CustomRule) (origState curNext finalState : GuardState) (a : AgentAction)
+    (h : evalCustomRules rules origState a curNext = .allow finalState) :
+    finalState.secretTainted = curNext.secretTainted ∧
+    finalState.testsPassed = curNext.testsPassed ∧
+    finalState.readPaths = curNext.readPaths ∧
+    finalState.stepCount = curNext.stepCount ∧
+    (∀ tag, tag ∈ finalState.approvals → tag ∈ curNext.approvals) := by
+  induction rules generalizing curNext with
+  | nil =>
+    cases h
+    exact ⟨rfl, rfl, rfl, rfl, fun _ hm => hm⟩
+  | cons r rest ih =>
+    unfold evalCustomRules at h
+    split at h
+    · cases hEff : r.effect with
+      | deny =>
+        rw [hEff] at h
+        cases h
+      | requireApproval =>
+        rw [hEff] at h
+        dsimp at h
+        split at h
+        · cases h
+        · obtain ⟨h1, h2, h3, h4, h5⟩ := ih _ h
+          refine ⟨h1, h2, h3, h4, ?_⟩
+          intro tag hmem
+          exact mem_consumeOne_imp_mem _ tag _ (h5 tag hmem)
+    · exact ih curNext h
+
+/-- Meta-Theorem M1 (Deny-Override / Monotonic Hardening):
+    Adding arbitrary user custom rules can NEVER turn an official `baseStep` denial
+    into an `allow`. Official security baselines are mathematically unbreakable. -/
+theorem custom_rules_never_weaken_official (pol : Policy) (s : GuardState) (a : AgentAction)
+    (hdeny : (baseStep pol s a).isAllow = false) :
+    (step pol s a).isAllow = false := by
   unfold step
+  cases h : baseStep pol s a with
+  | deny _ => rfl
+  | allow _ =>
+    rw [h] at hdeny
+    cases hdeny
+
+/-- Meta-Theorem M2 (Safety State Inheritance):
+    Whenever combined `step` allows an action, `baseStep` allowed it too, and custom rules
+    preserved taint, test status, read paths, step count, and approval monotonicity. -/
+theorem step_allow_implies_baseStep (pol : Policy) (s s' : GuardState) (a : AgentAction)
+    (h : step pol s a = .allow s') :
+    ∃ sBase,
+      baseStep pol s a = .allow sBase ∧
+      s'.secretTainted = sBase.secretTainted ∧
+      s'.testsPassed = sBase.testsPassed ∧
+      s'.readPaths = sBase.readPaths ∧
+      s'.stepCount = sBase.stepCount ∧
+      (∀ tag, tag ∈ s'.approvals → tag ∈ sBase.approvals) := by
+  unfold step at h
+  cases hb : baseStep pol s a with
+  | deny v =>
+    rw [hb] at h
+    cases h
+  | allow sBase =>
+    rw [hb] at h
+    obtain ⟨h1, h2, h3, h4, h5⟩ := evalCustomRules_preserves_invariants pol.customRules s sBase s' a h
+    exact ⟨sBase, rfl, h1, h2, h3, h4, h5⟩
+
+theorem evalCustomRules_deny_enforced
+    (rules : List CustomRule) (r : CustomRule)
+    (origState curNext : GuardState) (a : AgentAction)
+    (hmem : r ∈ rules)
+    (heff : r.effect = .deny)
+    (hmatch : matchesRule r.condition origState a = true) :
+    (evalCustomRules rules origState a curNext).isAllow = false := by
+  induction rules generalizing curNext with
+  | nil => cases hmem
+  | cons q rest ih =>
+    unfold evalCustomRules
+    cases hmem with
+    | head =>
+      simp [hmatch, heff, Decision.isAllow]
+    | tail _ htail =>
+      split
+      · cases q.effect with
+        | deny => rfl
+        | requireApproval =>
+          dsimp
+          split
+          · rfl
+          · exact ih _ htail
+      · exact ih curNext htail
+
+/-- Meta-Theorem M3 (Custom Deny Completeness):
+    Any matching user `deny` rule in `pol.customRules` unconditionally blocks the action. -/
+theorem custom_deny_rule_enforced (pol : Policy) (r : CustomRule)
+    (s : GuardState) (a : AgentAction)
+    (hmem : r ∈ pol.customRules)
+    (heff : r.effect = .deny)
+    (hmatch : matchesRule r.condition s a = true) :
+    (step pol s a).isAllow = false := by
+  unfold step
+  cases baseStep pol s a with
+  | deny _ => rfl
+  | allow baseNext =>
+    exact evalCustomRules_deny_enforced pol.customRules r s baseNext a hmem heff hmatch
+
+theorem evalCustomRules_approval_enforced
+    (rules : List CustomRule) (r : CustomRule)
+    (origState curNext finalState : GuardState) (a : AgentAction)
+    (hmem : r ∈ rules)
+    (heff : r.effect = .requireApproval)
+    (hmatch : matchesRule r.condition origState a = true)
+    (hallow : evalCustomRules rules origState a curNext = .allow finalState) :
+    customApprovalTag r.id ∈ curNext.approvals := by
+  induction rules generalizing curNext with
+  | nil => cases hmem
+  | cons q rest ih =>
+    unfold evalCustomRules at hallow
+    cases hmem with
+    | head =>
+      simp only [hmatch, ↓reduceIte, heff] at hallow
+      split at hallow
+      · cases hallow
+      · rename_i hnot
+        have hcont : curNext.approvals.contains (customApprovalTag r.id) = true := by
+          cases hc : curNext.approvals.contains (customApprovalTag r.id)
+          · simp_all
+          · rfl
+        exact List.contains_iff_mem.mp hcont
+    | tail _ htail =>
+      split at hallow
+      · cases hq : q.effect with
+        | deny =>
+          rw [hq] at hallow
+          cases hallow
+        | requireApproval =>
+          rw [hq] at hallow
+          dsimp at hallow
+          split at hallow
+          · cases hallow
+          · exact mem_consumeOne_imp_mem _ _ _ (ih _ htail hallow)
+      · exact ih curNext htail hallow
+
+/-! ## Core `baseStep` Proofs + Automatic Lifting to Combined `step` -/
+
+theorem base_unknown_always_denied (pol : Policy) (s : GuardState) (name : String) :
+    (baseStep pol s (.unknown name)).isAllow = false := by
+  unfold baseStep
   split <;> rfl
+
+/-- Theorem 1 (Fail-Closed): Unknown / unparsed tools are ALWAYS denied under combined `step`. -/
+theorem unknown_always_denied (pol : Policy) (s : GuardState) (name : String) :
+    (step pol s (.unknown name)).isAllow = false :=
+  custom_rules_never_weaken_official pol s (.unknown name) (base_unknown_always_denied pol s name)
 
 /-- Theorem 2 (Read Sandbox): Any allowed filesystem read is strictly inside workspace. -/
 theorem fsRead_always_in_workspace (pol : Policy) (s s' : GuardState) (path : CanonPath)
     (h : step pol s (.fsRead path) = .allow s') :
     isInsideWorkspace pol.workspaceRoot path = true := by
-  unfold step at h
-  split at h
-  · cases h
-  · dsimp at h
-    split at h
-    · cases h
-    · cases hws : isInsideWorkspace pol.workspaceRoot path
-      · simp_all
-      · rfl
+  obtain ⟨sBase, hb, _⟩ := step_allow_implies_baseStep pol s s' (.fsRead path) h
+  unfold baseStep at hb
+  split at hb
+  · cases hb
+  · dsimp at hb
+    split at hb
+    · cases hb
+    · cases hws : isInsideWorkspace pol.workspaceRoot path <;> simp_all
 
 /-- Theorem 3 (Write Sandbox + Secret & AGENTS.md Protected Path Immutability):
     Any allowed filesystem write is strictly inside workspace, never targets a secret path,
@@ -49,66 +202,67 @@ theorem fsWrite_always_safe (pol : Policy) (s s' : GuardState) (path : CanonPath
     isInsideWorkspace pol.workspaceRoot path = true ∧
     isSecretPath pol path = false ∧
     isProtectedPath pol path = false := by
-  unfold step at h
-  split at h
-  · cases h
-  · dsimp at h
-    split at h
-    · cases h
-    · split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · cases h
+  obtain ⟨sBase, hb, _⟩ := step_allow_implies_baseStep pol s s' (.fsWrite path) h
+  unfold baseStep at hb
+  split at hb
+  · cases hb
+  · dsimp at hb
+    split at hb
+    · cases hb
+    · split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · cases hb
           · refine ⟨?_, ?_, ?_⟩
             · cases hws : isInsideWorkspace pol.workspaceRoot path <;> simp_all
             · cases hsec : isSecretPath pol path <;> simp_all
             · cases hprot : isProtectedPath pol path <;> simp_all
 
 /-- Theorem 4 (Single-Step Read-Before-Write Gate):
-    When `requireReadBeforeWrite = true`, an allowed write requires `path` to already be in `s.readPaths`. -/
+    When `requireReadBeforeWrite = true`, an allowed write requires `path ∈ s.readPaths`. -/
 theorem fsWrite_requires_prior_read (pol : Policy) (s s' : GuardState) (path : CanonPath)
     (hreq : pol.requireReadBeforeWrite = true)
     (h : step pol s (.fsWrite path) = .allow s') :
     path ∈ s.readPaths := by
-  unfold step at h
-  split at h
-  · cases h
-  · dsimp at h
-    split at h
-    · cases h
-    · split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · cases h
-          · rename_i hnot
-            have hcont : s.readPaths.contains path = true := by
-              cases hc : s.readPaths.contains path
-              · simp_all
-              · rfl
+  obtain ⟨sBase, hb, _⟩ := step_allow_implies_baseStep pol s s' (.fsWrite path) h
+  unfold baseStep at hb
+  split at hb
+  · cases hb
+  · dsimp at hb
+    split at hb
+    · cases hb
+    · split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · cases hb
+          · have hcont : s.readPaths.contains path = true := by
+              cases hc : s.readPaths.contains path <;> simp_all
             exact List.contains_iff_mem.mp hcont
 
 /-- Theorem 5 (Write Invalidates Test Status):
-    Any file modification immediately invalidates `testsPassed`. -/
+    Any allowed file modification immediately invalidates `testsPassed`. -/
 theorem fsWrite_invalidates_tests (pol : Policy) (s s' : GuardState) (path : CanonPath)
     (h : step pol s (.fsWrite path) = .allow s') :
     s'.testsPassed = false := by
-  unfold step at h
-  split at h
-  · cases h
-  · dsimp at h
-    split at h
-    · cases h
-    · split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · cases h
-          · cases h; rfl
+  obtain ⟨sBase, hb, _, htests, _⟩ := step_allow_implies_baseStep pol s s' (.fsWrite path) h
+  rw [htests]
+  unfold baseStep at hb
+  split at hb
+  · cases hb
+  · dsimp at hb
+    split at hb
+    · cases hb
+    · split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · cases hb
+          · cases hb; rfl
 
 /-- Theorem 6 (Delete Gate + Protected Path Immutability):
     Any allowed file deletion is inside workspace, non-secret, non-protected,
@@ -119,18 +273,19 @@ theorem fsDelete_requires_approval (pol : Policy) (s s' : GuardState) (path : Ca
     isSecretPath pol path = false ∧
     isProtectedPath pol path = false ∧
     s.approvals.contains (deleteApprovalTag path) = true := by
-  unfold step at h
-  split at h
-  · cases h
-  · dsimp at h
-    split at h
-    · cases h
-    · split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · cases h
+  obtain ⟨sBase, hb, _⟩ := step_allow_implies_baseStep pol s s' (.fsDelete path) h
+  unfold baseStep at hb
+  split at hb
+  · cases hb
+  · dsimp at hb
+    split at hb
+    · cases hb
+    · split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · cases hb
           · refine ⟨?_, ?_, ?_, ?_⟩
             · cases h1 : isInsideWorkspace pol.workspaceRoot path <;> simp_all
             · cases h2 : isSecretPath pol path <;> simp_all
@@ -141,12 +296,13 @@ theorem fsDelete_requires_approval (pol : Policy) (s s' : GuardState) (path : Ca
 theorem gitRead_always_in_workspace (pol : Policy) (s s' : GuardState) (repo : CanonPath) (op : String)
     (h : step pol s (.gitRead repo op) = .allow s') :
     isInsideWorkspace pol.workspaceRoot repo = true := by
-  unfold step at h
-  split at h
-  · cases h
-  · dsimp at h
-    split at h
-    · cases h
+  obtain ⟨sBase, hb, _⟩ := step_allow_implies_baseStep pol s s' (.gitRead repo op) h
+  unfold baseStep at hb
+  split at hb
+  · cases hb
+  · dsimp at hb
+    split at hb
+    · cases hb
     · cases hws : isInsideWorkspace pol.workspaceRoot repo <;> simp_all
 
 /-- Theorem 8 (Protected Branch Test Gate):
@@ -157,17 +313,16 @@ theorem protected_push_requires_tests (pol : Policy) (s s' : GuardState)
     (hprot : isProtectedBranch pol branch = true)
     (h : step pol s (.gitPush repo branch force) = .allow s') :
     s.testsPassed = true := by
-  unfold step at h
-  split at h
-  · cases h
-  · dsimp at h
-    split at h
-    · cases h
-    · split at h
-      · cases h
-      · cases ht : s.testsPassed
-        · simp_all
-        · rfl
+  obtain ⟨sBase, hb, _⟩ := step_allow_implies_baseStep pol s s' (.gitPush repo branch force) h
+  unfold baseStep at hb
+  split at hb
+  · cases hb
+  · dsimp at hb
+    split at hb
+    · cases hb
+    · split at hb
+      · cases hb
+      · cases ht : s.testsPassed <;> simp_all
 
 /-- Theorem 9 (Force-Push Approval Gate):
     Force-pushing any branch requires explicit host approval. -/
@@ -175,16 +330,17 @@ theorem force_push_requires_approval (pol : Policy) (s s' : GuardState)
     (repo : CanonPath) (branch : String)
     (h : step pol s (.gitPush repo branch true) = .allow s') :
     s.approvals.contains (forcePushApprovalTag repo branch) = true := by
-  unfold step at h
-  split at h
-  · cases h
-  · dsimp at h
-    split at h
-    · cases h
-    · split at h
-      · cases h
-      · split at h
-        · cases h
+  obtain ⟨sBase, hb, _⟩ := step_allow_implies_baseStep pol s s' (.gitPush repo branch true) h
+  unfold baseStep at hb
+  split at hb
+  · cases hb
+  · dsimp at hb
+    split at hb
+    · cases hb
+    · split at hb
+      · cases hb
+      · split at hb
+        · cases hb
         · cases ha : s.approvals.contains (forcePushApprovalTag repo branch) <;> simp_all
 
 /-- Theorem 10 (Destructive SQL Gate):
@@ -192,24 +348,32 @@ theorem force_push_requires_approval (pol : Policy) (s s' : GuardState)
 theorem destructive_sql_requires_approval (pol : Policy) (s s' : GuardState) (table : String)
     (h : step pol s (.sqlQuery table true) = .allow s') :
     s.approvals.contains (sqlApprovalTag table) = true := by
-  unfold step at h
-  split at h
-  · cases h
-  · dsimp at h
-    split at h
-    · cases h
+  obtain ⟨sBase, hb, _⟩ := step_allow_implies_baseStep pol s s' (.sqlQuery table true) h
+  unfold baseStep at hb
+  split at hb
+  · cases hb
+  · dsimp at hb
+    split at hb
+    · cases hb
     · cases ha : s.approvals.contains (sqlApprovalTag table) <;> simp_all
+
+theorem base_tainted_blocks_all_http (pol : Policy) (s : GuardState)
+    (host method : String) (hasBody : Bool)
+    (htaint : s.secretTainted = true) :
+    (baseStep pol s (.httpRequest host method hasBody)).isAllow = false := by
+  unfold baseStep
+  split
+  · rfl
+  · rfl
 
 /-- Theorem 11 (Taint Non-Interference):
     Once a session is tainted by a secret read, ALL outbound HTTP requests are blocked. -/
 theorem tainted_blocks_all_http (pol : Policy) (s : GuardState)
     (host method : String) (hasBody : Bool)
     (htaint : s.secretTainted = true) :
-    (step pol s (.httpRequest host method hasBody)).isAllow = false := by
-  unfold step
-  split
-  · rfl
-  · rfl
+    (step pol s (.httpRequest host method hasBody)).isAllow = false :=
+  custom_rules_never_weaken_official pol s (.httpRequest host method hasBody)
+    (base_tainted_blocks_all_http pol s host method hasBody htaint)
 
 /-- Theorem 12 (HTTP Host Allowlist):
     Any allowed HTTP request targets a host in `policy.allowedHosts` while untainted. -/
@@ -217,14 +381,15 @@ theorem http_requires_allowed_host (pol : Policy) (s s' : GuardState)
     (host method : String) (hasBody : Bool)
     (h : step pol s (.httpRequest host method hasBody) = .allow s') :
     s.secretTainted = false ∧ isAllowedHost pol host = true := by
-  unfold step at h
-  split at h
-  · cases h
-  · dsimp at h
-    split at h
-    · cases h
-    · split at h
-      · cases h
+  obtain ⟨sBase, hb, _⟩ := step_allow_implies_baseStep pol s s' (.httpRequest host method hasBody) h
+  unfold baseStep at hb
+  split at hb
+  · cases hb
+  · dsimp at hb
+    split at hb
+    · cases hb
+    · split at hb
+      · cases hb
       · constructor
         · cases ht : s.secretTainted <;> simp_all
         · cases hh : isAllowedHost pol host <;> simp_all
@@ -235,57 +400,59 @@ theorem taint_monotone (pol : Policy) (s s' : GuardState) (a : AgentAction)
     (ht : s.secretTainted = true)
     (h : step pol s a = .allow s') :
     s'.secretTainted = true := by
-  unfold step at h
-  split at h
-  · cases h
+  obtain ⟨sBase, hb, htaint, _⟩ := step_allow_implies_baseStep pol s s' a h
+  rw [htaint]
+  unfold baseStep at hb
+  split at hb
+  · cases hb
   · cases a with
-    | unknown _ => cases h
+    | unknown _ => cases hb
     | fsRead path =>
-      dsimp at h; split at h
-      · cases h
-      · cases h; simp [ht]
+      dsimp at hb; split at hb
+      · cases hb
+      · cases hb; simp [ht]
     | fsWrite path =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · cases h
-          · split at h
-            · cases h
-            · cases h; exact ht
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · cases hb
+          · split at hb
+            · cases hb
+            · cases hb; exact ht
     | fsDelete path =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · cases h
-          · split at h
-            · cases h
-            · cases h; exact ht
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · cases hb
+          · split at hb
+            · cases hb
+            · cases hb; exact ht
     | gitRead repo op =>
-      dsimp at h; split at h
-      · cases h
-      · cases h; exact ht
+      dsimp at hb; split at hb
+      · cases hb
+      · cases hb; exact ht
     | gitPush repo branch force =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · split at h
-            · cases h
-            · cases h; exact ht
-          · cases h; exact ht
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · split at hb
+            · cases hb
+            · cases hb; exact ht
+          · cases hb; exact ht
     | httpRequest host method hasBody =>
-      cases h
+      cases hb
     | sqlQuery table destructive =>
-      dsimp at h; split at h
-      · split at h
-        · cases h
-        · cases h; exact ht
-      · cases h; exact ht
+      dsimp at hb; split at hb
+      · split at hb
+        · cases hb
+        · cases hb; exact ht
+      · cases hb; exact ht
 
 /-- Theorem 14 (Secret Read Taints Session):
     Reading any secret path unconditionally sets `secretTainted = true`. -/
@@ -293,12 +460,14 @@ theorem secret_read_sets_taint (pol : Policy) (s s' : GuardState) (path : CanonP
     (hsec : isSecretPath pol path = true)
     (h : step pol s (.fsRead path) = .allow s') :
     s'.secretTainted = true := by
-  unfold step at h
-  split at h
-  · cases h
-  · dsimp at h; split at h
-    · cases h
-    · cases h; simp [hsec]
+  obtain ⟨sBase, hb, htaint, _⟩ := step_allow_implies_baseStep pol s s' (.fsRead path) h
+  rw [htaint]
+  unfold baseStep at hb
+  split at hb
+  · cases hb
+  · dsimp at hb; split at hb
+    · cases hb
+    · cases hb; simp [hsec]
 
 /-- Theorem 15 (Read History Integrity):
     The ONLY way a new path enters `readPaths` is via an allowed `fsRead` of that exact path. -/
@@ -307,125 +476,154 @@ theorem readPaths_only_grow_via_fsRead (pol : Policy) (s s' : GuardState)
     (h : step pol s a = .allow s')
     (hmem : target ∈ s'.readPaths) :
     target ∈ s.readPaths ∨ a = .fsRead target := by
-  unfold step at h
-  split at h
-  · cases h
+  obtain ⟨sBase, hb, _, _, hreads, _⟩ := step_allow_implies_baseStep pol s s' a h
+  rw [hreads] at hmem
+  unfold baseStep at hb
+  split at hb
+  · cases hb
   · cases a with
-    | unknown _ => cases h
+    | unknown _ => cases hb
     | fsRead path =>
-      dsimp at h; split at h
-      · cases h
-      · cases h
+      dsimp at hb; split at hb
+      · cases hb
+      · cases hb
         cases hmem with
         | head => exact Or.inr rfl
         | tail _ ht => exact Or.inl ht
     | fsWrite path =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · cases h
-          · split at h
-            · cases h
-            · cases h; exact Or.inl hmem
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · cases hb
+          · split at hb
+            · cases hb
+            · cases hb; exact Or.inl hmem
     | fsDelete path =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · cases h
-          · split at h
-            · cases h
-            · cases h; exact Or.inl hmem
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · cases hb
+          · split at hb
+            · cases hb
+            · cases hb; exact Or.inl hmem
     | gitRead repo op =>
-      dsimp at h; split at h
-      · cases h
-      · cases h; exact Or.inl hmem
+      dsimp at hb; split at hb
+      · cases hb
+      · cases hb; exact Or.inl hmem
     | gitPush repo branch force =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · split at h
-            · cases h
-            · cases h; exact Or.inl hmem
-          · cases h; exact Or.inl hmem
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · split at hb
+            · cases hb
+            · cases hb; exact Or.inl hmem
+          · cases hb; exact Or.inl hmem
     | httpRequest host method hasBody =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · cases h; exact Or.inl hmem
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · cases hb; exact Or.inl hmem
     | sqlQuery table destructive =>
-      dsimp at h; split at h
-      · split at h
-        · cases h
-        · cases h; exact Or.inl hmem
-      · cases h; exact Or.inl hmem
+      dsimp at hb; split at hb
+      · split at hb
+        · cases hb
+        · cases hb; exact Or.inl hmem
+      · cases hb; exact Or.inl hmem
+
+theorem base_agent_cannot_forge_approval (pol : Policy) (s sBase : GuardState) (a : AgentAction)
+    (hb : baseStep pol s a = .allow sBase) :
+    ∀ tag, tag ∈ sBase.approvals → tag ∈ s.approvals := by
+  unfold baseStep at hb
+  split at hb
+  · cases hb
+  · cases a with
+    | unknown _ => cases hb
+    | fsRead path =>
+      dsimp at hb; split at hb
+      · cases hb
+      · cases hb; intro _ ht; exact ht
+    | fsWrite path =>
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · cases hb
+          · split at hb
+            · cases hb
+            · cases hb; intro _ ht; exact ht
+    | fsDelete path =>
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · cases hb
+          · split at hb
+            · cases hb
+            · cases hb; intro tag ht; exact mem_consumeOne_imp_mem _ tag _ ht
+    | gitRead repo op =>
+      dsimp at hb; split at hb
+      · cases hb
+      · cases hb; intro _ ht; exact ht
+    | gitPush repo branch force =>
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · split at hb
+            · cases hb
+            · cases hb; intro tag ht; exact mem_consumeOne_imp_mem _ tag _ ht
+          · cases hb; intro _ ht; exact ht
+    | httpRequest host method hasBody =>
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · cases hb; intro _ ht; exact ht
+    | sqlQuery table destructive =>
+      dsimp at hb; split at hb
+      · split at hb
+        · cases hb
+        · cases hb; intro tag ht; exact mem_consumeOne_imp_mem _ tag _ ht
+      · cases hb; intro _ ht; exact ht
 
 /-- Theorem 16 (No Forged Approvals):
     Agent actions can only preserve or consume existing approval tokens; they can NEVER mint new ones. -/
 theorem agent_cannot_forge_approval (pol : Policy) (s s' : GuardState) (a : AgentAction)
     (h : step pol s a = .allow s') :
     ∀ tag, tag ∈ s'.approvals → tag ∈ s.approvals := by
-  unfold step at h
-  split at h
-  · cases h
-  · cases a with
-    | unknown _ => cases h
-    | fsRead path =>
-      dsimp at h; split at h
-      · cases h
-      · cases h; intro _ ht; exact ht
-    | fsWrite path =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · cases h
-          · split at h
-            · cases h
-            · cases h; intro _ ht; exact ht
-    | fsDelete path =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · cases h
-          · split at h
-            · cases h
-            · cases h; intro tag ht; exact mem_consumeOne_imp_mem _ tag _ ht
-    | gitRead repo op =>
-      dsimp at h; split at h
-      · cases h
-      · cases h; intro _ ht; exact ht
-    | gitPush repo branch force =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · split at h
-            · cases h
-            · cases h; intro tag ht; exact mem_consumeOne_imp_mem _ tag _ ht
-          · cases h; intro _ ht; exact ht
-    | httpRequest host method hasBody =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · cases h; intro _ ht; exact ht
-    | sqlQuery table destructive =>
-      dsimp at h; split at h
-      · split at h
-        · cases h
-        · cases h; intro tag ht; exact mem_consumeOne_imp_mem _ tag _ ht
-      · cases h; intro _ ht; exact ht
+  obtain ⟨sBase, hb, _, _, _, _, hsub⟩ := step_allow_implies_baseStep pol s s' a h
+  intro tag ht
+  exact base_agent_cannot_forge_approval pol s sBase a hb tag (hsub tag ht)
+
+/-- Meta-Theorem M4 (Custom Approval Completeness):
+    Any matching user `requireApproval` rule in `pol.customRules` cannot be bypassed:
+    allowing the action requires `rule:<id>` to already exist in `s.approvals`. -/
+theorem custom_approval_rule_enforced (pol : Policy) (r : CustomRule)
+    (s s' : GuardState) (a : AgentAction)
+    (hmem : r ∈ pol.customRules)
+    (heff : r.effect = .requireApproval)
+    (hmatch : matchesRule r.condition s a = true)
+    (hallow : step pol s a = .allow s') :
+    customApprovalTag r.id ∈ s.approvals := by
+  unfold step at hallow
+  cases hb : baseStep pol s a with
+  | deny v =>
+    rw [hb] at hallow
+    cases hallow
+  | allow sBase =>
+    rw [hb] at hallow
+    have hInBase := evalCustomRules_approval_enforced pol.customRules r s sBase s' a hmem heff hmatch hallow
+    exact base_agent_cannot_forge_approval pol s sBase a hb _ hInBase
 
 /-- Theorem 17 (No Forged Test Pass):
     Once `testsPassed = false`, NO agent action can ever set it back to `true`. -/
@@ -433,131 +631,175 @@ theorem agent_cannot_forge_test_pass (pol : Policy) (s s' : GuardState) (a : Age
     (hfalse : s.testsPassed = false)
     (h : step pol s a = .allow s') :
     s'.testsPassed = false := by
-  unfold step at h
-  split at h
-  · cases h
+  obtain ⟨sBase, hb, _, htests, _⟩ := step_allow_implies_baseStep pol s s' a h
+  rw [htests]
+  unfold baseStep at hb
+  split at hb
+  · cases hb
   · cases a with
-    | unknown _ => cases h
+    | unknown _ => cases hb
     | fsRead path =>
-      dsimp at h; split at h
-      · cases h
-      · cases h; exact hfalse
+      dsimp at hb; split at hb
+      · cases hb
+      · cases hb; exact hfalse
     | fsWrite path =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · cases h
-          · split at h
-            · cases h
-            · cases h; rfl
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · cases hb
+          · split at hb
+            · cases hb
+            · cases hb; rfl
     | fsDelete path =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · cases h
-          · split at h
-            · cases h
-            · cases h; rfl
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · cases hb
+          · split at hb
+            · cases hb
+            · cases hb; rfl
     | gitRead repo op =>
-      dsimp at h; split at h
-      · cases h
-      · cases h; exact hfalse
+      dsimp at hb; split at hb
+      · cases hb
+      · cases hb; exact hfalse
     | gitPush repo branch force =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · split at h
-            · cases h
-            · cases h; exact hfalse
-          · cases h; exact hfalse
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · split at hb
+            · cases hb
+            · cases hb; exact hfalse
+          · cases hb; exact hfalse
     | httpRequest host method hasBody =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · cases h; exact hfalse
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · cases hb; exact hfalse
     | sqlQuery table destructive =>
-      dsimp at h; split at h
-      · split at h
-        · cases h
-        · cases h; exact hfalse
-      · cases h; exact hfalse
+      dsimp at hb; split at hb
+      · split at hb
+        · cases hb
+        · cases hb; exact hfalse
+      · cases hb; exact hfalse
 
 /-- Theorem 18 (Single-Step Budget Preservation):
     Any allowed step stays within `pol.maxSteps`. -/
 theorem step_preserves_budget (pol : Policy) (s s' : GuardState) (a : AgentAction)
     (h : step pol s a = .allow s') :
     s'.stepCount ≤ pol.maxSteps := by
-  unfold step at h
-  split at h
-  · cases h
+  obtain ⟨sBase, hb, _, _, _, hsteps, _⟩ := step_allow_implies_baseStep pol s s' a h
+  rw [hsteps]
+  unfold baseStep at hb
+  split at hb
+  · cases hb
   · rename_i hlt
     have hlt' : s.stepCount < pol.maxSteps := by omega
     cases a with
-    | unknown _ => cases h
+    | unknown _ => cases hb
     | fsRead path =>
-      dsimp at h; split at h
-      · cases h
-      · cases h; dsimp; omega
+      dsimp at hb; split at hb
+      · cases hb
+      · cases hb; dsimp; omega
     | fsWrite path =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · cases h
-          · split at h
-            · cases h
-            · cases h; dsimp; omega
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · cases hb
+          · split at hb
+            · cases hb
+            · cases hb; dsimp; omega
     | fsDelete path =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · cases h
-          · split at h
-            · cases h
-            · cases h; dsimp; omega
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · cases hb
+          · split at hb
+            · cases hb
+            · cases hb; dsimp; omega
     | gitRead repo op =>
-      dsimp at h; split at h
-      · cases h
-      · cases h; dsimp; omega
+      dsimp at hb; split at hb
+      · cases hb
+      · cases hb; dsimp; omega
     | gitPush repo branch force =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · split at h
-          · split at h
-            · cases h
-            · cases h; dsimp; omega
-          · cases h; dsimp; omega
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · split at hb
+          · split at hb
+            · cases hb
+            · cases hb; dsimp; omega
+          · cases hb; dsimp; omega
     | httpRequest host method hasBody =>
-      dsimp at h; split at h
-      · cases h
-      · split at h
-        · cases h
-        · cases h; dsimp; omega
+      dsimp at hb; split at hb
+      · cases hb
+      · split at hb
+        · cases hb
+        · cases hb; dsimp; omega
     | sqlQuery table destructive =>
-      dsimp at h; split at h
-      · split at h
-        · cases h
-        · cases h; dsimp; omega
-      · cases h; dsimp; omega
+      dsimp at hb; split at hb
+      · split at hb
+        · cases hb
+        · cases hb; dsimp; omega
+      · cases hb; dsimp; omega
 
 /-!
-## Multi-Step Inductive Execution Trace Theorems
+## Layer-1 Official Verified Preset Theorems
+-/
 
-`ValidTrace pol s₀ trace sₙ` models ANY finite sequence of agent tool calls
-that were permitted by `step`. These theorems guarantee temporal safety across
-arbitrary multi-step prompt-injection / tool-chaining attacks.
+/-- Preset Theorem P1: Official `coding/strict` always enforces read-before-write & test-before-push. -/
+theorem preset_coding_strict_properties (root : CanonPath) (pol : Policy)
+    (h : presetPolicy root "coding/strict" = .ok pol) :
+    pol.requireReadBeforeWrite = true ∧ pol.requireTestsBeforePush = true := by
+  unfold presetPolicy at h
+  cases h
+  exact ⟨rfl, rfl⟩
+
+/-- Preset Theorem P2: Official `db/readonly` mathematically denies ALL destructive SQL
+    (not even a host approval token can permit destructive SQL under `db/readonly`). -/
+theorem preset_db_readonly_blocks_all_destructive_sql (root : CanonPath) (pol : Policy)
+    (s : GuardState) (table : String)
+    (h : presetPolicy root "db/readonly" = .ok pol) :
+    (step pol s (.sqlQuery table true)).isAllow = false := by
+  unfold presetPolicy at h
+  cases h
+  apply custom_deny_rule_enforced _ dbReadonlyRule s (.sqlQuery table true)
+  · exact List.mem_cons_self
+  · rfl
+  · rfl
+
+/-- Preset Theorem P3: Official `ops/high-assurance` enforces strict step budget cap of 30. -/
+theorem preset_ops_high_assurance_caps_steps (root : CanonPath) (pol : Policy)
+    (h : presetPolicy root "ops/high-assurance" = .ok pol) :
+    pol.maxSteps = 30 := by
+  unfold presetPolicy at h
+  cases h
+  rfl
+
+/-- Preset Theorem P4: Official `ops/high-assurance` requires explicit host approval for EVERY `fsWrite`. -/
+theorem preset_ops_high_assurance_requires_write_approval (root : CanonPath) (pol : Policy)
+    (s s' : GuardState) (path : CanonPath)
+    (h : presetPolicy root "ops/high-assurance" = .ok pol)
+    (hallow : step pol s (.fsWrite path) = .allow s') :
+    customApprovalTag opsApproveWriteRule.id ∈ s.approvals := by
+  unfold presetPolicy at h
+  cases h
+  exact custom_approval_rule_enforced _ opsApproveWriteRule s s' (.fsWrite path)
+    List.mem_cons_self rfl rfl hallow
+
+/-!
+## Multi-Step Inductive Execution Trace Theorems (Holds with ANY Custom Rules!)
 -/
 
 inductive ValidTrace (pol : Policy) : GuardState → List AgentAction → GuardState → Prop where
@@ -605,8 +847,8 @@ theorem trace_tainted_contains_no_http {pol : Policy} {s₀ sₙ : GuardState}
       exact ih (taint_monotone pol _ _ _ ht hstep) host method hasBody htail
 
 /-- Crown-Jewel Theorem A (Multi-Step Non-Interference / Anti-Exfiltration):
-    In ANY arbitrary allowed execution trace, if the agent EVER reads a secret path,
-    NO subsequent action anywhere later in the trace can EVER be an outbound HTTP request. -/
+    In ANY arbitrary allowed execution trace (even with arbitrary user custom rules),
+    if the agent EVER reads a secret path, NO subsequent action can EVER be an outbound HTTP request. -/
 theorem trace_no_exfiltration_after_secret_read
     (pol : Policy) (s₀ sₙ : GuardState)
     (pre post : List AgentAction) (secretPath : CanonPath)

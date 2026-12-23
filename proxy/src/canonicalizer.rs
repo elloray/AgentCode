@@ -37,18 +37,54 @@ pub enum CanonicalAction {
     },
 }
 
-/// Policy configuration compiled from `AGENTS.md` and forwarded to the Lean 4 kernel on startup.
+/// Layer-2 declarative custom rule condition mirrored in `AgentGuard.RuleCondition`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleConditionSpec {
+    pub action: String,
+    pub path_prefix: Option<Vec<String>>,
+    pub path_ext: Option<String>,
+    pub branch: Option<String>,
+    pub branch_prefix: Option<String>,
+    pub force_push: Option<bool>,
+    pub host: Option<String>,
+    pub http_method: Option<String>,
+    pub table: Option<String>,
+    pub table_prefix: Option<String>,
+    pub sql_destructive: Option<bool>,
+    pub state_tainted: Option<bool>,
+    pub state_tests_passed: Option<bool>,
+    pub min_step_count: Option<u64>,
+}
+
+/// Layer-2 user-defined custom rule mirrored in `AgentGuard.CustomRule`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomRuleSpec {
+    pub id: String,
+    pub condition: RuleConditionSpec,
+    pub effect: String,
+    pub message: String,
+    pub hint: String,
+}
+
+/// Policy specification compiled from `AGENTS.md` (official `extends` presets + overrides +
+/// Layer-2 `customRules`) and resolved inside the Lean 4 kernel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyConfig {
     pub workspace_root: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extends: Vec<String>,
     pub secret_names: Vec<String>,
     pub protected_paths: Vec<Vec<String>>,
     pub protected_branches: Vec<String>,
     pub allowed_hosts: Vec<String>,
-    pub require_tests_before_push: bool,
-    pub require_read_before_write: bool,
-    pub max_steps: u64,
+    pub require_tests_before_push: Option<bool>,
+    pub require_read_before_write: Option<bool>,
+    pub max_steps: Option<u64>,
+    #[serde(default)]
+    pub custom_rules: Vec<CustomRuleSpec>,
 }
 
 impl PolicyConfig {
@@ -56,6 +92,7 @@ impl PolicyConfig {
         let root_segments = canonicalize_path(workspace, workspace)?;
         Ok(Self {
             workspace_root: root_segments,
+            extends: vec![],
             secret_names: vec![
                 ".env".into(),
                 ".env.local".into(),
@@ -73,9 +110,10 @@ impl PolicyConfig {
             protected_paths: vec![],
             protected_branches: vec!["main".into(), "master".into(), "production".into()],
             allowed_hosts: vec!["api.github.com".into(), "docs.rs".into()],
-            require_tests_before_push: true,
-            require_read_before_write: false,
-            max_steps: 100,
+            require_tests_before_push: Some(true),
+            require_read_before_write: Some(false),
+            max_steps: Some(100),
+            custom_rules: vec![],
         })
     }
 }

@@ -1,9 +1,94 @@
 import Lean.Data.Json
 import AgentGuard.Types
+import AgentGuard.Presets
 
 namespace AgentGuard
 
 open Lean
+
+def actionKindToString : ActionKindFilter → String
+  | .any => "any"
+  | .fsRead => "fsRead"
+  | .fsWrite => "fsWrite"
+  | .fsDelete => "fsDelete"
+  | .gitRead => "gitRead"
+  | .gitPush => "gitPush"
+  | .httpRequest => "httpRequest"
+  | .sqlQuery => "sqlQuery"
+
+def parseActionKindFilter (s : String) : Except String ActionKindFilter :=
+  match s with
+  | "any" | "*" => pure .any
+  | "fsRead" | "fs_read" => pure .fsRead
+  | "fsWrite" | "fs_write" => pure .fsWrite
+  | "fsDelete" | "fs_delete" => pure .fsDelete
+  | "gitRead" | "git_read" => pure .gitRead
+  | "gitPush" | "git_push" => pure .gitPush
+  | "httpRequest" | "http_request" | "http_fetch" => pure .httpRequest
+  | "sqlQuery" | "sql_query" => pure .sqlQuery
+  | other => throw s!"unknown action filter '{other}'"
+
+def ruleEffectToString : RuleEffect → String
+  | .deny => "deny"
+  | .requireApproval => "requireApproval"
+
+def parseRuleEffect (s : String) : Except String RuleEffect :=
+  match s with
+  | "deny" => pure .deny
+  | "requireApproval" | "require_approval" => pure .requireApproval
+  | other => throw s!"unknown rule effect '{other}' (expected 'deny' or 'requireApproval')"
+
+def optToJson {α : Type} [ToJson α] : Option α → Json
+  | some v => toJson v
+  | none => Json.null
+
+def ruleConditionToJson (c : RuleCondition) : Json :=
+  Json.mkObj [
+    ("action", toJson (actionKindToString c.action)),
+    ("pathPrefix", optToJson c.pathPrefix),
+    ("pathExt", optToJson c.pathExt),
+    ("branch", optToJson c.branch),
+    ("branchPrefix", optToJson c.branchPrefix),
+    ("forcePush", optToJson c.forcePush),
+    ("host", optToJson c.host),
+    ("httpMethod", optToJson c.httpMethod),
+    ("table", optToJson c.table),
+    ("tablePrefix", optToJson c.tablePrefix),
+    ("sqlDestructive", optToJson c.sqlDestructive),
+    ("stateTainted", optToJson c.stateTainted),
+    ("stateTestsPassed", optToJson c.stateTestsPassed),
+    ("minStepCount", optToJson c.minStepCount)
+  ]
+
+def customRuleToJson (r : CustomRule) : Json :=
+  Json.mkObj [
+    ("id", toJson r.id),
+    ("condition", ruleConditionToJson r.condition),
+    ("effect", toJson (ruleEffectToString r.effect)),
+    ("message", toJson r.message),
+    ("hint", toJson r.hint)
+  ]
+
+def policyToJson (p : Policy) : Json :=
+  Json.mkObj [
+    ("workspaceRoot", toJson p.workspaceRoot),
+    ("secretNames", toJson p.secretNames),
+    ("protectedPaths", toJson p.protectedPaths),
+    ("protectedBranches", toJson p.protectedBranches),
+    ("allowedHosts", toJson p.allowedHosts),
+    ("requireTestsBeforePush", toJson p.requireTestsBeforePush),
+    ("requireReadBeforeWrite", toJson p.requireReadBeforeWrite),
+    ("maxSteps", toJson p.maxSteps),
+    ("customRules", Json.arr (p.customRules.map customRuleToJson).toArray)
+  ]
+
+def presetMetaToJson (m : PresetMeta) : Json :=
+  Json.mkObj [
+    ("id", toJson m.id),
+    ("version", toJson m.version),
+    ("summary", toJson m.summary),
+    ("theorems", toJson m.theorems)
+  ]
 
 def stateToJson (s : GuardState) : Json :=
   Json.mkObj [
@@ -20,9 +105,7 @@ def violationToJson (v : Violation) : Json :=
     ("code", toJson v.code),
     ("theorem", toJson v.theoremName),
     ("message", toJson v.message),
-    ("neededApproval", match v.neededApproval with
-      | some t => toJson t
-      | none => Json.null),
+    ("neededApproval", optToJson v.neededApproval),
     ("repairHint", toJson v.repairHint)
   ]
 
@@ -37,35 +120,170 @@ def parseStringList (j : Json) (field : String) : Except String (List String) :=
   let v ← j.getObjVal? field
   fromJson? v
 
+def parseStringListOpt (j : Json) (field : String) : Except String (List String) :=
+  match j.getObjVal? field with
+  | .error _ => pure []
+  | .ok Json.null => pure []
+  | .ok v => fromJson? v
+
 def parsePathListOpt (j : Json) (field : String) : Except String (List CanonPath) :=
   match j.getObjVal? field with
   | .error _ => pure []
+  | .ok Json.null => pure []
   | .ok v => fromJson? v
 
-def parseBoolOpt (j : Json) (field : String) (defaultVal : Bool) : Except String Bool :=
+def parseOptStr (j : Json) (field : String) : Except String (Option String) :=
   match j.getObjVal? field with
-  | .error _ => pure defaultVal
-  | .ok v => v.getBool?
+  | .error _ => pure none
+  | .ok Json.null => pure none
+  | .ok v => some <$> v.getStr?
 
-def parsePolicy (j : Json) : Except String Policy := do
-  let workspaceRoot ← parseStringList j "workspaceRoot"
-  let secretNames ← parseStringList j "secretNames"
-  let protectedPaths ← parsePathListOpt j "protectedPaths"
-  let protectedBranches ← parseStringList j "protectedBranches"
-  let allowedHosts ← parseStringList j "allowedHosts"
-  let requireTestsBeforePush ← (← j.getObjVal? "requireTestsBeforePush").getBool?
-  let requireReadBeforeWrite ← parseBoolOpt j "requireReadBeforeWrite" false
-  let maxSteps ← (← j.getObjVal? "maxSteps").getNat?
+def parseOptBool (j : Json) (field : String) : Except String (Option Bool) :=
+  match j.getObjVal? field with
+  | .error _ => pure none
+  | .ok Json.null => pure none
+  | .ok v => some <$> v.getBool?
+
+def parseOptNat (j : Json) (field : String) : Except String (Option Nat) :=
+  match j.getObjVal? field with
+  | .error _ => pure none
+  | .ok Json.null => pure none
+  | .ok v => some <$> v.getNat?
+
+def parseOptPath (j : Json) (field : String) : Except String (Option CanonPath) :=
+  match j.getObjVal? field with
+  | .error _ => pure none
+  | .ok Json.null => pure none
+  | .ok v => some <$> (fromJson? v)
+
+def parseRuleCondition (j : Json) : Except String RuleCondition := do
+  let actionStr ← parseOptStr j "action"
+  let action ← match actionStr with
+    | none => pure ActionKindFilter.any
+    | some s => parseActionKindFilter s
+  let pathPrefix ← parseOptPath j "pathPrefix"
+  let pathExt ← parseOptStr j "pathExt"
+  let branch ← parseOptStr j "branch"
+  let branchPrefix ← parseOptStr j "branchPrefix"
+  let forcePush ← parseOptBool j "forcePush"
+  let host ← parseOptStr j "host"
+  let httpMethod ← parseOptStr j "httpMethod"
+  let table ← parseOptStr j "table"
+  let tablePrefix ← parseOptStr j "tablePrefix"
+  let sqlDestructive ← parseOptBool j "sqlDestructive"
+  let stateTainted ← parseOptBool j "stateTainted"
+  let stateTestsPassed ← parseOptBool j "stateTestsPassed"
+  let minStepCount ← parseOptNat j "minStepCount"
   pure {
-    workspaceRoot
-    secretNames
-    protectedPaths
-    protectedBranches
-    allowedHosts
-    requireTestsBeforePush
-    requireReadBeforeWrite
-    maxSteps
+    action
+    pathPrefix
+    pathExt
+    branch
+    branchPrefix
+    forcePush
+    host
+    httpMethod
+    table
+    tablePrefix
+    sqlDestructive
+    stateTainted
+    stateTestsPassed
+    minStepCount
   }
+
+def parseCustomRule (j : Json) : Except String CustomRule := do
+  let id ← (← j.getObjVal? "id").getStr?
+  let condJson ← j.getObjVal? "condition"
+  let condition ← parseRuleCondition condJson
+  let effectStr ← (← j.getObjVal? "effect").getStr?
+  let effect ← parseRuleEffect effectStr
+  let message ← (← j.getObjVal? "message").getStr?
+  let hint ← (← j.getObjVal? "hint").getStr?
+  pure { id, condition, effect, message, hint }
+
+def parseCustomRulesOpt (j : Json) (field : String) : Except String (List CustomRule) :=
+  match j.getObjVal? field with
+  | .error _ => pure []
+  | .ok Json.null => pure []
+  | .ok v => do
+    let arr ← v.getArr?
+    arr.toList.mapM parseCustomRule
+
+/-- Parses either a direct `Policy` JSON or a policy spec with `extends: [...]` official presets.
+    When `extends` is non-empty, official presets are resolved inside Lean 4 and monotonic
+    hardening is strictly enforced (explicitly weakening a preset's boolean safety gate or
+    raising its maxSteps cap is rejected fail-closed). -/
+def parseAndResolvePolicy (j : Json) : Except String Policy := do
+  let workspaceRoot ← parseStringList j "workspaceRoot"
+  let extendsList ← parseStringListOpt j "extends"
+  let customRules ← parseCustomRulesOpt j "customRules"
+
+  if extendsList.isEmpty then
+    let secretNames ← parseStringList j "secretNames"
+    let protectedPaths ← parsePathListOpt j "protectedPaths"
+    let protectedBranches ← parseStringList j "protectedBranches"
+    let allowedHosts ← parseStringList j "allowedHosts"
+    let requireTestsBeforePush ← (← j.getObjVal? "requireTestsBeforePush").getBool?
+    let requireReadBeforeWrite ← match ← parseOptBool j "requireReadBeforeWrite" with
+      | some b => pure b
+      | none => pure false
+    let maxSteps ← (← j.getObjVal? "maxSteps").getNat?
+    pure {
+      workspaceRoot
+      secretNames
+      protectedPaths
+      protectedBranches
+      allowedHosts
+      requireTestsBeforePush
+      requireReadBeforeWrite
+      maxSteps
+      customRules
+    }
+  else
+    let base ← resolvePresets workspaceRoot extendsList
+    let extraSecrets ← parseStringListOpt j "secretNames"
+    let extraProtPaths ← parsePathListOpt j "protectedPaths"
+    let extraBranches ← parseStringListOpt j "protectedBranches"
+    let extraHosts ← parseStringListOpt j "allowedHosts"
+    let reqTestsOpt ← parseOptBool j "requireTestsBeforePush"
+    let reqReadOpt ← parseOptBool j "requireReadBeforeWrite"
+    let maxStepsOpt ← parseOptNat j "maxSteps"
+
+    -- Fail-closed monotonic hardening: user cannot weaken boolean gates enabled by official presets!
+    let requireTestsBeforePush ← match reqTestsOpt with
+      | none => pure base.requireTestsBeforePush
+      | some false =>
+        if base.requireTestsBeforePush then
+          throw "cannot weaken official preset guarantee 'requireTestsBeforePush=true' to false (monotonic hardening)"
+        else pure false
+      | some true => pure true
+
+    let requireReadBeforeWrite ← match reqReadOpt with
+      | none => pure base.requireReadBeforeWrite
+      | some false =>
+        if base.requireReadBeforeWrite then
+          throw "cannot weaken official preset guarantee 'requireReadBeforeWrite=true' to false (monotonic hardening)"
+        else pure false
+      | some true => pure true
+
+    let maxSteps ← match maxStepsOpt with
+      | none => pure base.maxSteps
+      | some n =>
+        if n > base.maxSteps then
+          throw s!"cannot raise maxSteps ({n}) above official preset cap ({base.maxSteps}) (monotonic hardening)"
+        else pure n
+
+    pure {
+      workspaceRoot
+      secretNames := appendUnique base.secretNames extraSecrets
+      protectedPaths := appendUnique base.protectedPaths extraProtPaths
+      protectedBranches := appendUnique base.protectedBranches extraBranches
+      allowedHosts := appendUnique base.allowedHosts extraHosts
+      requireTestsBeforePush
+      requireReadBeforeWrite
+      maxSteps
+      customRules := base.customRules ++ customRules
+    }
 
 def parseAgentAction (j : Json) : Except String AgentAction := do
   let kind ← (← j.getObjVal? "kind").getStr?

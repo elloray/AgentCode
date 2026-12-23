@@ -51,16 +51,23 @@ pub struct KernelClient {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    resolved_policy: Option<Value>,
 }
 
 impl KernelClient {
-    pub fn spawn(kernel_bin: &Path, policy: &PolicyConfig) -> Result<Self, String> {
+    /// Spawn the raw Lean 4 kernel daemon without initializing a session policy yet.
+    pub fn spawn_raw(kernel_bin: &Path) -> Result<Self, String> {
         let mut child = Command::new(kernel_bin)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|e| format!("failed to spawn Lean 4 kernel '{}': {e}", kernel_bin.display()))?;
+            .map_err(|e| {
+                format!(
+                    "failed to spawn Lean 4 kernel '{}': {e}",
+                    kernel_bin.display()
+                )
+            })?;
 
         let stdin = child
             .stdin
@@ -71,21 +78,59 @@ impl KernelClient {
             .take()
             .ok_or_else(|| "kernel stdout unavailable".to_string())?;
 
-        let mut client = Self {
+        Ok(Self {
             child,
             stdin,
             stdout: BufReader::new(stdout),
-        };
+            resolved_policy: None,
+        })
+    }
 
+    pub fn spawn(
+        kernel_bin: &Path,
+        policy: &PolicyConfig,
+        plugins: &[String],
+    ) -> Result<Self, String> {
+        let mut client = Self::spawn_raw(kernel_bin)?;
         let init_req = json!({
             "cmd": "init",
             "policy": policy,
+            "plugins": plugins,
         });
         let resp = client.send_raw(&init_req)?;
         if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             return Err(format!("Lean 4 kernel init failed: {resp}"));
         }
+        client.resolved_policy = resp.get("policy").cloned();
         Ok(client)
+    }
+
+    pub fn resolved_policy(&self) -> Option<&Value> {
+        self.resolved_policy.as_ref()
+    }
+
+    pub fn list_presets(&mut self) -> Result<Value, String> {
+        self.send_raw(&json!({ "cmd": "listPresets" }))
+    }
+
+    pub fn compile_policy(
+        &mut self,
+        policy: &PolicyConfig,
+    ) -> Result<(bool, Option<Value>, Vec<PolicyAuditFinding>, Option<String>), String> {
+        let resp = self.send_raw(&json!({
+            "cmd": "compilePolicy",
+            "policy": policy,
+        }))?;
+        let ok = resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let err = resp
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let resolved = resp.get("policy").cloned();
+        let findings_val = resp.get("findings").cloned().unwrap_or_else(|| json!([]));
+        let findings: Vec<PolicyAuditFinding> = serde_json::from_value(findings_val)
+            .map_err(|e| format!("failed to decode compilePolicy findings: {e}"))?;
+        Ok((ok, resolved, findings, err))
     }
 
     pub fn evaluate(&mut self, action: &CanonicalAction) -> Result<EvalResponse, String> {
@@ -121,16 +166,6 @@ impl KernelClient {
 
     pub fn status(&mut self) -> Result<Value, String> {
         self.send_raw(&json!({ "cmd": "status" }))
-    }
-
-    pub fn audit_policy(&mut self, policy: &PolicyConfig) -> Result<Vec<PolicyAuditFinding>, String> {
-        let resp = self.send_raw(&json!({
-            "cmd": "auditPolicy",
-            "policy": policy,
-        }))?;
-        let findings_val = resp.get("findings").cloned().unwrap_or_else(|| json!([]));
-        serde_json::from_value(findings_val)
-            .map_err(|e| format!("failed to decode auditPolicy findings: {e}"))
     }
 
     fn send_raw(&mut self, req: &Value) -> Result<Value, String> {
