@@ -40,7 +40,7 @@ fn usage() -> &'static str {
   Setup, Tool Discovery & Natural-Language Compiler:
     agents-lean init          [--workspace <DIR>] [--profile <coding|browser|work|minimal>] [--out <FILE>] [--append]
     agents-lean inspect-tools [--workspace <DIR>] [--url <HTTP(S)_URL>] [--header <K:V>] [-- <STDIO_MCP_CMD...>]
-    agents-lean wrap-mcp      [--workspace <DIR>] [--write] [--portable]
+    agents-lean wrap-mcp      [--workspace <DIR>] [--write] [--portable] [--user]
     agents-lean draft         [--workspace <DIR>] [--llm] [--provider <ollama|openai|gemini|anthropic>] [--model <M>] [--from-file <FILE>] [--out <FILE>] [--append] [\"<RULES_TEXT>\"]
     agents-lean check         [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
     agents-lean presets       [--kernel <BIN>]
@@ -351,6 +351,7 @@ struct CommonFlags {
     observe: bool,
     once: bool,
     portable: bool,
+    user_scope: bool,
     any_policy: bool,
     all_sessions: bool,
     force: bool,
@@ -399,6 +400,7 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
     let mut observe = false;
     let mut once = false;
     let mut portable = false;
+    let mut user_scope = false;
     let mut any_policy = false;
     let mut all_sessions = false;
     let mut force = false;
@@ -587,6 +589,7 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
             "--observe" => observe = true,
             "--once" => once = true,
             "--portable" => portable = true,
+            "--user" => user_scope = true,
             "--any-policy" => any_policy = true,
             "--all-sessions" => all_sessions = true,
             "--force" => force = true,
@@ -671,6 +674,7 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
         observe,
         once,
         portable,
+        user_scope,
         any_policy,
         all_sessions,
         force,
@@ -853,7 +857,7 @@ fn cmd_inspect_tools(args: &[String]) -> Result<(), String> {
         tools
     } else {
         let (sources, _fresh, errors) =
-            tool_discovery::inspect_all_workspace_mcp_configs(&flags.workspace);
+            tool_discovery::inspect_all_workspace_mcp_configs(&flags.workspace, true);
         if !sources.is_empty() {
             println!(
                 "=== agents.lean Auto-Scanned Workspace MCP Configs ({}) ===",
@@ -929,6 +933,7 @@ fn cmd_wrap_mcp(args: &[String]) -> Result<(), String> {
         &kernel_bin,
         flags.portable,
         flags.write,
+        flags.user_scope,
     )?;
     println!("=== agents.lean Workspace MCP Auto-Wrapper ===");
     println!("Workspace : {}", flags.workspace.display());
@@ -2308,6 +2313,39 @@ fn cmd_check_policy(args: &[String]) -> Result<(), String> {
 fn cmd_proxy(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let proto_spec = protocol::load_spec(&flags.workspace, flags.agents_md.as_deref())?;
+    let has_legacy =
+        protocol::workspace_has_legacy_guard_block(&flags.workspace, flags.agents_md.as_deref());
+    let pure_protocol = proto_spec.is_some() && !has_legacy;
+
+    if pure_protocol {
+        let eff_observe =
+            flags.observe || proto_spec.as_ref().map(|s| s.observe_mode).unwrap_or(false);
+        let proto_ctx = Some(mcp::ProtocolMcpContext {
+            workspace: flags.workspace.clone(),
+            kernel_bin,
+            agents_md: flags.agents_md.clone(),
+            session: flags.session.clone(),
+            observe: eff_observe,
+            pure_protocol_mode: true,
+            agent_id: flags.agent_id.clone(),
+            wait_approval_secs: flags.wait_approval_secs,
+            os_sandbox: flags.os_sandbox,
+        });
+        let eff_mode = if eff_observe { "observe" } else { "enforce" };
+        let src = proto_spec
+            .as_ref()
+            .map(|s| s.source.display().to_string())
+            .unwrap_or_default();
+        eprintln!(
+            "[agents.lean] Pure-protocol warm MCP proxy (mode={eff_mode} | zero legacy store) | policy={src}"
+        );
+        let mut gate = mcp::PureProtocolNoopGate {
+            observe: eff_observe,
+        };
+        return mcp::run_mcp_proxy_with_protocol(&mut gate, &flags.workspace, &flags.upstream, proto_ctx);
+    }
+
     let compiled = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())?;
     let plugins = merge_plugins(&compiled.plugins, &flags.plugins);
 
@@ -2326,7 +2364,7 @@ fn cmd_proxy(args: &[String]) -> Result<(), String> {
     if flags.standalone {
         let mut kernel = KernelClient::spawn(&kernel_bin, &compiled.policy, &plugins)?;
         eprintln!(
-            "[Agents.lean] Standalone MCP proxy | policy={} | extends={:?} | rules={} | plugins={:?}",
+            "[agents.lean] Standalone MCP proxy | policy={} | extends={:?} | rules={} | plugins={:?}",
             compiled.source_file,
             compiled.policy.extends,
             compiled.policy.custom_rules.len(),
@@ -2350,7 +2388,7 @@ fn cmd_proxy(args: &[String]) -> Result<(), String> {
             "enforce"
         };
         eprintln!(
-            "[Agents.lean] Zero-daemon bidirectional MCP proxy (mode={eff_mode} | flock={}) | policy={}",
+            "[agents.lean] Zero-daemon bidirectional MCP proxy (mode={eff_mode} | flock={}) | policy={}",
             fence.lock_path().display(),
             compiled.source_file
         );
@@ -2368,8 +2406,20 @@ fn cmd_proxy_http(args: &[String]) -> Result<(), String> {
         .upstream_url
         .ok_or("missing required '--upstream <http://...|https://...>' URL for proxy-http")?;
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
-    let compiled = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())?;
-    let plugins = merge_plugins(&compiled.plugins, &flags.plugins);
+    let proto_spec = protocol::load_spec(&flags.workspace, flags.agents_md.as_deref())?;
+    let has_legacy =
+        protocol::workspace_has_legacy_guard_block(&flags.workspace, flags.agents_md.as_deref());
+    let pure_protocol = proto_spec.is_some() && !has_legacy;
+
+    let (eff_observe, plugins) = if pure_protocol {
+        (
+            flags.observe || proto_spec.as_ref().map(|s| s.observe_mode).unwrap_or(false),
+            Vec::new(),
+        )
+    } else {
+        let compiled = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())?;
+        (flags.observe, merge_plugins(&compiled.plugins, &flags.plugins))
+    };
 
     let cfg = http_mcp::HttpMcpConfig {
         listen_addr,
@@ -2380,8 +2430,8 @@ fn cmd_proxy_http(args: &[String]) -> Result<(), String> {
             kernel_bin,
             agents_md: flags.agents_md.clone(),
             session: flags.session.clone(),
-            observe: flags.observe,
-            pure_protocol_mode: compiled.block_count == 0,
+            observe: eff_observe,
+            pure_protocol_mode: pure_protocol,
             agent_id: flags.agent_id.clone(),
             wait_approval_secs: flags.wait_approval_secs,
             os_sandbox: false,

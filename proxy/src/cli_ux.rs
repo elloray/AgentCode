@@ -1094,6 +1094,18 @@ pub fn run_doctor(
             "[WARN] 3b. Found {unwrapped_stdio} unwrapped stdio MCP server(s) in project config — run 'agents-lean wrap-mcp --write' to guard them automatically."
         );
     }
+    let user_unwrapped = crate::tool_discovery::discover_user_mcp_configs(workspace)
+        .into_iter()
+        .filter(|s| {
+            !s.already_wrapped
+                && matches!(s.transport, crate::tool_discovery::McpTransport::Stdio(_))
+        })
+        .count();
+    if user_unwrapped > 0 {
+        println!(
+            "[INFO] 3c. Found {user_unwrapped} unwrapped user-level stdio MCP server(s) (~/.claude.json / ~/.cursor / ~/.codex / ~/.gemini) — optionally wrap via 'agents-lean wrap-mcp --write --user'."
+        );
+    }
 
     // 4. Active IDE / CLI hooks
     let mut integrated = Vec::new();
@@ -1165,8 +1177,8 @@ pub fn print_syntax_cheatsheet() {
 1) ZERO-FRICTION START (Coding / Browser / WorkAgent)
    agents-lean init [--profile coding|browser|work|minimal]
                                              # Generates pure ```agent-protocol``` AGENTS.md
-   agents-lean inspect-tools                 # Auto-scans .mcp.json / .cursor/mcp.json / .codex/config.toml / .gemini/settings.json
-   agents-lean wrap-mcp --write              # Idempotently wraps project stdio MCP servers with `agents-lean proxy`
+   agents-lean inspect-tools                 # Auto-scans project + user MCP configs (~/.claude.json, ~/.cursor, ~/.codex, ~/.gemini)
+   agents-lean wrap-mcp --write [--user]     # Idempotently wraps stdio MCP servers (add --user for global configs)
    agents-lean draft "调用 deploy_k8s 前必须先调用 helm_diff，禁止调用 slack_*"
                                              # Offline NL -> ```agent-protocol``` + Lean 4 audit
    agents-lean draft --llm [--provider ollama|gemini|anthropic|openai] "<RULES>" --out AGENTS.md

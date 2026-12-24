@@ -250,8 +250,9 @@ fn simple_glob_match(pat: &str, text: &str) -> bool {
     }
 }
 
-/// Active stdio MCP tool inspector: spawns `<cmd...>`, executes `initialize` + `tools/list`,
-/// caches discovered tool schemas for the workspace, and returns them.
+/// Active stdio MCP tool inspector: spawns `<cmd...>`, executes `initialize` + `tools/list`
+/// with a bounded 8s timeout (so slow/broken MCP servers never hang), caches discovered tool schemas
+/// for the workspace, and returns them.
 pub fn inspect_stdio_mcp_tools(
     workspace: &Path,
     cmd: &[String],
@@ -270,7 +271,6 @@ pub fn inspect_stdio_mcp_tools(
 
     let mut stdin = child.stdin.take().ok_or("MCP stdin unavailable")?;
     let stdout = child.stdout.take().ok_or("MCP stdout unavailable")?;
-    let mut reader = BufReader::new(stdout);
 
     let init_req = json!({
         "jsonrpc": "2.0",
@@ -279,40 +279,56 @@ pub fn inspect_stdio_mcp_tools(
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "agents.lean", "version": "1.9.0"}
+            "clientInfo": {"name": "agents.lean", "version": "2.1.0"}
         }
     });
-    writeln!(stdin, "{init_req}").map_err(|e| e.to_string())?;
+    let _ = writeln!(stdin, "{init_req}");
     let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-    writeln!(stdin, "{notif}").map_err(|e| e.to_string())?;
+    let _ = writeln!(stdin, "{notif}");
     let list_req = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
-    writeln!(stdin, "{list_req}").map_err(|e| e.to_string())?;
-    stdin.flush().map_err(|e| e.to_string())?;
+    let _ = writeln!(stdin, "{list_req}");
+    let _ = stdin.flush();
     drop(stdin);
 
-    let mut tools_arr: Vec<Value> = Vec::new();
-    let mut line = String::new();
-    for _ in 0..64 {
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        if let Ok(msg) = serde_json::from_str::<Value>(line.trim()) {
-            if msg.get("id") == Some(&json!(2)) {
-                if let Some(arr) = msg
-                    .get("result")
-                    .and_then(|r| r.get("tools"))
-                    .and_then(|t| t.as_array())
-                {
-                    tools_arr = arr.clone();
-                    break;
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<Value>, String>>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut tools_arr: Vec<Value> = Vec::new();
+        let mut line = String::new();
+        for _ in 0..64 {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if let Ok(msg) = serde_json::from_str::<Value>(line.trim()) {
+                        if msg.get("id") == Some(&json!(2)) {
+                            if let Some(arr) = msg
+                                .get("result")
+                                .and_then(|r| r.get("tools"))
+                                .and_then(|t| t.as_array())
+                            {
+                                tools_arr = arr.clone();
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string()));
+                    return;
                 }
             }
         }
-    }
+        let _ = tx.send(Ok(tools_arr));
+    });
+
+    let tools_res = match rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(r) => r,
+        Err(_) => Err(format!("timed out after 8s waiting for MCP tools/list from '{}'", cmd[0])),
+    };
     let _ = child.kill();
     let _ = child.wait();
+    let tools_arr = tools_res?;
 
     let source = format!("stdio:{}", cmd.join(" "));
     let discovered = parse_mcp_tools_array(&tools_arr, &source);
@@ -468,6 +484,27 @@ pub struct ConfiguredMcpServer {
     pub server_name: String,
     pub transport: McpTransport,
     pub already_wrapped: bool,
+    pub is_user_scope: bool,
+}
+
+/// Resolves the user home directory for user-level MCP discovery/wrapping.
+/// Honors `AGENT_GUARD_NO_USER_MCP=1` (disables user-scope scanning) and
+/// `AGENT_GUARD_USER_HOME` (test/sandbox override) before falling back to `$HOME`.
+pub fn user_home_dir() -> Option<PathBuf> {
+    if let Ok(flag) = std::env::var("AGENT_GUARD_NO_USER_MCP") {
+        let low = flag.trim().to_ascii_lowercase();
+        if low == "1" || low == "true" {
+            return None;
+        }
+    }
+    if let Ok(ov) = std::env::var("AGENT_GUARD_USER_HOME") {
+        let t = ov.trim();
+        if t.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(t));
+    }
+    std::env::var_os("HOME").map(PathBuf::from)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -484,6 +521,9 @@ fn is_guard_proxy_binary(cmd: &str) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or(cmd);
     matches!(base, "agent-guard-proxy" | "agents-lean")
+        || base.starts_with("agent-guard-proxy-")
+        || base.starts_with("agent_guard_proxy-")
+        || base.starts_with("agents-lean-")
 }
 
 /// Detects whether `(command, args)` is already wrapped by `agents-lean proxy ... -- <inner>`,
@@ -504,16 +544,11 @@ fn unwrap_stdio_command(command: &str, args: &[String]) -> (bool, Vec<String>) {
     (false, full)
 }
 
-fn scan_json_mcp_servers(path: &Path) -> Vec<ConfiguredMcpServer> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(root) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    let Some(servers) = root.get("mcpServers").and_then(|v| v.as_object()) else {
-        return Vec::new();
-    };
+fn scan_json_mcp_map(
+    path: &Path,
+    servers: &serde_json::Map<String, Value>,
+    is_user_scope: bool,
+) -> Vec<ConfiguredMcpServer> {
     let mut out = Vec::new();
     for (name, cfg) in servers {
         let Some(obj) = cfg.as_object() else {
@@ -539,6 +574,7 @@ fn scan_json_mcp_servers(path: &Path) -> Vec<ConfiguredMcpServer> {
                     server_name: name.clone(),
                     transport: McpTransport::Stdio(real_cmd),
                     already_wrapped: wrapped,
+                    is_user_scope,
                 });
             }
         } else if let Some(url) = obj
@@ -565,7 +601,57 @@ fn scan_json_mcp_servers(path: &Path) -> Vec<ConfiguredMcpServer> {
                         headers,
                     },
                     already_wrapped: false,
+                    is_user_scope,
                 });
+            }
+        }
+    }
+    out
+}
+
+fn scan_json_mcp_servers(path: &Path, is_user_scope: bool) -> Vec<ConfiguredMcpServer> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(servers) = root.get("mcpServers").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    scan_json_mcp_map(path, servers, is_user_scope)
+}
+
+/// Scans `~/.claude.json` top-level `mcpServers` AND any project-scoped entry under `projects`
+/// matching `workspace` (canonical or raw path string).
+fn scan_claude_user_json_mcp_servers(path: &Path, workspace: &Path) -> Vec<ConfiguredMcpServer> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(servers) = root.get("mcpServers").and_then(|v| v.as_object()) {
+        out.extend(scan_json_mcp_map(path, servers, true));
+    }
+    if let Some(projects) = root.get("projects").and_then(|v| v.as_object()) {
+        let ws_raw = workspace.to_string_lossy().to_string();
+        let ws_canon = std::fs::canonicalize(workspace)
+            .ok()
+            .map(|p| p.to_string_lossy().to_string());
+        for (k, proj_val) in projects {
+            let matches_ws = k == &ws_raw
+                || ws_canon.as_deref() == Some(k.as_str())
+                || std::fs::canonicalize(k)
+                    .ok()
+                    .zip(ws_canon.as_deref())
+                    .map(|(kp, wc)| kp.to_string_lossy() == wc)
+                    .unwrap_or(false);
+            if matches_ws {
+                if let Some(pservers) = proj_val.get("mcpServers").and_then(|v| v.as_object()) {
+                    out.extend(scan_json_mcp_map(path, pservers, false));
+                }
             }
         }
     }
@@ -603,7 +689,7 @@ fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn scan_codex_toml_mcp_servers(path: &Path) -> Vec<ConfiguredMcpServer> {
+fn scan_codex_toml_mcp_servers(path: &Path, is_user_scope: bool) -> Vec<ConfiguredMcpServer> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -666,6 +752,7 @@ fn scan_codex_toml_mcp_servers(path: &Path) -> Vec<ConfiguredMcpServer> {
                     server_name: name,
                     transport: McpTransport::Stdio(real_cmd),
                     already_wrapped: wrapped,
+                    is_user_scope,
                 });
             }
         } else if let Some(url) = url_opt {
@@ -678,6 +765,7 @@ fn scan_codex_toml_mcp_servers(path: &Path) -> Vec<ConfiguredMcpServer> {
                         headers: Vec::new(),
                     },
                     already_wrapped: false,
+                    is_user_scope,
                 });
             }
         }
@@ -693,35 +781,95 @@ pub fn discover_workspace_mcp_configs(workspace: &Path) -> Vec<ConfiguredMcpServ
     for rel in [".mcp.json", ".cursor/mcp.json", ".gemini/settings.json"] {
         let p = workspace.join(rel);
         if p.exists() {
-            out.extend(scan_json_mcp_servers(&p));
+            out.extend(scan_json_mcp_servers(&p, false));
         }
     }
     let codex_toml = workspace.join(".codex").join("config.toml");
     if codex_toml.exists() {
-        out.extend(scan_codex_toml_mcp_servers(&codex_toml));
+        out.extend(scan_codex_toml_mcp_servers(&codex_toml, false));
     }
     out
 }
 
-/// Automatically inspects every MCP server configured in the workspace's agent config files,
-/// caches all discovered tools, and returns `(inspected_sources, discovered_tools, warnings)`.
+/// Automatically discovers user-level MCP servers in `~/.claude.json`, `~/.cursor/mcp.json`,
+/// `~/.gemini/settings.json`, and `~/.codex/config.toml`.
+pub fn discover_user_mcp_configs(workspace: &Path) -> Vec<ConfiguredMcpServer> {
+    let Some(home) = user_home_dir() else {
+        return Vec::new();
+    };
+    let same_path = |a: &Path, b: &Path| -> bool {
+        if a == b {
+            return true;
+        }
+        matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(pa), Ok(pb)) if pa == pb
+        )
+    };
+    let mut out = Vec::new();
+    let claude_json = home.join(".claude.json");
+    if claude_json.exists() {
+        out.extend(scan_claude_user_json_mcp_servers(&claude_json, workspace));
+    }
+    for rel in [".cursor/mcp.json", ".gemini/settings.json"] {
+        let p = home.join(rel);
+        if p.exists() && !same_path(&p, &workspace.join(rel)) {
+            out.extend(scan_json_mcp_servers(&p, true));
+        }
+    }
+    let codex_toml = home.join(".codex").join("config.toml");
+    if codex_toml.exists() && !same_path(&codex_toml, &workspace.join(".codex").join("config.toml")) {
+        out.extend(scan_codex_toml_mcp_servers(&codex_toml, true));
+    }
+    out
+}
+
+/// Automatically inspects every MCP server configured in the workspace's (and optionally user's)
+/// agent config files, caches all discovered tools, and returns `(inspected_sources, discovered_tools, warnings)`.
 pub fn inspect_all_workspace_mcp_configs(
     workspace: &Path,
+    include_user: bool,
 ) -> (Vec<String>, Vec<DiscoveredTool>, Vec<String>) {
-    let servers = discover_workspace_mcp_configs(workspace);
+    let mut servers = discover_workspace_mcp_configs(workspace);
+    if include_user {
+        servers.extend(discover_user_mcp_configs(workspace));
+    }
+
+    // Deduplicate identical transports so a server present in both scopes is only probed once.
+    let mut seen_transports: Vec<McpTransport> = Vec::new();
+    let mut unique_servers = Vec::new();
+    for srv in servers {
+        if !seen_transports.iter().any(|t| t == &srv.transport) {
+            seen_transports.push(srv.transport.clone());
+            unique_servers.push(srv);
+        }
+    }
+
     let mut sources = Vec::new();
     let mut all_tools = Vec::new();
     let mut errors = Vec::new();
+    let user_home = user_home_dir();
 
-    for srv in servers {
-        let label = format!(
-            "{} ({})",
-            srv.server_name,
+    for srv in unique_servers {
+        let scope_tag = if srv.is_user_scope { "user" } else { "project" };
+        let rel_display = if srv.is_user_scope {
+            if let Some(ref home) = user_home {
+                if let Ok(r) = srv.config_file.strip_prefix(home) {
+                    format!("~/{}", r.display())
+                } else {
+                    srv.config_file.display().to_string()
+                }
+            } else {
+                srv.config_file.display().to_string()
+            }
+        } else {
             srv.config_file
                 .strip_prefix(workspace)
                 .unwrap_or(&srv.config_file)
                 .display()
-        );
+                .to_string()
+        };
+        let label = format!("[{scope_tag}] {} ({rel_display})", srv.server_name);
         match srv.transport {
             McpTransport::Stdio(cmd) => match inspect_stdio_mcp_tools(workspace, &cmd) {
                 Ok(tools) => {
@@ -748,16 +896,22 @@ fn build_wrapped_proxy_args(
     workspace: &Path,
     kernel_bin: &Path,
     portable: bool,
+    force_dot_workspace: bool,
     orig_cmd: &str,
     orig_args: &[String],
 ) -> Result<(String, Vec<String>), String> {
+    let ws_str = if portable || force_dot_workspace {
+        ".".to_string()
+    } else {
+        workspace.display().to_string()
+    };
     let (proxy_cmd, mut proxy_args) = if portable {
         (
             "agents-lean".to_string(),
             vec![
                 "proxy".to_string(),
                 "--workspace".to_string(),
-                ".".to_string(),
+                ws_str,
                 "--".to_string(),
             ],
         )
@@ -769,7 +923,7 @@ fn build_wrapped_proxy_args(
             vec![
                 "proxy".to_string(),
                 "--workspace".to_string(),
-                workspace.display().to_string(),
+                ws_str,
                 "--kernel".to_string(),
                 kernel_bin.display().to_string(),
                 "--".to_string(),
@@ -781,116 +935,216 @@ fn build_wrapped_proxy_args(
     Ok((proxy_cmd, proxy_args))
 }
 
-/// Safely and idempotently wraps unwrapped stdio MCP servers in `.mcp.json`, `.cursor/mcp.json`,
-/// `.gemini/settings.json`, and `.codex/config.toml` with `agents-lean proxy -- ...`.
+fn wrap_json_mcp_file(
+    path: &Path,
+    label_prefix: &str,
+    workspace: &Path,
+    kernel_bin: &Path,
+    portable: bool,
+    force_dot_workspace: bool,
+    write: bool,
+    report: &mut WrapMcpReport,
+) -> Result<(), String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+    let mut root: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid JSON in '{}': {e}", path.display()))?;
+    let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) else {
+        return Ok(());
+    };
+
+    let mut changed = false;
+    for (name, cfg) in servers.iter_mut() {
+        let Some(obj) = cfg.as_object_mut() else {
+            continue;
+        };
+        if let Some(cmd) = obj
+            .get("command")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .map(str::to_string)
+        {
+            if cmd.is_empty() {
+                continue;
+            }
+            let args: Vec<String> = obj
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (already, _) = unwrap_stdio_command(&cmd, &args);
+            let label = format!("{label_prefix}::{name}");
+            if already {
+                report.already_wrapped.push(label);
+                continue;
+            }
+            let (new_cmd, new_args) = build_wrapped_proxy_args(
+                workspace,
+                kernel_bin,
+                portable,
+                force_dot_workspace,
+                &cmd,
+                &args,
+            )?;
+            obj.insert("command".to_string(), json!(new_cmd));
+            obj.insert("args".to_string(), json!(new_args));
+            report.wrapped.push(label);
+            changed = true;
+        } else if obj.get("url").or_else(|| obj.get("httpUrl")).is_some() {
+            report.skipped_http.push(format!("{label_prefix}::{name} (HTTP MCP; use 'agents-lean proxy-http')"));
+        }
+    }
+
+    if changed {
+        if write {
+            let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+            std::fs::write(path, format!("{pretty}\n"))
+                .map_err(|e| format!("failed writing '{}': {e}", path.display()))?;
+        }
+        report.modified_files.push(path.to_path_buf());
+    }
+    Ok(())
+}
+
+fn wrap_codex_toml_file(
+    codex_path: &Path,
+    label_prefix: &str,
+    workspace: &Path,
+    kernel_bin: &Path,
+    portable: bool,
+    force_dot_workspace: bool,
+    write: bool,
+    report: &mut WrapMcpReport,
+) -> Result<(), String> {
+    let raw = std::fs::read_to_string(codex_path)
+        .map_err(|e| format!("failed reading '{}': {e}", codex_path.display()))?;
+    let discovered = scan_codex_toml_mcp_servers(codex_path, force_dot_workspace);
+    let mut to_wrap: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    for srv in discovered {
+        let label = format!("{label_prefix}::{}", srv.server_name);
+        match srv.transport {
+            McpTransport::Stdio(real_cmd) => {
+                if srv.already_wrapped {
+                    report.already_wrapped.push(label);
+                } else if !real_cmd.is_empty() {
+                    let (new_cmd, new_args) = build_wrapped_proxy_args(
+                        workspace,
+                        kernel_bin,
+                        portable,
+                        force_dot_workspace,
+                        &real_cmd[0],
+                        &real_cmd[1..],
+                    )?;
+                    to_wrap.insert(srv.server_name, (new_cmd, new_args));
+                    report.wrapped.push(label);
+                }
+            }
+            McpTransport::Http { .. } => {
+                report.skipped_http.push(format!("{label} (HTTP MCP; use 'agents-lean proxy-http')"));
+            }
+        }
+    }
+    if !to_wrap.is_empty() {
+        let rewritten = rewrite_codex_toml_mcp_servers(&raw, &to_wrap);
+        if write {
+            std::fs::write(codex_path, rewritten)
+                .map_err(|e| format!("failed writing '{}': {e}", codex_path.display()))?;
+        }
+        report.modified_files.push(codex_path.to_path_buf());
+    }
+    Ok(())
+}
+
+/// Safely and idempotently wraps unwrapped stdio MCP servers in project configs (`.mcp.json`,
+/// `.cursor/mcp.json`, `.gemini/settings.json`, `.codex/config.toml`), and — only when
+/// `include_user` is true — user-scope configs (`~/.claude.json`, `~/.cursor/mcp.json`,
+/// `~/.gemini/settings.json`, `~/.codex/config.toml`) using `--workspace .`.
 pub fn wrap_workspace_mcp_configs(
     workspace: &Path,
     kernel_bin: &Path,
     portable: bool,
     write: bool,
+    include_user: bool,
 ) -> Result<WrapMcpReport, String> {
     let mut report = WrapMcpReport::default();
 
     for rel in [".mcp.json", ".cursor/mcp.json", ".gemini/settings.json"] {
         let path = workspace.join(rel);
-        if !path.exists() {
-            continue;
-        }
-        let raw = std::fs::read_to_string(&path)
-            .map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
-        let mut root: Value = serde_json::from_str(&raw)
-            .map_err(|e| format!("invalid JSON in '{}': {e}", path.display()))?;
-        let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) else {
-            continue;
-        };
-
-        let mut changed = false;
-        for (name, cfg) in servers.iter_mut() {
-            let Some(obj) = cfg.as_object_mut() else {
-                continue;
-            };
-            if let Some(cmd) = obj
-                .get("command")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .map(str::to_string)
-            {
-                if cmd.is_empty() {
-                    continue;
-                }
-                let args: Vec<String> = obj
-                    .get("args")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let (already, _) = unwrap_stdio_command(&cmd, &args);
-                let label = format!("{rel}::{name}");
-                if already {
-                    report.already_wrapped.push(label);
-                    continue;
-                }
-                let (new_cmd, new_args) =
-                    build_wrapped_proxy_args(workspace, kernel_bin, portable, &cmd, &args)?;
-                obj.insert("command".to_string(), json!(new_cmd));
-                obj.insert("args".to_string(), json!(new_args));
-                report.wrapped.push(label);
-                changed = true;
-            } else if obj.get("url").or_else(|| obj.get("httpUrl")).is_some() {
-                report.skipped_http.push(format!("{rel}::{name} (HTTP MCP; use 'agents-lean proxy-http')"));
-            }
-        }
-
-        if changed {
-            if write {
-                let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-                std::fs::write(&path, format!("{pretty}\n"))
-                    .map_err(|e| format!("failed writing '{}': {e}", path.display()))?;
-            }
-            report.modified_files.push(path);
+        if path.exists() {
+            wrap_json_mcp_file(&path, rel, workspace, kernel_bin, portable, false, write, &mut report)?;
         }
     }
-
-    // Wrap unwrapped stdio MCP servers in `.codex/config.toml` while preserving comments/tables.
     let codex_path = workspace.join(".codex").join("config.toml");
     if codex_path.exists() {
-        let raw = std::fs::read_to_string(&codex_path)
-            .map_err(|e| format!("failed reading '{}': {e}", codex_path.display()))?;
-        let discovered = scan_codex_toml_mcp_servers(&codex_path);
-        let mut to_wrap: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
-        for srv in discovered {
-            let label = format!(".codex/config.toml::{}", srv.server_name);
-            match srv.transport {
-                McpTransport::Stdio(real_cmd) => {
-                    if srv.already_wrapped {
-                        report.already_wrapped.push(label);
-                    } else if !real_cmd.is_empty() {
-                        let (new_cmd, new_args) = build_wrapped_proxy_args(
-                            workspace,
-                            kernel_bin,
-                            portable,
-                            &real_cmd[0],
-                            &real_cmd[1..],
-                        )?;
-                        to_wrap.insert(srv.server_name, (new_cmd, new_args));
-                        report.wrapped.push(label);
-                    }
+        wrap_codex_toml_file(
+            &codex_path,
+            ".codex/config.toml",
+            workspace,
+            kernel_bin,
+            portable,
+            false,
+            write,
+            &mut report,
+        )?;
+    }
+
+    if include_user {
+        if let Some(home) = user_home_dir() {
+            let same_path = |a: &Path, b: &Path| -> bool {
+                if a == b {
+                    return true;
                 }
-                McpTransport::Http { .. } => {
-                    report.skipped_http.push(format!("{label} (HTTP MCP; use 'agents-lean proxy-http')"));
+                matches!(
+                    (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+                    (Ok(pa), Ok(pb)) if pa == pb
+                )
+            };
+            let claude_json = home.join(".claude.json");
+            if claude_json.exists() {
+                wrap_json_mcp_file(
+                    &claude_json,
+                    "~/.claude.json",
+                    workspace,
+                    kernel_bin,
+                    portable,
+                    true,
+                    write,
+                    &mut report,
+                )?;
+            }
+            for rel in [".cursor/mcp.json", ".gemini/settings.json"] {
+                let p = home.join(rel);
+                if p.exists() && !same_path(&p, &workspace.join(rel)) {
+                    let lbl = format!("~/{rel}");
+                    wrap_json_mcp_file(
+                        &p,
+                        &lbl,
+                        workspace,
+                        kernel_bin,
+                        portable,
+                        true,
+                        write,
+                        &mut report,
+                    )?;
                 }
             }
-        }
-        if !to_wrap.is_empty() {
-            let rewritten = rewrite_codex_toml_mcp_servers(&raw, &to_wrap);
-            if write {
-                std::fs::write(&codex_path, rewritten)
-                    .map_err(|e| format!("failed writing '{}': {e}", codex_path.display()))?;
+            let ucodex = home.join(".codex").join("config.toml");
+            if ucodex.exists() && !same_path(&ucodex, &workspace.join(".codex").join("config.toml")) {
+                wrap_codex_toml_file(
+                    &ucodex,
+                    "~/.codex/config.toml",
+                    workspace,
+                    kernel_bin,
+                    portable,
+                    true,
+                    write,
+                    &mut report,
+                )?;
             }
-            report.modified_files.push(codex_path);
         }
     }
 
@@ -1033,7 +1287,7 @@ mod tests {
         assert!(found.iter().any(|s| s.server_name == "playwright" && !s.already_wrapped));
 
         // Wrap idempotently (portable mode)
-        let rep1 = wrap_workspace_mcp_configs(&dir, Path::new("/k"), true, true).unwrap();
+        let rep1 = wrap_workspace_mcp_configs(&dir, Path::new("/k"), true, true, false).unwrap();
         assert_eq!(rep1.wrapped.len(), 2);
         assert_eq!(rep1.skipped_http.len(), 1);
 
@@ -1053,10 +1307,73 @@ mod tests {
         );
 
         // Second wrap call is a 100% no-op (never double-wraps!)
-        let rep2 = wrap_workspace_mcp_configs(&dir, Path::new("/k"), true, true).unwrap();
+        let rep2 = wrap_workspace_mcp_configs(&dir, Path::new("/k"), true, true, false).unwrap();
         assert!(rep2.wrapped.is_empty());
         assert_eq!(rep2.already_wrapped.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_and_wraps_user_scope_mcp_with_dot_workspace() {
+        let base = std::env::temp_dir().join(format!("ag-user-mcp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("repo");
+        let fake_home = base.join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(fake_home.join(".codex")).unwrap();
+
+        std::fs::write(
+            fake_home.join(".claude.json"),
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "chrome": {"command": "npx", "args": ["-y", "chrome-devtools-mcp@latest"]}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            fake_home.join(".codex/config.toml"),
+            "[mcp_servers.slack]\ncommand = \"npx\"\nargs = [\"-y\", \"@slack/mcp\"]\n",
+        )
+        .unwrap();
+
+        unsafe {
+            std::env::set_var("AGENT_GUARD_NO_USER_MCP", "0");
+            std::env::set_var("AGENT_GUARD_USER_HOME", &fake_home);
+        }
+
+        let ufound = discover_user_mcp_configs(&ws);
+        assert_eq!(ufound.len(), 2);
+        assert!(ufound.iter().all(|s| s.is_user_scope));
+
+        // Project-only wrap must NOT modify user configs
+        let r0 = wrap_workspace_mcp_configs(&ws, Path::new("/k"), false, true, false).unwrap();
+        assert!(r0.wrapped.is_empty());
+
+        // User-scope wrap uses `--workspace .` even in non-portable mode (never hardcodes repo path!)
+        let r1 = wrap_workspace_mcp_configs(&ws, Path::new("/k"), false, true, true).unwrap();
+        assert_eq!(r1.wrapped.len(), 2);
+        let claude_after: Value =
+            serde_json::from_str(&std::fs::read_to_string(fake_home.join(".claude.json")).unwrap())
+                .unwrap();
+        let c_args = claude_after["mcpServers"]["chrome"]["args"].as_array().unwrap();
+        let ws_pos = c_args.iter().position(|x| x == "--workspace").unwrap();
+        assert_eq!(c_args[ws_pos + 1], ".");
+
+        let codex_after = std::fs::read_to_string(fake_home.join(".codex/config.toml")).unwrap();
+        assert!(codex_after.contains("\"--workspace\",\".\""));
+
+        // Second wrap is idempotent
+        let r2 = wrap_workspace_mcp_configs(&ws, Path::new("/k"), false, true, true).unwrap();
+        assert!(r2.wrapped.is_empty());
+        assert_eq!(r2.already_wrapped.len(), 2);
+
+        unsafe {
+            std::env::remove_var("AGENT_GUARD_USER_HOME");
+            std::env::remove_var("AGENT_GUARD_NO_USER_MCP");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

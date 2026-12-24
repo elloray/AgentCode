@@ -53,6 +53,108 @@ impl ToolGate for FenceStore {
     }
 }
 
+/// No-op legacy gate used in Pure Protocol Mode so `proxy` never opens `FenceStore` or `global.md`.
+pub struct PureProtocolNoopGate {
+    pub observe: bool,
+}
+
+impl ToolGate for PureProtocolNoopGate {
+    fn evaluate_tool(
+        &mut self,
+        _tool_name: &str,
+        _arguments: &Value,
+        _workspace_root: &Path,
+    ) -> Result<EvalResponse, String> {
+        Ok(EvalResponse {
+            ok: true,
+            decision: "allow".to_string(),
+            violation: None,
+            state: crate::kernel_client::GuardStateSummary {
+                secret_tainted: false,
+                taint_sources: Vec::new(),
+                read_paths: Vec::new(),
+                approvals: Vec::new(),
+                tests_passed: false,
+                step_count: 0,
+                phase: String::new(),
+                locked_scopes: Vec::new(),
+                modified_files: Vec::new(),
+                last_written_path: None,
+                consecutive_same_file_writes: 0,
+                milestones: Vec::new(),
+                action_quota_counts: serde_json::Map::new(),
+            },
+            audit_id: None,
+        })
+    }
+
+    fn is_observe_mode(&self) -> bool {
+        self.observe
+    }
+}
+
+/// Persistent warm Lean 4 kernel shared across `proxy` / `proxy-http` tool calls (eliminates
+/// per-call process spawn overhead and self-heals automatically if the kernel pipe breaks).
+pub(crate) struct WarmProtocolKernel {
+    kernel_bin: PathBuf,
+    inner: Mutex<Option<KernelClient>>,
+}
+
+impl WarmProtocolKernel {
+    pub fn new(kernel_bin: PathBuf) -> Self {
+        Self {
+            kernel_bin,
+            inner: Mutex::new(None),
+        }
+    }
+
+    pub fn with_kernel<F, T>(&self, mut f: F) -> Result<T, String>
+    where
+        F: FnMut(&mut KernelClient) -> Result<T, String>,
+    {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "warm Lean 4 kernel mutex poisoned".to_string())?;
+        if guard.is_none() {
+            *guard = Some(KernelClient::spawn_raw(&self.kernel_bin)?);
+        }
+        match f(guard.as_mut().unwrap()) {
+            Ok(v) => Ok(v),
+            Err(first_err) => {
+                // Self-heal once in case the warm kernel child exited or pipe closed
+                *guard = None;
+                let mut fresh = KernelClient::spawn_raw(&self.kernel_bin)
+                    .map_err(|_| first_err.clone())?;
+                let retry = f(&mut fresh);
+                if retry.is_ok() {
+                    *guard = Some(fresh);
+                }
+                retry
+            }
+        }
+    }
+}
+
+/// Appends the Lean 4 anti-compaction `context_anchor` as a compact text block inside a
+/// successful MCP `tools/call` `result.content` array (preserving `structuredContent` verbatim).
+pub(crate) fn append_context_anchor_to_mcp_result(msg: &mut Value, anchor: &str) -> bool {
+    if anchor.trim().is_empty() {
+        return false;
+    }
+    let Some(res) = msg.get_mut("result").and_then(|r| r.as_object_mut()) else {
+        return false;
+    };
+    if res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+        return false;
+    }
+    if let Some(content) = res.get_mut("content").and_then(|c| c.as_array_mut()) {
+        content.push(json!({"type": "text", "text": anchor}));
+        return true;
+    }
+    false
+}
+
 /// Optional Universal Protocol Engine context for bidirectional MCP interception:
 /// - Upstream `tools/call` requests run `protocol::pre_check` (O(1) Lean `FastState`).
 /// - Downstream JSON-RPC responses run `protocol::post_commit` BEFORE forwarding to client,
@@ -136,7 +238,7 @@ fn handle_virtual_guard_tool(id: &Value, tool_name: &str, pctx: &ProtocolMcpCont
             "fail_closed_runtime",
             &e,
             None,
-            "Verify AGENTS.md syntax via 'agent-guard-proxy check-protocol'.",
+            "Verify AGENTS.md syntax via 'agents-lean check'.",
         ),
     }
 }
@@ -183,9 +285,12 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
     let use_sandbox = proto_ctx.as_ref().map(|c| c.os_sandbox).unwrap_or(false);
     let mut upstream = if use_sandbox {
         let pctx = proto_ctx.as_ref().unwrap();
-        let compiled_opt =
+        let compiled_opt = if pctx.pure_protocol_mode {
+            None
+        } else {
             crate::agents_md::load_policy_for_workspace(&pctx.workspace, pctx.agents_md.as_deref())
-                .ok();
+                .ok()
+        };
         let protected = compiled_opt
             .as_ref()
             .map(|c| c.policy.protected_paths.as_slice())
@@ -238,8 +343,12 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
     let list_req_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let list_req_bg = Arc::clone(&list_req_ids);
     let proto_bg = proto_ctx.clone();
+    let warm_kernel: Option<Arc<WarmProtocolKernel>> = proto_ctx
+        .as_ref()
+        .map(|p| Arc::new(WarmProtocolKernel::new(p.kernel_bin.clone())));
+    let warm_bg = warm_kernel.clone();
 
-    // Background forwarder: upstream stdout -> Virtual Tool Injection / Protocol Post-Commit -> client stdout
+    // Background forwarder: upstream stdout -> Virtual Tool Injection / Warm Protocol Post-Commit + Context Anchor -> client stdout
     let reader_handle = thread::spawn(move || {
         let mut reader = BufReader::new(up_stdout);
         let mut line = String::new();
@@ -249,7 +358,7 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
                 Ok(0) => break,
                 Ok(_) => {
                     let mut out_line: Option<String> = None;
-                    if let Some(ref pctx) = proto_bg {
+                    if let Some(pctx) = proto_bg.as_ref() {
                         if let Ok(mut msg) = serde_json::from_str::<Value>(line.trim()) {
                             if let Some(id_key) = msg.get("id").and_then(jsonrpc_id_key) {
                                 // 1. Inject read-only `guard_status` & `guard_checklist` into `tools/list`
@@ -287,7 +396,7 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
                                     }
                                 }
 
-                                // 2. Race-free Protocol Post-Commit on `tools/call` responses
+                                // 2. Race-free Warm Protocol Post-Commit + Context Anchor injection on `tools/call` responses
                                 let matched = pending_bg
                                     .lock()
                                     .ok()
@@ -299,23 +408,47 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
                                     } else {
                                         Some(json!({"isError": true, "raw": resp_val}))
                                     };
-                                    if let Err(e) = protocol::post_commit_ex(
-                                        &pctx.workspace,
-                                        &pctx.kernel_bin,
-                                        pctx.agents_md.as_deref(),
-                                        pctx.session.as_deref(),
-                                        &pending.tool_name,
-                                        &pending.arguments,
-                                        commit_payload.as_ref(),
-                                        protocol::CallContext {
-                                            tool_use_id: Some(&pending.tool_use_id),
-                                            cwd: None,
-                                            agent_id: pctx.agent_id.as_deref(),
-                                            wait_approval_secs: None,
-                                            now_ts: None,
-                                        },
+                                    let commit_res = match (
+                                        protocol::load_spec(&pctx.workspace, pctx.agents_md.as_deref()),
+                                        warm_bg.as_ref(),
                                     ) {
-                                        eprintln!("[Agents.lean MCP] protocol post-commit warning: {e}");
+                                        (Ok(Some(spec)), Some(wk)) => wk.with_kernel(|k| {
+                                            protocol::post_commit_with_kernel_ex(
+                                                k,
+                                                &pctx.workspace,
+                                                &spec,
+                                                pctx.session.as_deref(),
+                                                &pending.tool_name,
+                                                &pending.arguments,
+                                                commit_payload.as_ref(),
+                                                protocol::CallContext {
+                                                    tool_use_id: Some(&pending.tool_use_id),
+                                                    cwd: None,
+                                                    agent_id: pctx.agent_id.as_deref(),
+                                                    wait_approval_secs: None,
+                                                    now_ts: None,
+                                                },
+                                            )
+                                        }),
+                                        (Ok(None), _) => Ok(None),
+                                        (Err(e), _) => Err(e),
+                                        (_, None) => Ok(None),
+                                    };
+                                    match commit_res {
+                                        Ok(Some(outcome)) => {
+                                            if let Some(anchor) = outcome.context_anchor.as_deref() {
+                                                if append_context_anchor_to_mcp_result(&mut msg, anchor) {
+                                                    if let Ok(mut s) = serde_json::to_string(&msg) {
+                                                        s.push('\n');
+                                                        out_line = Some(s);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            eprintln!("[agents.lean MCP] protocol post-commit warning: {e}");
+                                        }
                                     }
                                 }
                             }
@@ -329,6 +462,31 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
                     }
                 }
                 Err(_) => break,
+            }
+        }
+
+        // Release any unfulfilled in-flight pending reservations if upstream crashed or closed early!
+        if let (Some(pctx), Some(wk)) = (proto_bg.as_ref(), warm_bg.as_ref()) {
+            let dangling: Vec<PendingMcpCall> = pending_bg
+                .lock()
+                .ok()
+                .map(|mut map| map.drain().map(|(_, v)| v).collect())
+                .unwrap_or_default();
+            if !dangling.is_empty() {
+                if let Ok(Some(spec)) = protocol::load_spec(&pctx.workspace, pctx.agents_md.as_deref()) {
+                    for p in dangling {
+                        let _ = wk.with_kernel(|k| {
+                            protocol::release_pending_with_kernel(
+                                k,
+                                &pctx.workspace,
+                                &spec,
+                                pctx.session.as_deref(),
+                                &p.tool_use_id,
+                                pctx.agent_id.as_deref(),
+                            )
+                        });
+                    }
+                }
             }
         }
     });
@@ -407,58 +565,78 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
         call_counter += 1;
         let tool_use_id = format!("mcp-call-{call_counter}");
 
-        // 1. Universal Protocol Pre-Check (if active)
+        // 1. Universal Protocol Pre-Check using persistent warm Lean 4 kernel (live hot-reload + native `mode: observe`)
         let mut protocol_active = false;
         let mut skip_legacy = false;
-        if let Some(ref pctx) = proto_ctx {
-            let is_obs = pctx.observe || gate.is_observe_mode();
-            match protocol::pre_check_ex(
-                &pctx.workspace,
-                &pctx.kernel_bin,
-                pctx.agents_md.as_deref(),
-                pctx.session.as_deref(),
-                tool_name,
-                &arguments,
-                protocol::CallContext {
-                    tool_use_id: Some(&tool_use_id),
-                    cwd: None,
-                    agent_id: pctx.agent_id.as_deref(),
-                    wait_approval_secs: pctx.wait_approval_secs,
-                    now_ts: None,
-                },
-            ) {
-                Ok(Some(dec)) => {
-                    protocol_active = true;
-                    skip_legacy = pctx.pure_protocol_mode;
-                    if !dec.allow {
-                        let ids: Vec<&str> = dec.violations.iter().map(|(i, _)| i.as_str()).collect();
-                        let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
-                        let reason = format!(
-                            "Protocol rule(s) [{}] not satisfied for '{tool_name}' (log #{}).",
-                            ids.join(", "),
-                            dec.seq
-                        );
-                        if is_obs {
-                            eprintln!(
-                                "[Agents.lean OBSERVE MODE - WOULD BLOCK | tool={tool_name} | theorem=checkFast_eq_allowed] {reason}"
-                            );
-                        } else {
+        if let (Some(pctx), Some(wk)) = (proto_ctx.as_ref(), warm_kernel.as_ref()) {
+            match protocol::load_spec(&pctx.workspace, pctx.agents_md.as_deref()) {
+                Ok(Some(spec)) => {
+                    let is_obs = pctx.observe || spec.observe_mode || gate.is_observe_mode();
+                    match wk.with_kernel(|k| {
+                        protocol::pre_check_with_kernel_ex(
+                            k,
+                            &pctx.workspace,
+                            &spec,
+                            pctx.session.as_deref(),
+                            tool_name,
+                            &arguments,
+                            protocol::CallContext {
+                                tool_use_id: Some(&tool_use_id),
+                                cwd: None,
+                                agent_id: pctx.agent_id.as_deref(),
+                                wait_approval_secs: pctx.wait_approval_secs,
+                                now_ts: None,
+                            },
+                        )
+                    }) {
+                        Ok(dec) => {
+                            protocol_active = true;
+                            skip_legacy = pctx.pure_protocol_mode;
+                            if !dec.allow {
+                                let ids: Vec<&str> = dec.violations.iter().map(|(i, _)| i.as_str()).collect();
+                                let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+                                let reason = format!(
+                                    "Protocol rule(s) [{}] not satisfied for '{tool_name}' (log #{}).",
+                                    ids.join(", "),
+                                    dec.seq
+                                );
+                                if is_obs {
+                                    eprintln!(
+                                        "[agents.lean OBSERVE MODE - WOULD BLOCK | tool={tool_name} | theorem=checkFast_eq_allowed] {reason}"
+                                    );
+                                } else {
+                                    let deny_resp = build_mcp_deny_response(
+                                        &id,
+                                        tool_name,
+                                        "protocolRuleViolated",
+                                        "checkFast_eq_allowed",
+                                        &reason,
+                                        None,
+                                        &hints.join("\n"),
+                                    );
+                                    write_json_line(&client_stdout, &deny_resp)?;
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(e) if !is_obs => {
                             let deny_resp = build_mcp_deny_response(
                                 &id,
                                 tool_name,
-                                "protocolRuleViolated",
-                                "checkFast_eq_allowed",
-                                &reason,
+                                "protocolError",
+                                "fail_closed_runtime",
+                                &format!("Protocol check failed (fail-closed): {e}"),
                                 None,
-                                &hints.join("\n"),
+                                "Verify ```agent-protocol syntax via 'agents-lean check'.",
                             );
                             write_json_line(&client_stdout, &deny_resp)?;
                             continue;
                         }
+                        Err(e) => eprintln!("[agents.lean OBSERVE MODE] protocol error: {e}"),
                     }
                 }
                 Ok(None) => {}
-                Err(e) if !is_obs => {
+                Err(e) if !(pctx.observe || gate.is_observe_mode()) => {
                     let deny_resp = build_mcp_deny_response(
                         &id,
                         tool_name,
@@ -466,12 +644,12 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
                         "fail_closed_runtime",
                         &format!("Protocol check failed (fail-closed): {e}"),
                         None,
-                        "Verify ```agent-protocol syntax via 'agent-guard-proxy check-protocol'.",
+                        "Verify ```agent-protocol syntax via 'agents-lean check'.",
                     );
                     write_json_line(&client_stdout, &deny_resp)?;
                     continue;
                 }
-                Err(e) => eprintln!("[Agents.lean OBSERVE MODE] protocol error: {e}"),
+                Err(e) => eprintln!("[agents.lean OBSERVE MODE] protocol error: {e}"),
             }
         }
 
@@ -518,27 +696,54 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
         }
 
         // 3. Register pending call for race-free Post-Commit when upstream responds, then forward!
-        if protocol_active {
+        let inserted_id_key = if protocol_active {
             if let Some(id_key) = jsonrpc_id_key(&id) {
                 if let Ok(mut map) = pending_calls.lock() {
                     map.insert(
-                        id_key,
+                        id_key.clone(),
                         PendingMcpCall {
                             tool_name: tool_name.to_string(),
                             arguments,
-                            tool_use_id,
+                            tool_use_id: tool_use_id.clone(),
                         },
                     );
                 }
+                Some(id_key)
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
 
-        up_stdin
+        let fwd_res = up_stdin
             .write_all(line.as_bytes())
-            .map_err(|e| format!("failed forwarding allowed tool call: {e}"))?;
-        up_stdin
-            .flush()
-            .map_err(|e| format!("failed flushing allowed tool call: {e}"))?;
+            .and_then(|_| up_stdin.flush());
+        if let Err(e) = fwd_res {
+            // Release reservation immediately if forwarding to upstream fails!
+            if let Some(id_key) = inserted_id_key {
+                if let Ok(mut map) = pending_calls.lock() {
+                    map.remove(&id_key);
+                }
+            }
+            if protocol_active {
+                if let (Some(pctx), Some(wk)) = (proto_ctx.as_ref(), warm_kernel.as_ref()) {
+                    if let Ok(Some(spec)) = protocol::load_spec(&pctx.workspace, pctx.agents_md.as_deref()) {
+                        let _ = wk.with_kernel(|k| {
+                            protocol::release_pending_with_kernel(
+                                k,
+                                &pctx.workspace,
+                                &spec,
+                                pctx.session.as_deref(),
+                                &tool_use_id,
+                                pctx.agent_id.as_deref(),
+                            )
+                        });
+                    }
+                }
+            }
+            return Err(format!("failed forwarding allowed tool call: {e}"));
+        }
     }
 
     drop(up_stdin);

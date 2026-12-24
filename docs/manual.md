@@ -51,7 +51,7 @@ That's it — zero manual JSON editing and zero rule syntax to memorize!
 | `work` | Business / Office WorkAgents | `work/draft-before-send` + `work/verifier-gate` + `work/spend-limit` + 60s hot approval |
 | `minimal` | Lightweight baseline | `coding/read-before-edit` + `net/secret-taint` |
 
-> **v2.0 Highlights**: `coding/workspace-sandbox` bundled into `coding/strict-pack` (blocks all outside-workspace & unresolvable file writes/deletes even after reading); native `mode: observe`, `safe_commands:`, and `test_commands:` in pure `agent-protocol` with zero legacy `FenceStore`/`global.md` overhead; zero-arg `agents-lean inspect-tools` auto-scans project MCP configs and `agents-lean wrap-mcp --write` idempotently guards stdio MCP servers; full Cursor `stop` + `afterFileEdit` loop across all 4 clients.
+> **v2.1 Highlights**: Full MCP channel parity in `proxy` (stdio) and `proxy-http` (HTTP/SSE) — pure-protocol fast path skips legacy `FenceStore`/`global.md`, reuses a persistent warm Lean 4 kernel, honors `mode: observe`, injects `context_anchor` into successful JSON & SSE `result.content` responses, and releases dangling `pending` reservations on write error or upstream crash. Zero-arg `inspect-tools` now scans both project and user-level MCP configs (with 8s per-server timeout), and `wrap-mcp --write --user` idempotently wraps user-level stdio MCPs using `--workspace .`.
 
 ---
 

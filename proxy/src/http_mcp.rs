@@ -1,5 +1,8 @@
 use crate::adapters::extract_mcp_jsonrpc_response;
-use crate::mcp::{build_mcp_deny_response_pub, format_deny_from_eval, virtual_guard_tool_defs_pub, ProtocolMcpContext};
+use crate::mcp::{
+    append_context_anchor_to_mcp_result, build_mcp_deny_response_pub, format_deny_from_eval,
+    virtual_guard_tool_defs_pub, ProtocolMcpContext, WarmProtocolKernel,
+};
 use crate::protocol;
 use crate::store::FenceStore;
 use serde_json::{json, Value};
@@ -63,6 +66,7 @@ pub fn run_http_mcp_proxy(cfg: HttpMcpConfig) -> Result<(), String> {
         cfg.listen_addr, cfg.upstream_url, cfg.proto_ctx.pure_protocol_mode
     );
 
+    let warm_kernel = Arc::new(WarmProtocolKernel::new(cfg.proto_ctx.kernel_bin.clone()));
     let shared = Arc::new(cfg);
     let call_counter = Arc::new(AtomicU64::new(0));
 
@@ -71,8 +75,9 @@ pub fn run_http_mcp_proxy(cfg: HttpMcpConfig) -> Result<(), String> {
             Ok(stream) => {
                 let cfg_c = Arc::clone(&shared);
                 let ctr_c = Arc::clone(&call_counter);
+                let wk_c = Arc::clone(&warm_kernel);
                 thread::spawn(move || {
-                    if let Err(e) = handle_connection(stream, &cfg_c, &ctr_c) {
+                    if let Err(e) = handle_connection(stream, &cfg_c, &ctr_c, &wk_c) {
                         eprintln!("[agents.lean proxy-http] connection error: {e}");
                     }
                 });
@@ -89,6 +94,7 @@ fn handle_connection(
     mut stream: TcpStream,
     cfg: &HttpMcpConfig,
     call_counter: &AtomicU64,
+    warm_kernel: &WarmProtocolKernel,
 ) -> Result<(), String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
@@ -119,7 +125,7 @@ fn handle_connection(
     }
 
     let resp = if req.method.eq_ignore_ascii_case("POST") {
-        handle_mcp_post(&req, cfg, call_counter)
+        handle_mcp_post(&req, cfg, call_counter, warm_kernel)
     } else {
         forward_to_upstream(&req, &req.body, cfg).unwrap_or_else(|e| {
             json_error_response(502, "Bad Gateway", &format!("upstream error: {e}"))
@@ -133,6 +139,7 @@ fn handle_mcp_post(
     req: &HttpRequest,
     cfg: &HttpMcpConfig,
     call_counter: &AtomicU64,
+    warm_kernel: &WarmProtocolKernel,
 ) -> HttpResponse {
     let parsed: Value = match serde_json::from_slice(&req.body) {
         Ok(v) => v,
@@ -148,14 +155,14 @@ fn handle_mcp_post(
 
     // Handle single JSON-RPC object (primary MCP Streamable HTTP path)
     if parsed.is_object() {
-        return handle_single_jsonrpc(req, &parsed, cfg, call_counter);
+        return handle_single_jsonrpc(req, &parsed, cfg, call_counter, warm_kernel);
     }
 
     // Handle JSON-RPC batch array by evaluating each item sequentially (fail-closed)
     if let Some(arr) = parsed.as_array() {
         let mut results = Vec::new();
         for item in arr {
-            let r = handle_single_jsonrpc(req, item, cfg, call_counter);
+            let r = handle_single_jsonrpc(req, item, cfg, call_counter, warm_kernel);
             if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
                 results.push(v);
             } else if let Some(v) = extract_sse_jsonrpc_message(&r.body, item.get("id")) {
@@ -174,6 +181,7 @@ fn handle_single_jsonrpc(
     msg: &Value,
     cfg: &HttpMcpConfig,
     call_counter: &AtomicU64,
+    warm_kernel: &WarmProtocolKernel,
 ) -> HttpResponse {
     let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
@@ -268,7 +276,7 @@ fn handle_single_jsonrpc(
                 "fail_closed_runtime",
                 &e,
                 None,
-                "Verify AGENTS.md syntax via 'agent-guard-proxy check-protocol'.",
+                "Verify AGENTS.md syntax via 'agents-lean check'.",
             )),
         };
     }
@@ -276,51 +284,74 @@ fn handle_single_jsonrpc(
     let seq_num = call_counter.fetch_add(1, Ordering::Relaxed) + 1;
     let tool_use_id = format!("http-mcp-{seq_num}");
 
-    // 1. Lean 4 Universal Protocol Pre-Check
+    // 1. Lean 4 Universal Protocol Pre-Check using persistent warm kernel (honors native `mode: observe`)
     let mut protocol_active = false;
     let mut skip_legacy = false;
-    match protocol::pre_check_ex(
-        &pctx.workspace,
-        &pctx.kernel_bin,
-        pctx.agents_md.as_deref(),
-        pctx.session.as_deref(),
-        tool_name,
-        &arguments,
-        protocol::CallContext {
-            tool_use_id: Some(&tool_use_id),
-            cwd: None,
-            agent_id: pctx.agent_id.as_deref(),
-            wait_approval_secs: pctx.wait_approval_secs,
-            now_ts: None,
-        },
-    ) {
-        Ok(Some(dec)) => {
-            protocol_active = true;
-            skip_legacy = pctx.pure_protocol_mode;
-            if !dec.allow {
-                let ids: Vec<&str> = dec.violations.iter().map(|(i, _)| i.as_str()).collect();
-                let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
-                let reason = format!(
-                    "Protocol rule(s) [{}] not satisfied for '{tool_name}' (log #{}).",
-                    ids.join(", "),
-                    dec.seq
-                );
-                if pctx.observe {
-                    eprintln!(
-                        "[agents.lean proxy-http OBSERVE] WOULD BLOCK tool={tool_name}: {reason}"
-                    );
-                } else {
+    let mut loaded_spec: Option<protocol::ProtocolSpec> = None;
+    let mut eff_observe = pctx.observe;
+    match protocol::load_spec(&pctx.workspace, pctx.agents_md.as_deref()) {
+        Ok(Some(spec)) => {
+            eff_observe = pctx.observe || spec.observe_mode;
+            match warm_kernel.with_kernel(|k| {
+                protocol::pre_check_with_kernel_ex(
+                    k,
+                    &pctx.workspace,
+                    &spec,
+                    pctx.session.as_deref(),
+                    tool_name,
+                    &arguments,
+                    protocol::CallContext {
+                        tool_use_id: Some(&tool_use_id),
+                        cwd: None,
+                        agent_id: pctx.agent_id.as_deref(),
+                        wait_approval_secs: pctx.wait_approval_secs,
+                        now_ts: None,
+                    },
+                )
+            }) {
+                Ok(dec) => {
+                    protocol_active = true;
+                    skip_legacy = pctx.pure_protocol_mode;
+                    if !dec.allow {
+                        let ids: Vec<&str> = dec.violations.iter().map(|(i, _)| i.as_str()).collect();
+                        let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+                        let reason = format!(
+                            "Protocol rule(s) [{}] not satisfied for '{tool_name}' (log #{}).",
+                            ids.join(", "),
+                            dec.seq
+                        );
+                        if eff_observe {
+                            eprintln!(
+                                "[agents.lean proxy-http OBSERVE] WOULD BLOCK tool={tool_name}: {reason}"
+                            );
+                        } else {
+                            let deny = build_mcp_deny_response_pub(
+                                &id,
+                                tool_name,
+                                "protocolRuleViolated",
+                                "checkFast_eq_allowed",
+                                &reason,
+                                None,
+                                &hints.join("\n"),
+                            );
+                            return json_rpc_http_ok(&deny);
+                        }
+                    }
+                    loaded_spec = Some(spec);
+                }
+                Err(e) if !eff_observe => {
                     let deny = build_mcp_deny_response_pub(
                         &id,
                         tool_name,
-                        "protocolRuleViolated",
-                        "checkFast_eq_allowed",
-                        &reason,
+                        "protocolError",
+                        "fail_closed_runtime",
+                        &format!("Protocol check failed (fail-closed): {e}"),
                         None,
-                        &hints.join("\n"),
+                        "Verify ```agent-protocol syntax via 'agents-lean check'.",
                     );
                     return json_rpc_http_ok(&deny);
                 }
+                Err(e) => eprintln!("[agents.lean proxy-http OBSERVE] protocol error: {e}"),
             }
         }
         Ok(None) => {}
@@ -332,14 +363,29 @@ fn handle_single_jsonrpc(
                 "fail_closed_runtime",
                 &format!("Protocol check failed (fail-closed): {e}"),
                 None,
-                "Verify ```agent-protocol syntax via 'agent-guard-proxy check-protocol'.",
+                "Verify ```agent-protocol syntax via 'agents-lean check'.",
             );
             return json_rpc_http_ok(&deny);
         }
         Err(e) => eprintln!("[agents.lean proxy-http OBSERVE] protocol error: {e}"),
     }
 
-    // 2. Legacy FenceStore check (when legacy ```agent-guard``` rules exist)
+    let release_warm = |spec_opt: Option<&protocol::ProtocolSpec>| {
+        if let Some(spec) = spec_opt {
+            let _ = warm_kernel.with_kernel(|k| {
+                protocol::release_pending_with_kernel(
+                    k,
+                    &pctx.workspace,
+                    spec,
+                    pctx.session.as_deref(),
+                    &tool_use_id,
+                    pctx.agent_id.as_deref(),
+                )
+            });
+        }
+    };
+
+    // 2. Legacy FenceStore check (ONLY when legacy ```agent-guard``` rules exist)
     if !skip_legacy {
         let store_res = FenceStore::open(
             &pctx.workspace,
@@ -348,37 +394,23 @@ fn handle_single_jsonrpc(
             &cfg.plugins,
             &cfg.base_audit_path,
         )
-        .map(|s| s.with_session(pctx.session.clone()).with_observe(pctx.observe));
+        .map(|s| s.with_session(pctx.session.clone()).with_observe(eff_observe));
 
         match store_res {
             Ok(mut store) => match store.eval_tool("http-mcp", tool_name, &arguments) {
                 Ok(eval) if eval.decision != "allow" => {
                     if !store.is_observe_mode() {
                         if protocol_active {
-                            let _ = protocol::release_pending(
-                                &pctx.workspace,
-                                &pctx.kernel_bin,
-                                pctx.agents_md.as_deref(),
-                                pctx.session.as_deref(),
-                                &tool_use_id,
-                                pctx.agent_id.as_deref(),
-                            );
+                            release_warm(loaded_spec.as_ref());
                         }
                         let deny = format_deny_from_eval(&id, tool_name, &eval);
                         return json_rpc_http_ok(&deny);
                     }
                 }
                 Ok(_) => {}
-                Err(e) if !pctx.observe => {
+                Err(e) if !eff_observe => {
                     if protocol_active {
-                        let _ = protocol::release_pending(
-                            &pctx.workspace,
-                            &pctx.kernel_bin,
-                            pctx.agents_md.as_deref(),
-                            pctx.session.as_deref(),
-                            &tool_use_id,
-                            pctx.agent_id.as_deref(),
-                        );
+                        release_warm(loaded_spec.as_ref());
                     }
                     let deny = build_mcp_deny_response_pub(
                         &id,
@@ -393,16 +425,9 @@ fn handle_single_jsonrpc(
                 }
                 Err(_) => {}
             },
-            Err(e) if !pctx.observe => {
+            Err(e) if !eff_observe => {
                 if protocol_active {
-                    let _ = protocol::release_pending(
-                        &pctx.workspace,
-                        &pctx.kernel_bin,
-                        pctx.agents_md.as_deref(),
-                        pctx.session.as_deref(),
-                        &tool_use_id,
-                        pctx.agent_id.as_deref(),
-                    );
+                    release_warm(loaded_spec.as_ref());
                 }
                 let deny = build_mcp_deny_response_pub(
                     &id,
@@ -411,7 +436,7 @@ fn handle_single_jsonrpc(
                     "fail_closed_runtime",
                     &format!("FenceStore open failed (fail-closed): {e}"),
                     None,
-                    "Verify AGENTS.md and kernel binary via 'agent-guard-proxy doctor'.",
+                    "Verify AGENTS.md and kernel binary via 'agents-lean doctor'.",
                 );
                 return json_rpc_http_ok(&deny);
             }
@@ -421,24 +446,17 @@ fn handle_single_jsonrpc(
 
     // 3. Forward allowed call to upstream HTTP/HTTPS MCP server
     let forward_body = serde_json::to_vec(msg).unwrap_or_else(|_| req.body.clone());
-    let up_resp = match forward_to_upstream(req, &forward_body, cfg) {
+    let mut up_resp = match forward_to_upstream(req, &forward_body, cfg) {
         Ok(r) => r,
         Err(e) => {
             if protocol_active {
-                let _ = protocol::release_pending(
-                    &pctx.workspace,
-                    &pctx.kernel_bin,
-                    pctx.agents_md.as_deref(),
-                    pctx.session.as_deref(),
-                    &tool_use_id,
-                    pctx.agent_id.as_deref(),
-                );
+                release_warm(loaded_spec.as_ref());
             }
             return json_error_response(502, "Bad Gateway", &format!("upstream error: {e}"));
         }
     };
 
-    // 4. Race-free Protocol Post-Commit (handles BOTH application/json AND text/event-stream SSE!)
+    // 4. Race-free Warm Protocol Post-Commit + Context Anchor injection (JSON AND SSE!)
     if protocol_active {
         let is_sse = header_value(&up_resp.headers, "content-type")
             .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
@@ -450,7 +468,7 @@ fn handle_single_jsonrpc(
         };
 
         let commit_payload = if up_resp.status_code >= 200 && up_resp.status_code < 300 {
-            if let Some(ref m) = rpc_msg {
+            if let Some(m) = rpc_msg.as_ref() {
                 let (ok, resp_val) = extract_mcp_jsonrpc_response(m);
                 if ok {
                     resp_val
@@ -464,23 +482,37 @@ fn handle_single_jsonrpc(
             Some(json!({"isError": true, "httpStatus": up_resp.status_code}))
         };
 
-        if let Err(e) = protocol::post_commit_ex(
-            &pctx.workspace,
-            &pctx.kernel_bin,
-            pctx.agents_md.as_deref(),
-            pctx.session.as_deref(),
-            tool_name,
-            &arguments,
-            commit_payload.as_ref(),
-            protocol::CallContext {
-                tool_use_id: Some(&tool_use_id),
-                cwd: None,
-                agent_id: pctx.agent_id.as_deref(),
-                wait_approval_secs: None,
-                now_ts: None,
-            },
-        ) {
-            eprintln!("[agents.lean proxy-http] post-commit warning: {e}");
+        if let Some(spec) = loaded_spec.as_ref() {
+            match warm_kernel.with_kernel(|k| {
+                protocol::post_commit_with_kernel_ex(
+                    k,
+                    &pctx.workspace,
+                    spec,
+                    pctx.session.as_deref(),
+                    tool_name,
+                    &arguments,
+                    commit_payload.as_ref(),
+                    protocol::CallContext {
+                        tool_use_id: Some(&tool_use_id),
+                        cwd: None,
+                        agent_id: pctx.agent_id.as_deref(),
+                        wait_approval_secs: None,
+                        now_ts: None,
+                    },
+                )
+            }) {
+                Ok(Some(outcome)) => {
+                    if let Some(anchor) = outcome.context_anchor.as_deref() {
+                        up_resp.body = inject_context_anchor_into_response(
+                            &up_resp.headers,
+                            &up_resp.body,
+                            anchor,
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("[agents.lean proxy-http] post-commit warning: {e}"),
+            }
         }
     }
 
@@ -953,6 +985,49 @@ pub fn inject_virtual_tools_into_response(headers: &[(String, String)], body: &[
     out.into_bytes()
 }
 
+/// Injects the Lean 4 `context_anchor` text block into an upstream `tools/call` response
+/// (supporting both `application/json` and `text/event-stream` SSE payloads!).
+pub fn inject_context_anchor_into_response(
+    headers: &[(String, String)],
+    body: &[u8],
+    anchor: &str,
+) -> Vec<u8> {
+    let is_sse = header_value(headers, "content-type")
+        .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+
+    if !is_sse {
+        let Ok(mut msg) = serde_json::from_slice::<Value>(body) else {
+            return body.to_vec();
+        };
+        if append_context_anchor_to_mcp_result(&mut msg, anchor) {
+            return serde_json::to_vec(&msg).unwrap_or_else(|_| body.to_vec());
+        }
+        return body.to_vec();
+    }
+
+    let text = String::from_utf8_lossy(body);
+    let mut out = String::with_capacity(text.len() + anchor.len() + 64);
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("data:") {
+            if let Ok(mut msg) = serde_json::from_str::<Value>(rest.trim()) {
+                if append_context_anchor_to_mcp_result(&mut msg, anchor) {
+                    if let Ok(s) = serde_json::to_string(&msg) {
+                        out.push_str("data: ");
+                        out.push_str(&s);
+                        out.push('\n');
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
 fn inject_into_tools_list_val(msg: &mut Value) -> bool {
     let Some(tools) = msg
         .get_mut("result")
@@ -1003,6 +1078,54 @@ mod tests {
         assert!(s.contains("\"guard_status\""));
         assert!(s.contains("\"guard_checklist\""));
         assert!(s.contains("\"new_page\""));
+    }
+
+    #[test]
+    fn injects_context_anchor_into_json_and_sse_and_skips_errors() {
+        let anchor = "[agents.lean State Anchor] opened pageId=7";
+        // JSON success preserves structuredContent and appends anchor text block
+        let ok_json = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "isError": false,
+                "content": [{"type": "text", "text": "ok"}],
+                "structuredContent": {"pageId": 7}
+            }
+        }))
+        .unwrap();
+        let json_hdrs = vec![("Content-Type".into(), "application/json".into())];
+        let out_j: Value =
+            serde_json::from_slice(&inject_context_anchor_into_response(&json_hdrs, &ok_json, anchor))
+                .unwrap();
+        assert_eq!(out_j["result"]["structuredContent"]["pageId"], 7);
+        let content = out_j["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["text"], anchor);
+
+        // isError: true must NOT be rewritten
+        let err_json = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "isError": true,
+                "content": [{"type": "text", "text": "boom"}]
+            }
+        }))
+        .unwrap();
+        let out_e: Value =
+            serde_json::from_slice(&inject_context_anchor_into_response(&json_hdrs, &err_json, anchor))
+                .unwrap();
+        assert_eq!(out_e["result"]["content"].as_array().unwrap().len(), 1);
+
+        // SSE response rewrites data line cleanly
+        let sse = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"structuredContent\":{\"ok\":true}}}\n\n";
+        let sse_hdrs = vec![("Content-Type".into(), "text/event-stream".into())];
+        let out_s = inject_context_anchor_into_response(&sse_hdrs, sse, anchor);
+        let parsed = extract_sse_jsonrpc_message(&out_s, Some(&json!(3))).unwrap();
+        assert_eq!(parsed["result"]["structuredContent"]["ok"], true);
+        assert_eq!(parsed["result"]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["result"]["content"][1]["text"], anchor);
     }
 
     #[test]

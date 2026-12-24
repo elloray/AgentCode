@@ -52,7 +52,7 @@ agents-lean doctor
 | `work` | 办公 / 业务 WorkAgent | `work/draft-before-send` + `work/verifier-gate` + `work/spend-limit` + 60s 热审批 |
 | `minimal` | 极简防越界基线 | `coding/read-before-edit` + `net/secret-taint` |
 
-> **v2.0 新增**：`coding/strict-pack` 内置 `coding/workspace-sandbox`（工作区外写/删即使先读也 100% 拦死）；纯 `agent-protocol` 原生支持 `mode: observe`、`safe_commands:`、`test_commands:` 并彻底绕开旧版 `FenceStore`/`global.md`；零参数 `agents-lean inspect-tools` 自动扫描项目 `.mcp.json`/`.cursor/mcp.json`/`.codex/config.toml`/`.gemini/settings.json`，`agents-lean wrap-mcp --write` 一键幂等包裹 MCP 护栏；Cursor 补齐 `stop` 与 `afterFileEdit` 形成四端全闭环！
+> **v2.1 新增**：`proxy`（stdio）与 `proxy-http`（HTTP/SSE）全面拉平 Hook——纯 `agent-protocol` 模式下跳过旧版 `FenceStore`/`global.md` 并复用常驻热态 Lean 4 内核；支持 `mode: observe`；在 JSON 与 SSE 的成功响应 `result.content` 自动注入 `context_anchor`；stdio 上游写失败或崩溃断连自动释放 `pending` 预占防止额度卡死；零参数 `inspect-tools` 自动同时扫描项目级与用户级 MCP 配置（8s 超时），`wrap-mcp --write --user` 可幂等包裹用户主目录 MCP（自动使用 `--workspace .`）。
 
 ---
 

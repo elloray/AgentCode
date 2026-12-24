@@ -30,13 +30,13 @@ System prompts and plain `AGENTS.md` files are soft suggestions. After 20–50 t
 **agents.lean** moves deterministic rules **out of the prompt and into a compiled Lean 4 runtime engine** sitting on the tool boundary (Claude Code / Codex CLI / Cursor / Gemini CLI hooks, bidirectional MCP proxy, CLI wrapper, or Python / TypeScript SDK):
 
 - **100% Domain-Independent 6-Primitive Universal Protocol Algebra + Tool Globs & Composite Bindings** ([`Protocol.lean`](kernel/AgentGuard/Protocol.lean)): Express rules for **any** agent with 6 orthogonal primitives — `requireSince`, `forbidAfter`, `workflow`, `limit` (`total` / `distinct_by` / `consecutive_same` / `sum_of`), `deny`, and **`obligate` (Stop-Gate)** — plus native **tool-name globs** (`slack_*`, `*_delete`), **`coding/workspace-sandbox`** (bundled in `coding/strict-pack` to block all outside-workspace & unresolvable file writes/deletes even after reading), host-verified new-file creation in `coding/read-before-edit`, and **`browser/strict-active-tab`** for Chrome DevTools & Playwright MCP.
-- **Zero-Manual MCP Auto-Discovery, One-Command MCP Wrapping & Closed-Loop NL Compiler (`inspect-tools` / `wrap-mcp` / `draft --llm`)**:
-  - **Zero-argument `agents-lean inspect-tools`** automatically scans `.mcp.json`, `.cursor/mcp.json`, `.codex/config.toml`, and `.gemini/settings.json` to inspect every configured MCP server's real tool names & argument schemas, flagging typos in `AGENTS.md` with `did you mean:` hints.
-  - **`agents-lean wrap-mcp --write`** idempotently wraps unwrapped stdio MCP servers with `agents-lean proxy`, guarding Browser & WorkAgent MCP servers with zero manual JSON/TOML editing.
+- **Zero-Manual Project & User MCP Auto-Discovery, One-Command Wrapping & Closed-Loop NL Compiler (`inspect-tools` / `wrap-mcp` / `draft --llm`)**:
+  - **Zero-argument `agents-lean inspect-tools`** automatically scans both project configs (`.mcp.json`, `.cursor/mcp.json`, `.codex/config.toml`, `.gemini/settings.json`) AND user-level configs (`~/.claude.json`, `~/.cursor/mcp.json`, `~/.codex/config.toml`, `~/.gemini/settings.json`) with bounded 8s per-server timeouts, flagging typos in `AGENTS.md` with `did you mean:` hints.
+  - **`agents-lean wrap-mcp --write [--user]`** idempotently wraps unwrapped stdio MCP servers with `agents-lean proxy` (using `--workspace .` for `--user` scope so global configs never hardcode one repo path).
   - `agents-lean draft` compiles arbitrary-domain CN/EN prose directly into ```` ```agent-protocol ```` offline; add `--llm` (`ollama` / `openai` / `gemini` / `anthropic`) to inject discovered real tools and run a **3-round Lean 4 error-feedback self-repair loop**.
-- **Pure-Protocol Fast Path + Full 4-Client Pre/Post/Stop Hooks + OS Sandboxing**:
+- **Pure-Protocol Fast Path + Full 4-Client Pre/Post/Stop Hooks + Warm MCP Proxies + OS Sandboxing**:
   - ```` ```agent-protocol ```` natively supports `mode: observe | enforce`, `safe_commands:`, and `test_commands:`; Claude Code, Codex CLI, Cursor (`stop` + `afterFileEdit`), and Gemini CLI all run full **Pre + Post + Stop** enforcement with zero legacy `FenceStore` / `global.md` overhead or interference.
-  - Guard local stdio MCP (`proxy`, with optional `--os-sandbox` Seatbelt / Landlock) AND remote HTTP/HTTPS/SSE MCP servers (`proxy-http`).
+  - Local **stdio MCP (`proxy`, optional `--os-sandbox` Seatbelt / Landlock)** AND remote **Streamable HTTP / SSE MCP (`proxy-http`)** run at full parity: pure-protocol fast path reusing a persistent warm Lean 4 kernel, automatic `context_anchor` injection into successful JSON & SSE `tools/call` responses (preserving `structuredContent`), and automatic release of dangling `pending` reservations on write error or upstream crash.
 - **One-Command Host Keygen + Multi-Agent Cross-Session Lineage Verification**:
   - `agents-lean keygen` creates a `0600` local signing key (`~/.agent-guard/signing.key`) automatically signing every log entry (`sig`) and operator `$host:*` signal (`hostSig`) with RFC 2104 HMAC-SHA256.
   - `verify --all-sessions` and `report --all-sessions` verify every session log AND cryptographically check parent → child `inheritedFrom` prefixes across multi-agent swarms, with Git commit anchoring (`anchor-git`).
@@ -91,9 +91,9 @@ git clone https://github.com/elloray/agents.lean.git && cd agents.lean
 Start from ready-made bilingual templates ([`examples/AGENTS.protocol.md`](examples/AGENTS.protocol.md) / [`examples/AGENTS.protocol.zh-CN.md`](examples/AGENTS.protocol.zh-CN.md)), or preview rules immediately:
 
 ```sh
-# 1) Auto-scan project MCP configs (.mcp.json / .cursor/mcp.json / .codex/config.toml / .gemini/settings.json)
+# 1) Auto-scan project + user MCP configs (~/.claude.json / .mcp.json / .cursor / .codex / .gemini)
 agents-lean inspect-tools           # Zero args: reads REAL tools & parameter schemas automatically!
-agents-lean wrap-mcp --write        # Idempotently wraps unwrapped stdio MCP servers with `agents-lean proxy`
+agents-lean wrap-mcp --write        # Idempotently wraps unwrapped stdio MCP servers (add --user for global configs)
 
 # 2) Compile arbitrary-domain natural language into ```agent-protocol``` + Lean 4 audit
 agents-lean draft "Before deploy_k8s require helm_diff; deny slack_*; open own browser page and close tabs before stopping" --out AGENTS.md
