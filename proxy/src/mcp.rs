@@ -285,16 +285,26 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
     let use_sandbox = proto_ctx.as_ref().map(|c| c.os_sandbox).unwrap_or(false);
     let mut upstream = if use_sandbox {
         let pctx = proto_ctx.as_ref().unwrap();
-        let compiled_opt = if pctx.pure_protocol_mode {
-            None
-        } else {
-            crate::agents_md::load_policy_for_workspace(&pctx.workspace, pctx.agents_md.as_deref())
-                .ok()
-        };
-        let protected = compiled_opt
-            .as_ref()
-            .map(|c| c.policy.protected_paths.as_slice())
-            .unwrap_or(&[]);
+        let mut protected_paths: Vec<Vec<String>> = protocol::load_spec(
+            &pctx.workspace,
+            pctx.agents_md.as_deref(),
+        )
+        .ok()
+        .flatten()
+        .map(|s| protocol::extract_denied_write_paths(&s))
+        .unwrap_or_default();
+        if !pctx.pure_protocol_mode {
+            if let Ok(compiled) = crate::agents_md::load_policy_for_workspace(
+                &pctx.workspace,
+                pctx.agents_md.as_deref(),
+            ) {
+                for p in compiled.policy.protected_paths {
+                    if !protected_paths.contains(&p) {
+                        protected_paths.push(p);
+                    }
+                }
+            }
+        }
         let proto_st = protocol::status_summary(
             &pctx.workspace,
             &pctx.kernel_bin,
@@ -306,7 +316,7 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
             &pctx.workspace,
             None,
             proto_st.as_ref(),
-            protected,
+            &protected_paths,
         );
         eprintln!(
             "[agents.lean MCP OS-Sandbox] backend={} | {} | denied_writes={} | network={}",

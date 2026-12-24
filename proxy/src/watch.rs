@@ -42,34 +42,56 @@ pub fn run_watch_cockpit(
     session_filter: Option<&str>,
     once: bool,
 ) -> Result<(), String> {
-    let mut store = FenceStore::open(workspace, kernel_bin, agents_md, plugins, base_audit_path)?
-        .with_session(session_filter.map(|s| s.to_string()));
+    let proto_spec = protocol::load_spec(workspace, agents_md).ok().flatten();
+    let has_legacy = protocol::workspace_has_legacy_guard_block(workspace, agents_md);
+    let pure_protocol = proto_spec.is_some() && !has_legacy;
 
-    let st = store.status()?;
-    let enforce_mode = st["enforceMode"].as_str().unwrap_or("enforce");
-    let phase = st["state"]["phase"].as_str().unwrap_or("unrestricted");
-    let proto_active = protocol::load_spec(workspace, agents_md)
-        .ok()
-        .flatten()
-        .is_some();
+    let mut store: Option<FenceStore> = if pure_protocol {
+        None
+    } else {
+        Some(
+            FenceStore::open(workspace, kernel_bin, agents_md, plugins, base_audit_path)?
+                .with_session(session_filter.map(|s| s.to_string())),
+        )
+    };
 
     println!("=== agents.lean Live Operator Cockpit (Zero-Daemon) ===");
     println!("Workspace : {}", workspace.display());
-    println!(
-        "Engine    : {} | Mode: {enforce_mode} | Phase: {phase}",
-        if proto_active {
-            "Universal Protocol (agent-protocol) + Legacy Fence"
+    if pure_protocol {
+        let mode = if proto_spec.as_ref().map(|s| s.observe_mode).unwrap_or(false) {
+            "observe"
         } else {
-            "Legacy Fence (agent-guard)"
-        }
-    );
+            "enforce"
+        };
+        let rule_cnt = protocol::status_summary(workspace, kernel_bin, agents_md, session_filter)
+            .ok()
+            .and_then(|st| st["ruleCount"].as_u64())
+            .unwrap_or(0);
+        println!("Engine    : Universal Protocol (agent-protocol) | Mode: {mode} | Rules: {rule_cnt}");
+    } else if let Some(s) = &mut store {
+        let st = s.status()?;
+        let enforce_mode = st["enforceMode"].as_str().unwrap_or("enforce");
+        let phase = st["state"]["phase"].as_str().unwrap_or("unrestricted");
+        println!(
+            "Engine    : {} | Mode: {enforce_mode} | Phase: {phase}",
+            if proto_spec.is_some() {
+                "Universal Protocol (agent-protocol) + Legacy Fence"
+            } else {
+                "Legacy Fence (agent-guard)"
+            }
+        );
+    }
     if let Some(sf) = session_filter {
         println!("Session   : {sf}");
     } else {
         println!("Sessions  : all workspace sessions");
     }
     if !once {
-        println!("Shortcuts : [y] approve/hot-unblock | [t] test_pass | [c] reset-loop | [e [N]] extend-files | [d] declassify | [p <phase>] | [s] status | [q] quit");
+        if pure_protocol {
+            println!("Shortcuts : [y] approve/hot-unblock | [t] test_pass | [c] reset-loop | [d] declassify | [p <phase>] | [s] status | [q] quit");
+        } else {
+            println!("Shortcuts : [y] approve/hot-unblock | [t] test_pass | [c] reset-loop | [e [N]] extend-files | [d] declassify | [p <phase>] | [s] status | [q] quit");
+        }
     }
     println!("----------------------------------------------------------");
 
@@ -78,7 +100,7 @@ pub fn run_watch_cockpit(
     let mut seen_waiting: BTreeSet<String> = BTreeSet::new();
     let pending: Arc<Mutex<Option<PendingAction>>> = Arc::new(Mutex::new(None));
 
-    // Initial catch-up scan of BOTH protocol logs and legacy audit entries.
+    // Initial catch-up scan of protocol logs (and legacy audit entries only when legacy block exists).
     let mut initial_count = scan_and_print_protocol(
         workspace,
         session_filter,
@@ -87,13 +109,9 @@ pub fn run_watch_cockpit(
         &pending,
         true,
     );
-    initial_count += scan_and_print(
-        &store,
-        session_filter,
-        &mut seen_seq,
-        &pending,
-        true,
-    );
+    if let Some(s) = &store {
+        initial_count += scan_and_print(s, session_filter, &mut seen_seq, &pending, true);
+    }
     if initial_count == 0 {
         println!("[IDLE ] No protocol or audit events recorded yet. Waiting for agent activity...");
     }
@@ -119,14 +137,18 @@ pub fn run_watch_cockpit(
     let filter_bg = session_filter.map(|s| s.to_string());
 
     let poller = thread::spawn(move || {
-        let bg_store = FenceStore::open(
-            &ws_bg,
-            &k_bg,
-            md_bg.as_deref(),
-            &plugins_bg,
-            &audit_bg,
-        )
-        .ok();
+        let bg_store = if pure_protocol {
+            None
+        } else {
+            FenceStore::open(
+                &ws_bg,
+                &k_bg,
+                md_bg.as_deref(),
+                &plugins_bg,
+                &audit_bg,
+            )
+            .ok()
+        };
         while !stop_bg.load(Ordering::Relaxed) {
             let mut printed = scan_and_print_protocol(
                 &ws_bg,
@@ -191,12 +213,13 @@ pub fn run_watch_cockpit(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_cockpit_command(
     cmd: &str,
     workspace: &Path,
     kernel_bin: &Path,
     agents_md: Option<&Path>,
-    store: &mut FenceStore,
+    store: &mut Option<FenceStore>,
     pending: &Arc<Mutex<Option<PendingAction>>>,
     session_filter: Option<&str>,
 ) {
@@ -211,8 +234,10 @@ fn handle_cockpit_command(
         .or_else(|| current_pending.as_ref().map(|p| p.session_id.clone()));
     let proto_sess = target_session
         .as_deref()
-        .filter(|s| *s != DEFAULT_SESSION_ID && !s.starts_with("s-"));
-    store.set_session(target_session.clone());
+        .filter(|s| *s != DEFAULT_SESSION_ID);
+    if let Some(s) = store.as_mut() {
+        s.set_session(target_session.clone());
+    }
 
     match parts[0] {
         "y" | "yes" | "approve" => {
@@ -237,23 +262,25 @@ fn handle_cockpit_command(
                 );
                 did_any = true;
             }
-            // 2. Also grant legacy approval if a legacy tag is pending or explicitly passed
-            let legacy_tag = explicit_tag.or_else(|| match current_pending.as_ref().map(|p| &p.kind) {
-                Some(ActionKind::Approval(tag)) => Some(tag.clone()),
-                _ => None,
-            });
-            if let Some(tag) = legacy_tag {
-                match store.grant_approval(&tag) {
-                    Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-                        println!(
-                            "[OK   ] Granted legacy single-use approval '{tag}' (session={}).",
-                            target_session.as_deref().unwrap_or(DEFAULT_SESSION_ID)
-                        );
-                        did_any = true;
+            // 2. Also grant legacy approval if a legacy FenceStore is active and a tag is pending/passed
+            if let Some(s) = store.as_mut() {
+                let legacy_tag = explicit_tag.or_else(|| match current_pending.as_ref().map(|p| &p.kind) {
+                    Some(ActionKind::Approval(tag)) => Some(tag.clone()),
+                    _ => None,
+                });
+                if let Some(tag) = legacy_tag {
+                    match s.grant_approval(&tag) {
+                        Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                            println!(
+                                "[OK   ] Granted legacy single-use approval '{tag}' (session={}).",
+                                target_session.as_deref().unwrap_or(DEFAULT_SESSION_ID)
+                            );
+                            did_any = true;
+                        }
+                        Ok(resp) if !did_any => println!("[ERR  ] Approval failed: {resp}"),
+                        Err(e) if !did_any => println!("[ERR  ] Approval error: {e}"),
+                        _ => {}
                     }
-                    Ok(resp) if !did_any => println!("[ERR  ] Approval failed: {resp}"),
-                    Err(e) if !did_any => println!("[ERR  ] Approval error: {e}"),
-                    _ => {}
                 }
             }
             if did_any {
@@ -277,13 +304,16 @@ fn handle_cockpit_command(
                 println!("[OK   ] Recorded protocol '$host:test_pass' (seq=#{}).", out.seq);
                 did = true;
             }
-            if let Ok(resp) = store.record_test_pass() {
-                if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) && !did {
-                    println!("[OK   ] Recorded legacy HostEvent.recordTestPass.");
+            if let Some(s) = store.as_mut() {
+                if let Ok(resp) = s.record_test_pass() {
+                    if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) && !did {
+                        println!("[OK   ] Recorded legacy HostEvent.recordTestPass.");
+                    }
                 }
             }
         }
         "c" | "continue" | "continue-loop" => {
+            let mut did = false;
             if let Ok(Some(out)) = protocol::record_host_signal(
                 workspace,
                 kernel_bin,
@@ -293,32 +323,44 @@ fn handle_cockpit_command(
                 json!({}),
             ) {
                 println!("[OK   ] Recorded protocol '$host:reset_loop' (seq=#{}).", out.seq);
+                did = true;
             }
-            match store.reset_write_streak() {
-                Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-                    println!("[OK   ] Reset anti-loop write streak (HostEvent.resetWriteStreak).");
-                    if let Ok(mut g) = pending.lock() {
-                        *g = None;
+            if let Some(s) = store.as_mut() {
+                match s.reset_write_streak() {
+                    Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                        println!("[OK   ] Reset anti-loop write streak (HostEvent.resetWriteStreak).");
+                        did = true;
                     }
+                    Ok(resp) if !did => println!("[ERR  ] continue-loop failed: {resp}"),
+                    Err(e) if !did => println!("[ERR  ] continue-loop error: {e}"),
+                    _ => {}
                 }
-                Ok(resp) => println!("[ERR  ] continue-loop failed: {resp}"),
-                Err(e) => println!("[ERR  ] continue-loop error: {e}"),
+            }
+            if did {
+                if let Ok(mut g) = pending.lock() {
+                    *g = None;
+                }
             }
         }
         "e" | "extend" | "extend-files" => {
             let extra: u64 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(5);
-            match store.extend_blast_radius(extra) {
-                Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-                    println!("[OK   ] Extended blast-radius file cap by +{extra}.");
-                    if let Ok(mut g) = pending.lock() {
-                        *g = None;
+            if let Some(s) = store.as_mut() {
+                match s.extend_blast_radius(extra) {
+                    Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                        println!("[OK   ] Extended blast-radius file cap by +{extra}.");
+                        if let Ok(mut g) = pending.lock() {
+                            *g = None;
+                        }
                     }
+                    Ok(resp) => println!("[ERR  ] extend-files failed: {resp}"),
+                    Err(e) => println!("[ERR  ] extend-files error: {e}"),
                 }
-                Ok(resp) => println!("[ERR  ] extend-files failed: {resp}"),
-                Err(e) => println!("[ERR  ] extend-files error: {e}"),
+            } else {
+                println!("[INFO ] 'extend-files' applies to legacy agent-guard only; in agent-protocol use 'signal reset_loop' or adjust the limit rule.");
             }
         }
         "d" | "declassify" => {
+            let mut did = false;
             if let Ok(Some(out)) = protocol::record_host_signal(
                 workspace,
                 kernel_bin,
@@ -328,16 +370,23 @@ fn handle_cockpit_command(
                 json!({}),
             ) {
                 println!("[OK   ] Recorded protocol '$host:declassify' (seq=#{}).", out.seq);
+                did = true;
             }
-            match store.declassify() {
-                Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-                    println!("[OK   ] Cleared secret taint (HostEvent.declassify).");
-                    if let Ok(mut g) = pending.lock() {
-                        *g = None;
+            if let Some(s) = store.as_mut() {
+                match s.declassify() {
+                    Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                        println!("[OK   ] Cleared secret taint (HostEvent.declassify).");
+                        did = true;
                     }
+                    Ok(resp) if !did => println!("[ERR  ] declassify failed: {resp}"),
+                    Err(e) if !did => println!("[ERR  ] declassify error: {e}"),
+                    _ => {}
                 }
-                Ok(resp) => println!("[ERR  ] declassify failed: {resp}"),
-                Err(e) => println!("[ERR  ] declassify error: {e}"),
+            }
+            if did {
+                if let Ok(mut g) = pending.lock() {
+                    *g = None;
+                }
             }
         }
         "p" | "phase" => {
@@ -355,19 +404,32 @@ fn handle_cockpit_command(
             ) {
                 println!("[OK   ] Recorded protocol '$host:phase' -> '{ph}' (seq=#{}).", out.seq);
             }
-            match store.set_phase(ph) {
-                Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-                    println!("[OK   ] Switched workflow phase -> '{ph}'.");
+            if let Some(s) = store.as_mut() {
+                match s.set_phase(ph) {
+                    Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                        println!("[OK   ] Switched workflow phase -> '{ph}'.");
+                    }
+                    Ok(resp) => println!("[ERR  ] phase failed: {resp}"),
+                    Err(e) => println!("[ERR  ] phase error: {e}"),
                 }
-                Ok(resp) => println!("[ERR  ] phase failed: {resp}"),
-                Err(e) => println!("[ERR  ] phase error: {e}"),
             }
         }
         "s" | "status" => {
             if let Ok(pst) = protocol::status_summary(workspace, kernel_bin, agents_md, proto_sess) {
                 if pst["active"] == true {
+                    let mode = if protocol::load_spec(workspace, agents_md)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.observe_mode)
+                        .unwrap_or(false)
+                    {
+                        "observe"
+                    } else {
+                        "enforce"
+                    };
                     println!(
-                        "[PROTO] seq=#{} pending={} rules={}",
+                        "[PROTO] session={} mode={mode} seq=#{} pending={} rules={}",
+                        target_session.as_deref().unwrap_or(DEFAULT_SESSION_ID),
                         pst["seq"].as_u64().unwrap_or(0),
                         pst["pendingChecks"].as_u64().unwrap_or(0),
                         pst["ruleCount"].as_u64().unwrap_or(0),
@@ -379,22 +441,24 @@ fn handle_cockpit_command(
                     }
                 }
             }
-            match store.status() {
-                Ok(st) => {
-                    let s = &st["state"];
-                    println!(
-                        "[STATE] session={} mode={} phase={} steps={} tainted={} testsPassed={} files={} streak={}",
-                        st["sessionId"].as_str().unwrap_or("default"),
-                        st["enforceMode"].as_str().unwrap_or("enforce"),
-                        s["phase"].as_str().unwrap_or("unrestricted"),
-                        s["stepCount"].as_u64().unwrap_or(0),
-                        s["secretTainted"].as_bool().unwrap_or(false),
-                        s["testsPassed"].as_bool().unwrap_or(false),
-                        s["modifiedFiles"].as_array().map(|a| a.len()).unwrap_or(0),
-                        s["consecutiveSameFileWrites"].as_u64().unwrap_or(0),
-                    );
+            if let Some(s) = store.as_mut() {
+                match s.status() {
+                    Ok(st) => {
+                        let ls = &st["state"];
+                        println!(
+                            "[STATE] session={} mode={} phase={} steps={} tainted={} testsPassed={} files={} streak={}",
+                            st["sessionId"].as_str().unwrap_or("default"),
+                            st["enforceMode"].as_str().unwrap_or("enforce"),
+                            ls["phase"].as_str().unwrap_or("unrestricted"),
+                            ls["stepCount"].as_u64().unwrap_or(0),
+                            ls["secretTainted"].as_bool().unwrap_or(false),
+                            ls["testsPassed"].as_bool().unwrap_or(false),
+                            ls["modifiedFiles"].as_array().map(|a| a.len()).unwrap_or(0),
+                            ls["consecutiveSameFileWrites"].as_u64().unwrap_or(0),
+                        );
+                    }
+                    Err(e) => println!("[ERR  ] status error: {e}"),
                 }
-                Err(e) => println!("[ERR  ] status error: {e}"),
             }
         }
         "h" | "?" | "help" => {
@@ -428,7 +492,7 @@ fn scan_and_print_protocol(
     for w in protocol::list_workspace_pending_approvals(workspace) {
         let sess = w["session"].as_str().unwrap_or(DEFAULT_SESSION_ID);
         if let Some(f) = session_filter {
-            if f != sess {
+            if !protocol::same_session(workspace, f, sess) {
                 continue;
             }
         }
@@ -463,22 +527,12 @@ fn scan_and_print_protocol(
     }
 
     // 2. Tail protocol JSONL logs
-    let expected_filter_path = session_filter
-        .and_then(|f| protocol::log_path(workspace, Some(f)).ok());
     let Ok(logs) = protocol::list_workspace_protocol_logs(workspace) else {
         return printed;
     };
     for (sid, path) in logs {
         if let Some(f) = session_filter {
-            let match_exact = f == sid
-                || (f == DEFAULT_SESSION_ID && sid == DEFAULT_SESSION_ID)
-                || expected_filter_path.as_ref().map(|ep| ep == &path).unwrap_or(false)
-                || path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.contains(f))
-                    .unwrap_or(false);
-            if !match_exact {
+            if !protocol::same_session(workspace, f, &sid) {
                 continue;
             }
         }
@@ -547,7 +601,10 @@ fn scan_and_print_protocol(
                     let tool = e["event"]["call"]["tool"].as_str().unwrap_or("?");
                     println!("[PHOST] #{seq:<4} [proto:{sid}] {tool}");
                     if let Ok(mut g) = pending.lock() {
-                        if g.as_ref().map(|p| p.session_id == sid).unwrap_or(false) {
+                        if g.as_ref()
+                            .map(|p| protocol::same_session(workspace, &p.session_id, &sid))
+                            .unwrap_or(false)
+                        {
                             *g = None;
                         }
                     }

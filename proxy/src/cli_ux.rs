@@ -26,10 +26,72 @@ pub fn detect_workspace_protect_paths(workspace: &Path) -> Vec<String> {
     found
 }
 
-/// Generate a clean `AGENTS.md` ```agent-protocol``` contract tailored to `profile` and detected repo files.
-pub fn render_init_template(profile: &str, detected_paths: &[String]) -> Result<String, String> {
+/// Auto-detects standard read-only/lint/typecheck/build check commands from project manifests
+/// so Coding Agents don't hit Day-1 Safe-Exec friction while keeping the allowlist 100% explicit.
+pub fn detect_workspace_safe_commands(workspace: &Path) -> Vec<String> {
+    let mut candidates: Vec<&str> = Vec::new();
+    if workspace.join("Cargo.toml").exists() {
+        candidates.push("cargo check");
+        candidates.push("cargo clippy");
+    }
+    let pkg_json = workspace.join("package.json");
+    if pkg_json.exists() {
+        if let Ok(raw) = std::fs::read_to_string(&pkg_json) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(scripts) = val.get("scripts").and_then(|v| v.as_object()) {
+                    if scripts.contains_key("lint") {
+                        candidates.push("npm run lint");
+                    }
+                    if scripts.contains_key("typecheck") {
+                        candidates.push("npm run typecheck");
+                    }
+                }
+            }
+        }
+    }
+    if workspace.join("tsconfig.json").exists() {
+        candidates.push("npx tsc --noEmit");
+    }
+    if workspace.join("pyproject.toml").exists() || workspace.join("ruff.toml").exists() {
+        candidates.push("ruff check");
+        candidates.push("mypy");
+    }
+    if workspace.join("go.mod").exists() {
+        candidates.push("go vet");
+    }
+    if workspace.join("lakefile.toml").exists() || workspace.join("lakefile.lean").exists() {
+        candidates.push("lake build");
+    }
+
+    let mut out = Vec::new();
+    for raw in candidates {
+        if let Ok(valid) = crate::safe_exec::validate_safe_command_prefix(raw) {
+            if !out.contains(&valid) {
+                out.push(valid);
+            }
+        }
+    }
+    out
+}
+
+/// Generate a clean `AGENTS.md` ```agent-protocol``` contract tailored to `profile`,
+/// detected protected paths, and detected toolchain `safe_commands`.
+pub fn render_init_template_with_cmds(
+    profile: &str,
+    detected_paths: &[String],
+    safe_commands: &[String],
+) -> Result<String, String> {
     match profile {
         "coding" | "protocol" => {
+            let safe_line = if safe_commands.is_empty() {
+                String::new()
+            } else {
+                let items: Vec<String> = safe_commands
+                    .iter()
+                    .map(|c| serde_json::to_string(c).unwrap_or_else(|_| format!("\"{c}\"")))
+                    .collect();
+                format!("safe_commands: [{}]\n", items.join(", "))
+            };
             let protect_rule = if detected_paths.is_empty() {
                 String::new()
             } else {
@@ -54,9 +116,21 @@ presets:\n\
   - coding/test-before-stop\n\
 \n\
 context_anchor: true\n\
-{protect_rule}```\n"
+{safe_line}{protect_rule}```\n"
             ))
         }
+        other => render_init_template_inner(other, detected_paths),
+    }
+}
+
+/// Generate a clean `AGENTS.md` ```agent-protocol``` contract tailored to `profile` and detected repo files.
+#[cfg(test)]
+pub fn render_init_template(profile: &str, detected_paths: &[String]) -> Result<String, String> {
+    render_init_template_with_cmds(profile, detected_paths, &[])
+}
+
+fn render_init_template_inner(profile: &str, _detected_paths: &[String]) -> Result<String, String> {
+    match profile {
         "browser" => Ok(
             "# Browser Agent Protocol (`AGENTS.md`)\n\
 \n\
@@ -128,7 +202,12 @@ pub fn run_init(
     } else {
         Vec::new()
     };
-    let rendered = render_init_template(profile, &detected)?;
+    let safe_cmds = if matches!(profile, "coding" | "protocol") {
+        detect_workspace_safe_commands(workspace)
+    } else {
+        Vec::new()
+    };
+    let rendered = render_init_template_with_cmds(profile, &detected, &safe_cmds)?;
 
     let target: PathBuf = match out_path {
         Some(p) if p.is_absolute() => p.to_path_buf(),
@@ -166,9 +245,10 @@ pub fn run_init(
         std::fs::write(&target, &rendered)
             .map_err(|e| format!("failed writing '{}': {e}", target.display()))?;
         println!(
-            "Created '{}' (profile='{profile}', auto-detected {} protected path(s)).",
+            "Created '{}' (profile='{profile}', auto-detected {} protected path(s), {} safe command(s)).",
             target.display(),
-            detected.len()
+            detected.len(),
+            safe_cmds.len()
         );
     }
 
@@ -1263,10 +1343,62 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(!spec.presets.is_empty());
-            if profile == "coding" {
+        if profile == "coding" {
                 assert_eq!(spec.raw_rules.len(), 1);
             }
         }
+    }
+
+    #[test]
+    fn test_detect_workspace_safe_commands_toolchains() {
+        let dir = std::env::temp_dir().join(format!("ag-detect-safe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"scripts":{"lint":"eslint .","typecheck":"tsc --noEmit"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(dir.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
+        std::fs::write(dir.join("go.mod"), "module example.com/x\n").unwrap();
+        std::fs::write(dir.join("lakefile.toml"), "name = \"x\"\n").unwrap();
+
+        let cmds = detect_workspace_safe_commands(&dir);
+        for expected in [
+            "cargo check",
+            "cargo clippy",
+            "npm run lint",
+            "npm run typecheck",
+            "npx tsc --noEmit",
+            "ruff check",
+            "mypy",
+            "go vet",
+            "lake build",
+        ] {
+            assert!(cmds.contains(&expected.to_string()), "missing {expected} in {cmds:?}");
+        }
+
+        let md = render_init_template_with_cmds("coding", &["Cargo.lock".to_string()], &cmds).unwrap();
+        let spec = crate::protocol::compile_protocol_md(&md, &dir, Path::new("AGENTS.md"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(spec.safe_commands, cmds);
+
+        for c in ["cargo check", "npx tsc --noEmit", "ruff check", "go vet", "lake build"] {
+            let act = crate::safe_exec::canonicalize_shell_command_with_allowlist(
+                c,
+                &dir,
+                &spec.safe_commands,
+            );
+            assert!(
+                !matches!(act, crate::canonicalizer::CanonicalAction::Unknown { .. }),
+                "expected '{c}' to be allowed by safe_commands, got {act:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

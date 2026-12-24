@@ -221,6 +221,7 @@ fn diff_protocol_specs(
                     detail: "disabled 'allow_raw_shell' (re-enabled Safe-Exec shell barrier)".to_string(),
                 });
             }
+            diff_protocol_directives(b, h, &mut regressions, &mut hardenings);
 
             let b_init = kernel.protocol_init_fast(&b.presets, &b.raw_rules)?;
             let h_init = kernel.protocol_init_fast(&h.presets, &h.raw_rules)?;
@@ -233,6 +234,64 @@ fn diff_protocol_specs(
     }
 
     Ok(PolicyDiffReport { regressions, hardenings })
+}
+
+/// Monotonic security diff over runtime directives inside ```` ```agent-protocol ````
+/// (`mode`, `safe_commands`, `test_commands`).
+fn diff_protocol_directives(
+    base: &ProtocolSpec,
+    head: &ProtocolSpec,
+    regressions: &mut Vec<PolicyDiffItem>,
+    hardenings: &mut Vec<PolicyDiffItem>,
+) {
+    if !base.observe_mode && head.observe_mode {
+        regressions.push(PolicyDiffItem {
+            severity: "REGRESSION",
+            category: "mode".to_string(),
+            detail: "weakened agent-protocol mode from 'enforce' -> 'observe' (runtime blocks disabled!)"
+                .to_string(),
+        });
+    } else if base.observe_mode && !head.observe_mode {
+        hardenings.push(PolicyDiffItem {
+            severity: "HARDENED",
+            category: "mode".to_string(),
+            detail: "hardened agent-protocol mode from 'observe' -> 'enforce'".to_string(),
+        });
+    }
+
+    let base_sc: BTreeSet<&str> = base.safe_commands.iter().map(String::as_str).collect();
+    let head_sc: BTreeSet<&str> = head.safe_commands.iter().map(String::as_str).collect();
+    for added in head_sc.difference(&base_sc) {
+        regressions.push(PolicyDiffItem {
+            severity: "REGRESSION",
+            category: "safe_commands".to_string(),
+            detail: format!("added Safe-Exec allowlist prefix '{added}' (expands shell surface)"),
+        });
+    }
+    for removed in base_sc.difference(&head_sc) {
+        hardenings.push(PolicyDiffItem {
+            severity: "HARDENED",
+            category: "safe_commands".to_string(),
+            detail: format!("removed Safe-Exec allowlist prefix '{removed}'"),
+        });
+    }
+
+    let base_tc: BTreeSet<&str> = base.test_commands.iter().map(String::as_str).collect();
+    let head_tc: BTreeSet<&str> = head.test_commands.iter().map(String::as_str).collect();
+    for added in head_tc.difference(&base_tc) {
+        regressions.push(PolicyDiffItem {
+            severity: "REGRESSION",
+            category: "test_commands".to_string(),
+            detail: format!("added PostToolUse verified test command '{added}'"),
+        });
+    }
+    for removed in base_tc.difference(&head_tc) {
+        hardenings.push(PolicyDiffItem {
+            severity: "HARDENED",
+            category: "test_commands".to_string(),
+            detail: format!("removed PostToolUse verified test command '{removed}'"),
+        });
+    }
 }
 
 /// Semantic monotonic regression diff over Lean-expanded Universal Protocol rules.
@@ -716,5 +775,41 @@ mod tests {
         assert_eq!(diff.regressions.len(), 5);
         // Hardening: coding/test-before-stop added (1)
         assert_eq!(diff.hardenings.len(), 1);
+    }
+
+    #[test]
+    fn test_protocol_directive_diff_catches_mode_safe_and_test_regressions() {
+        let w = Path::new("/tmp/ws");
+        let base = crate::protocol::compile_protocol_md(
+            "```agent-protocol\nmode: enforce\nsafe_commands: [\"cargo check\", \"cargo clippy\"]\ntest_commands: [\"cargo test\", \"make test\"]\n```\n",
+            w,
+            Path::new("base.md"),
+        )
+        .unwrap()
+        .unwrap();
+        let head = crate::protocol::compile_protocol_md(
+            "```agent-protocol\nmode: observe\nsafe_commands: [\"cargo check\", \"make lint\"]\ntest_commands: [\"cargo test\", \"echo ok\"]\n```\n",
+            w,
+            Path::new("head.md"),
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut regs = Vec::new();
+        let mut hards = Vec::new();
+        diff_protocol_directives(&base, &head, &mut regs, &mut hards);
+        assert_eq!(regs.len(), 3); // mode observe + safe_commands make lint + test_commands echo ok
+        assert!(regs.iter().any(|r| r.category == "mode"));
+        assert!(regs.iter().any(|r| r.category == "safe_commands" && r.detail.contains("make lint")));
+        assert!(regs.iter().any(|r| r.category == "test_commands" && r.detail.contains("echo ok")));
+        assert_eq!(hards.len(), 2); // removed cargo clippy + removed make test
+
+        // Reversing direction (hardening) reports 0 regressions and 3 hardenings!
+        let mut regs2 = Vec::new();
+        let mut hards2 = Vec::new();
+        diff_protocol_directives(&head, &base, &mut regs2, &mut hards2);
+        assert_eq!(regs2.len(), 2);
+        assert_eq!(hards2.len(), 3);
+        assert!(hards2.iter().any(|h| h.category == "mode"));
     }
 }

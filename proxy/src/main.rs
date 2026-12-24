@@ -993,11 +993,38 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     cmd_preview_protocol(args)
 }
 
+fn is_pure_protocol_workspace(flags: &CommonFlags) -> bool {
+    protocol::load_spec(&flags.workspace, flags.agents_md.as_deref())
+        .ok()
+        .flatten()
+        .is_some()
+        && !protocol::workspace_has_legacy_guard_block(&flags.workspace, flags.agents_md.as_deref())
+}
+
 fn cmd_phase(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let phase = flags.positional.first().ok_or(
         "missing required <PHASE> (valid: unrestricted, explore, implement, verify, release)",
     )?;
+    if is_pure_protocol_workspace(&flags) {
+        let kb = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+        let out = protocol::record_host_signal(
+            &flags.workspace,
+            &kb,
+            flags.agents_md.as_deref(),
+            flags.session.as_deref(),
+            "phase",
+            json!({"phase": phase}),
+        )?
+        .ok_or("no active ```agent-protocol``` spec found")?;
+        println!(
+            "Recorded '$host:phase' -> '{phase}' (seq=#{}):\n{}",
+            out.seq,
+            serde_json::to_string_pretty(&json!({"ok": true, "seq": out.seq, "stateSummary": out.state_summary}))
+                .map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
     let mut store = open_store(&flags)?;
     let resp = store.set_phase(phase)?;
     if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
@@ -1044,6 +1071,29 @@ fn cmd_unlock_scope(args: &[String]) -> Result<(), String> {
 
 fn cmd_approve(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
+    if is_pure_protocol_workspace(&flags) {
+        let kb = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+        let sig_args = match flags.positional.first() {
+            Some(tag) => json!({"tag": tag}),
+            None => json!({}),
+        };
+        let out = protocol::record_host_signal(
+            &flags.workspace,
+            &kb,
+            flags.agents_md.as_deref(),
+            flags.session.as_deref(),
+            "approve",
+            sig_args,
+        )?
+        .ok_or("no active ```agent-protocol``` spec found")?;
+        println!(
+            "Recorded '$host:approve' (seq=#{}):\n{}",
+            out.seq,
+            serde_json::to_string_pretty(&json!({"ok": true, "seq": out.seq, "stateSummary": out.state_summary}))
+                .map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
     let tag = flags
         .positional
         .first()
@@ -1065,7 +1115,7 @@ fn cmd_approve(args: &[String]) -> Result<(), String> {
 }
 
 /// Trusted host test runner: executes `<TEST_CMD...>`, and ONLY if exit status == 0,
-/// injects out-of-band `HostEvent.recordTestPass` into the workspace's FenceStore.
+/// injects out-of-band `$host:test_pass` (and legacy `HostEvent.recordTestPass` when active).
 fn cmd_run_test(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     if flags.upstream.is_empty() {
@@ -1086,6 +1136,26 @@ fn cmd_run_test(args: &[String]) -> Result<(), String> {
         return Err(format!(
             "test command failed with status {status}; testsPassed remains FALSE (protected branches stay locked)"
         ));
+    }
+
+    if is_pure_protocol_workspace(&flags) {
+        let kb = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+        let out = protocol::record_host_signal(
+            &flags.workspace,
+            &kb,
+            flags.agents_md.as_deref(),
+            flags.session.as_deref(),
+            "test_pass",
+            json!({"command": flags.upstream.join(" ")}),
+        )?
+        .ok_or("no active ```agent-protocol``` spec found")?;
+        println!(
+            "[Agents.lean Host] Tests passed! Recorded trusted '$host:test_pass' (seq=#{}):\n{}",
+            out.seq,
+            serde_json::to_string_pretty(&json!({"ok": true, "seq": out.seq, "stateSummary": out.state_summary}))
+                .map_err(|e| e.to_string())?
+        );
+        return Ok(());
     }
 
     let mut store = open_store(&flags)?;
@@ -1110,6 +1180,25 @@ fn cmd_record_milestone(args: &[String]) -> Result<(), String> {
         .positional
         .first()
         .ok_or("missing <MILESTONE> name, e.g. 'agent-guard-proxy record-milestone security_scan'")?;
+    if is_pure_protocol_workspace(&flags) {
+        let kb = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+        let out = protocol::record_host_signal(
+            &flags.workspace,
+            &kb,
+            flags.agents_md.as_deref(),
+            flags.session.as_deref(),
+            "milestone",
+            json!({"name": name}),
+        )?
+        .ok_or("no active ```agent-protocol``` spec found")?;
+        println!(
+            "Recorded verified milestone '{name}' ('$host:milestone', seq=#{}):\n{}",
+            out.seq,
+            serde_json::to_string_pretty(&json!({"ok": true, "seq": out.seq, "stateSummary": out.state_summary}))
+                .map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
     let mut store = open_store(&flags)?;
     let resp = store.record_milestone(name)?;
     if let Ok(kb) = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace) {
@@ -1148,6 +1237,25 @@ fn cmd_run_milestone(args: &[String]) -> Result<(), String> {
         return Err(format!(
             "milestone command failed with status {status}; milestone '{name}' NOT recorded"
         ));
+    }
+    if is_pure_protocol_workspace(&flags) {
+        let kb = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+        let out = protocol::record_host_signal(
+            &flags.workspace,
+            &kb,
+            flags.agents_md.as_deref(),
+            flags.session.as_deref(),
+            "milestone",
+            json!({"name": name, "command": flags.upstream.join(" ")}),
+        )?
+        .ok_or("no active ```agent-protocol``` spec found")?;
+        println!(
+            "[Agents.lean Host] Milestone '{name}' verified & recorded ('$host:milestone', seq=#{}):\n{}",
+            out.seq,
+            serde_json::to_string_pretty(&json!({"ok": true, "seq": out.seq, "stateSummary": out.state_summary}))
+                .map_err(|e| e.to_string())?
+        );
+        return Ok(());
     }
     let mut store = open_store(&flags)?;
     let resp = store.record_milestone(name)?;
@@ -1280,6 +1388,9 @@ fn cmd_simulate(args: &[String]) -> Result<(), String> {
 fn cmd_repl(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    if let Some(spec) = protocol::load_spec(&flags.workspace, flags.agents_md.as_deref())? {
+        return sim::run_protocol_repl(&flags.workspace, &kernel_bin, &spec);
+    }
     let compiled = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())?;
     let plugins = merge_plugins(&compiled.plugins, &flags.plugins);
     sim::run_repl(&flags.workspace, &kernel_bin, &compiled, &plugins)
@@ -1287,6 +1398,25 @@ fn cmd_repl(args: &[String]) -> Result<(), String> {
 
 fn cmd_declassify(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
+    if is_pure_protocol_workspace(&flags) {
+        let kb = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+        let out = protocol::record_host_signal(
+            &flags.workspace,
+            &kb,
+            flags.agents_md.as_deref(),
+            flags.session.as_deref(),
+            "declassify",
+            json!({}),
+        )?
+        .ok_or("no active ```agent-protocol``` spec found")?;
+        println!(
+            "Cleared secret taint ('$host:declassify', seq=#{}):\n{}",
+            out.seq,
+            serde_json::to_string_pretty(&json!({"ok": true, "seq": out.seq, "stateSummary": out.state_summary}))
+                .map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
     let mut store = open_store(&flags)?;
     let resp = store.declassify()?;
     if let Ok(kb) = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace) {
@@ -1305,6 +1435,25 @@ fn cmd_declassify(args: &[String]) -> Result<(), String> {
 
 fn cmd_continue_loop(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
+    if is_pure_protocol_workspace(&flags) {
+        let kb = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+        let out = protocol::record_host_signal(
+            &flags.workspace,
+            &kb,
+            flags.agents_md.as_deref(),
+            flags.session.as_deref(),
+            "reset_loop",
+            json!({}),
+        )?
+        .ok_or("no active ```agent-protocol``` spec found")?;
+        println!(
+            "Reset anti-loop write streak ('$host:reset_loop', seq=#{}):\n{}",
+            out.seq,
+            serde_json::to_string_pretty(&json!({"ok": true, "seq": out.seq, "stateSummary": out.state_summary}))
+                .map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
     let mut store = open_store(&flags)?;
     let resp = store.reset_write_streak()?;
     if let Ok(kb) = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace) {
@@ -1391,9 +1540,11 @@ fn cmd_sessions(args: &[String]) -> Result<(), String> {
 fn cmd_reset(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let proto_res = protocol::reset_session(&flags.workspace, flags.session.as_deref())?;
-    // Also clean legacy FenceStore silently if present so nothing stale ever remains.
-    if let Ok(mut store) = open_store(&flags) {
-        let _ = store.reset(flags.clear_audit);
+    // Clean legacy FenceStore only when legacy `agent-guard` rules exist so pure repos stay spotless.
+    if !is_pure_protocol_workspace(&flags) {
+        if let Ok(mut store) = open_store(&flags) {
+            let _ = store.reset(flags.clear_audit);
+        }
     }
     println!(
         "Reset session cleanly:\n{}",
@@ -1802,8 +1953,26 @@ fn cmd_protocol_presets(args: &[String]) -> Result<(), String> {
 
 fn cmd_sandbox_profile(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
-    let compiled = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())?;
-    let fence_st = open_store(&flags).ok().and_then(|mut s| s.status().ok());
+    let proto_spec = protocol::load_spec(&flags.workspace, flags.agents_md.as_deref())?;
+    let has_legacy = protocol::workspace_has_legacy_guard_block(&flags.workspace, flags.agents_md.as_deref());
+    let pure_protocol = proto_spec.is_some() && !has_legacy;
+
+    let mut protected_paths: Vec<Vec<String>> = proto_spec
+        .as_ref()
+        .map(protocol::extract_denied_write_paths)
+        .unwrap_or_default();
+    let fence_st = if pure_protocol {
+        None
+    } else {
+        if let Ok(compiled) = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref()) {
+            for p in compiled.policy.protected_paths {
+                if !protected_paths.contains(&p) {
+                    protected_paths.push(p);
+                }
+            }
+        }
+        open_store(&flags).ok().and_then(|mut s| s.status().ok())
+    };
     let proto_st = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)
         .ok()
         .and_then(|kb| {
@@ -1819,7 +1988,7 @@ fn cmd_sandbox_profile(args: &[String]) -> Result<(), String> {
         &flags.workspace,
         fence_st.as_ref(),
         proto_st.as_ref(),
-        &compiled.policy.protected_paths,
+        &protected_paths,
     );
     println!("=== Agents.lean Live OS Sandbox Profile ===");
     println!("Backend         : {}", os_sandbox::backend_name());
@@ -2054,15 +2223,21 @@ fn cmd_exec(args: &[String]) -> i32 {
     }
 
     let status = if flags.os_sandbox {
-        let compiled_for_sb = if pure_protocol {
-            None
-        } else {
-            load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref()).ok()
-        };
-        let protected_paths = compiled_for_sb
+        let mut protected_paths: Vec<Vec<String>> = proto_spec
             .as_ref()
-            .map(|c| c.policy.protected_paths.as_slice())
-            .unwrap_or(&[]);
+            .map(protocol::extract_denied_write_paths)
+            .unwrap_or_default();
+        if !pure_protocol {
+            if let Ok(compiled_for_sb) =
+                load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())
+            {
+                for p in compiled_for_sb.policy.protected_paths {
+                    if !protected_paths.contains(&p) {
+                        protected_paths.push(p);
+                    }
+                }
+            }
+        }
         let fence_st = legacy_store.as_mut().and_then(|s| s.status().ok());
         let proto_st = kb_opt.as_ref().and_then(|kb| {
             protocol::status_summary(
@@ -2077,7 +2252,7 @@ fn cmd_exec(args: &[String]) -> i32 {
             &flags.workspace,
             fence_st.as_ref(),
             proto_st.as_ref(),
-            protected_paths,
+            &protected_paths,
         );
         eprintln!(
             "[agents.lean OS-Sandbox] backend={} | {} | denied_writes={} | network={}",

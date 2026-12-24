@@ -154,13 +154,26 @@ fn workspace_file_fingerprint(workspace: &Path, rel_path: &str) -> Option<String
     Some(sha256_hex(&bytes))
 }
 
-fn spec_hash(presets: &[String], rules: &[Value], adapter: &AdapterConfig, context_anchor: bool) -> String {
+fn spec_hash(
+    presets: &[String],
+    rules: &[Value],
+    adapter: &AdapterConfig,
+    context_anchor: bool,
+    allow_raw_shell: bool,
+    observe_mode: bool,
+    safe_commands: &[String],
+    test_commands: &[String],
+) -> String {
     let canonical = json!({
         "presets": presets,
         "rules": rules,
         "aliases": adapter.aliases,
         "extractors": adapter.extractors,
         "contextAnchor": context_anchor,
+        "allowRawShell": allow_raw_shell,
+        "observeMode": observe_mode,
+        "safeCommands": safe_commands,
+        "testCommands": test_commands,
     })
     .to_string();
     sha256_hex(canonical.as_bytes())
@@ -1119,7 +1132,16 @@ pub fn compile_protocol_md(
             raw_rules.push(parse_rule_item(item, workspace, &adapter.aliases)?);
         }
     }
-    let hash = spec_hash(&bundle.presets, &raw_rules, &adapter, bundle.context_anchor);
+    let hash = spec_hash(
+        &bundle.presets,
+        &raw_rules,
+        &adapter,
+        bundle.context_anchor,
+        bundle.allow_raw_shell,
+        bundle.observe_mode,
+        &bundle.safe_commands,
+        &bundle.test_commands,
+    );
     Ok(Some(ProtocolSpec {
         presets: bundle.presets,
         raw_rules,
@@ -1147,6 +1169,93 @@ impl ProtocolSpec {
         }
         out
     }
+}
+
+/// Extracts workspace-relative protected write/delete paths from `deny:` rules in `spec`
+/// so OS-level sandboxes (macOS Seatbelt / Linux Landlock) enforce the exact same file
+/// immutability invariants on pure `agent-protocol` repos!
+pub fn extract_denied_write_paths(spec: &ProtocolSpec) -> Vec<Vec<String>> {
+    fn collect_positive_paths(pred: &Value, out: &mut Vec<Vec<String>>) {
+        match pred["kind"].as_str() {
+            Some("or") => {
+                collect_positive_paths(&pred["a"], out);
+                collect_positive_paths(&pred["b"], out);
+            }
+            Some("atom") => {
+                let atom = &pred["atom"];
+                if atom["field"]["from"].as_str() != Some("arg")
+                    || atom["field"]["key"].as_str() != Some("path")
+                {
+                    return;
+                }
+                let push_rel = |raw: &str, dst: &mut Vec<Vec<String>>| {
+                    let trimmed = raw.trim().trim_start_matches("./");
+                    if trimmed.is_empty() || trimmed.starts_with('/') {
+                        return;
+                    }
+                    let segs: Vec<String> = trimmed
+                        .split('/')
+                        .filter(|s| !s.is_empty() && *s != ".")
+                        .map(String::from)
+                        .collect();
+                    if segs.is_empty() || segs.iter().any(|s| s == "..") {
+                        return;
+                    }
+                    if !dst.contains(&segs) {
+                        dst.push(segs);
+                    }
+                };
+                match atom["op"].as_str() {
+                    Some("startsWith") | Some("eq") => {
+                        if let Some(s) = atom["val"].as_str() {
+                            push_rel(s, out);
+                        }
+                    }
+                    Some("inList") => {
+                        if let Some(arr) = atom["vals"].as_array() {
+                            for v in arr {
+                                if let Some(s) = v.as_str() {
+                                    push_rel(s, out);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Conservatively skip `not` and conditional `and` clauses so unrelated predicates
+            // never cause accidental over-blocking inside the OS sandbox.
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    for rule in &spec.raw_rules {
+        if rule["kind"].as_str() != Some("deny") {
+            continue;
+        }
+        let tools = rule["target"]["tools"].as_array();
+        let covers_writes = match tools {
+            Some(arr) if arr.is_empty() => true,
+            Some(arr) => arr.iter().filter_map(|v| v.as_str()).any(|t| {
+                matches!(
+                    t,
+                    "Write"
+                        | "Edit"
+                        | "MultiEdit"
+                        | "Delete"
+                        | "NotebookEdit"
+                        | "fs_write"
+                        | "fs_delete"
+                ) || t.contains('*')
+            }),
+            None => false,
+        };
+        if covers_writes {
+            collect_positive_paths(&rule["target"]["pred"], &mut out);
+        }
+    }
+    out
 }
 
 /// Checks whether the workspace's `AGENTS.md` (and ONLY the workspace file, never legacy `global.md`)
@@ -1210,9 +1319,32 @@ pub fn load_spec(workspace: &Path, agents_md: Option<&Path>) -> Result<Option<Pr
 // O(1) Tail Seek + Atomic Snapshot + Hash-Chained Append-Only Log
 // ---------------------------------------------------------------------------------------------
 
+/// Returns `true` if `s` is already a canonical hashed session identifier (`s-<12 lowercase hex>`)
+/// emitted by `list_workspace_protocol_logs` / `agents-lean sessions`.
+pub fn is_canonical_hashed_session_id(s: &str) -> bool {
+    s.len() == 14
+        && s.starts_with("s-")
+        && s[2..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Returns `true` when `a` and `b` refer to the same protocol session log (matching raw session IDs
+/// such as `"claude-abc"` against canonical listed IDs such as `"s-9f8e7d6c5b4a"`).
+pub fn same_session(workspace: &Path, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (log_path(workspace, Some(a)), log_path(workspace, Some(b))) {
+        (Ok(pa), Ok(pb)) => pa == pb,
+        _ => false,
+    }
+}
+
 pub fn log_path(workspace: &Path, session: Option<&str>) -> Result<PathBuf, String> {
     let ws = workspace_id(workspace)?;
     let name = match session.map(str::trim).filter(|s| !s.is_empty() && *s != DEFAULT_SESSION_ID) {
+        Some(s) if is_canonical_hashed_session_id(s) => format!("{ws}-{s}.jsonl"),
         Some(s) => format!("{ws}-s-{}.jsonl", &sha256_hex(s.as_bytes())[..12]),
         None => format!("{ws}.jsonl"),
     };
@@ -4806,5 +4938,128 @@ presets: [coding/strict-pack]
         // Unsafe shell interpreter in `safe_commands:` must fail closed!
         let bad_md = "```agent-protocol\nsafe_commands: [\"bash -c\"]\n```\n";
         assert!(compile_protocol_md(bad_md, &w, Path::new("AGENTS.md")).is_err());
+    }
+
+    #[test]
+    fn test_log_path_no_double_hash_for_listed_session_id() {
+        let dir = std::env::temp_dir().join(format!("ag-sess-hash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.join("ws");
+        let rt = dir.join("rt");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+
+        let prev = std::env::var("AGENT_GUARD_HOME").ok();
+        unsafe { std::env::set_var("AGENT_GUARD_HOME", &rt) };
+
+        let raw_sess = "claude-real-session-42";
+        let p_raw = log_path(&ws, Some(raw_sess)).unwrap();
+        let fname = p_raw.file_name().unwrap().to_str().unwrap();
+        let idx = fname.rfind("-s-").unwrap();
+        let listed_sid = &fname[idx + 1..fname.len() - ".jsonl".len()];
+        assert!(is_canonical_hashed_session_id(listed_sid));
+        let p_listed = log_path(&ws, Some(listed_sid)).unwrap();
+        assert_eq!(p_raw, p_listed);
+        assert!(same_session(&ws, raw_sess, listed_sid));
+        assert!(!same_session(&ws, raw_sess, "other-session"));
+
+        // Verify a real roundtrip append via raw session then lookup via listed ID stays in 1 file.
+        std::fs::create_dir_all(p_raw.parent().unwrap()).unwrap();
+        std::fs::write(&p_raw, "").unwrap();
+        let logs = list_workspace_protocol_logs(&ws).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].0, listed_sid);
+        assert_eq!(log_path(&ws, Some(&logs[0].0)).unwrap(), p_raw);
+
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("AGENT_GUARD_HOME", v),
+                None => std::env::remove_var("AGENT_GUARD_HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_extract_denied_write_paths() {
+        let w = Path::new("/tmp/ws");
+        let md = r#"
+```agent-protocol
+- id: protect-repo-files
+  deny: Write, Edit, MultiEdit, Delete
+  when: arg.path starts_with "migrations" or arg.path starts_with "proxy/Cargo.lock" or arg.path == ".github/workflows/ci.yml"
+
+- id: protect-in-list
+  deny: Write
+  when: arg.path in ["secrets.txt", "infra/prod.tf"]
+
+- id: skip-not
+  deny: Edit
+  when: not (arg.path starts_with "src")
+
+- id: skip-read
+  deny: Read
+  when: arg.path starts_with "private"
+```
+"#;
+        let spec = compile_protocol_md(md, w, Path::new("AGENTS.md"))
+            .unwrap()
+            .unwrap();
+        let paths = extract_denied_write_paths(&spec);
+        assert_eq!(
+            paths,
+            vec![
+                vec!["migrations"],
+                vec!["proxy", "Cargo.lock"],
+                vec![".github", "workflows", "ci.yml"],
+                vec!["secrets.txt"],
+                vec!["infra", "prod.tf"],
+            ]
+        );
+    }
+
+    #[test]
+    fn test_spec_hash_tracks_runtime_safety_directives() {
+        let w = Path::new("/tmp/ws");
+        let s_enforce = compile_protocol_md(
+            "```agent-protocol\nmode: enforce\nsafe_commands: [\"cargo check\"]\ntest_commands: [\"cargo test\"]\npresets: [coding/read-before-edit]\n```\n",
+            w,
+            Path::new("AGENTS.md"),
+        )
+        .unwrap()
+        .unwrap();
+        let s_observe = compile_protocol_md(
+            "```agent-protocol\nmode: observe\nsafe_commands: [\"cargo check\"]\ntest_commands: [\"cargo test\"]\npresets: [coding/read-before-edit]\n```\n",
+            w,
+            Path::new("AGENTS.md"),
+        )
+        .unwrap()
+        .unwrap();
+        let s_raw_shell = compile_protocol_md(
+            "```agent-protocol\nmode: enforce\nallow_raw_shell: true\nsafe_commands: [\"cargo check\"]\ntest_commands: [\"cargo test\"]\npresets: [coding/read-before-edit]\n```\n",
+            w,
+            Path::new("AGENTS.md"),
+        )
+        .unwrap()
+        .unwrap();
+        let s_more_safe = compile_protocol_md(
+            "```agent-protocol\nmode: enforce\nsafe_commands: [\"cargo check\", \"make lint\"]\ntest_commands: [\"cargo test\"]\npresets: [coding/read-before-edit]\n```\n",
+            w,
+            Path::new("AGENTS.md"),
+        )
+        .unwrap()
+        .unwrap();
+        let s_more_test = compile_protocol_md(
+            "```agent-protocol\nmode: enforce\nsafe_commands: [\"cargo check\"]\ntest_commands: [\"cargo test\", \"make test\"]\npresets: [coding/read-before-edit]\n```\n",
+            w,
+            Path::new("AGENTS.md"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(s_enforce.hash, s_observe.hash);
+        assert_ne!(s_enforce.hash, s_raw_shell.hash);
+        assert_ne!(s_enforce.hash, s_more_safe.hash);
+        assert_ne!(s_enforce.hash, s_more_test.hash);
     }
 }
