@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# LeanAgentGuard One-Command Installer
+# agents.lean One-Command Installer
 #
 # Usage:
 #   # 1) Install from local built repo or prebuilt release archive:
@@ -9,10 +9,10 @@ set -euo pipefail
 #   ./scripts/install.sh --from-archive dist/lean-agent-guard-v0.4.0-darwin-arm64.tar.gz
 #
 #   # 2) Install prebuilt binary directly from GitHub Releases:
-#   curl -fsSL https://raw.githubusercontent.com/elloray/AgentCode/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/elloray/agents.lean/main/scripts/install.sh | sh
 #   VERSION=v0.4.0 INSTALL_DIR=/usr/local/bin sh install.sh
 
-REPO="${REPO:-elloray/AgentCode}"
+REPO="${REPO:-elloray/agents.lean}"
 VERSION="${VERSION:-latest}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 ARCHIVE_PATH=""
@@ -58,7 +58,7 @@ install_pair() {
 }
 
 if [[ -n "$ARCHIVE_PATH" ]]; then
-  echo "[LeanAgentGuard] Installing from archive: $ARCHIVE_PATH"
+  echo "[agents.lean] Installing from archive: $ARCHIVE_PATH"
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
   tar -xzf "$ARCHIVE_PATH" -C "$TMP_DIR"
@@ -70,7 +70,7 @@ if [[ -n "$ARCHIVE_PATH" ]]; then
   fi
   install_pair "$PROXY_BIN" "$KERNEL_BIN"
 elif [[ -f "$REPO_ROOT/proxy/target/release/agent-guard-proxy" && -f "$REPO_ROOT/kernel/.lake/build/bin/agent-guard-kernel" ]]; then
-  echo "[LeanAgentGuard] Installing locally built binaries from $REPO_ROOT"
+  echo "[agents.lean] Installing locally built binaries from $REPO_ROOT"
   install_pair \
     "$REPO_ROOT/proxy/target/release/agent-guard-proxy" \
     "$REPO_ROOT/kernel/.lake/build/bin/agent-guard-kernel"
@@ -88,7 +88,7 @@ else
     URL="https://github.com/${REPO}/releases/download/${VERSION}/lean-agent-guard-${VERSION}-${OS}-${ARCH}.tar.gz"
   fi
 
-  echo "[LeanAgentGuard] Downloading prebuilt release from $URL ..."
+  echo "[agents.lean] Downloading prebuilt release from $URL ..."
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
   curl -fsSL "$URL" -o "$TMP_DIR/release.tar.gz"
@@ -103,7 +103,7 @@ else
 fi
 
 echo ""
-echo "Installed LeanAgentGuard into $INSTALL_DIR:"
+echo "Installed agents.lean into $INSTALL_DIR:"
 echo "  - $INSTALL_DIR/agent-guard-proxy"
 echo "  - $INSTALL_DIR/agent-guard-kernel"
 
@@ -119,5 +119,5 @@ esac
 echo ""
 echo "30-second Quick Start in any project:"
 echo "  agent-guard-proxy draft \"Do not modify migrations, read before write, max 10 files\" --out AGENTS.md"
-echo "  agent-guard-proxy setup-claude --write   # or: setup-cursor --write"
+echo "  agent-guard-proxy setup-claude --write   # or: setup-codex / setup-cursor / setup-gemini --write"
 echo "  agent-guard-proxy doctor"

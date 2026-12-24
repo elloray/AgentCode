@@ -41,17 +41,19 @@ def Val.render : Val → String
 
 abbrev Fields := List (String × Val)
 
-/-- 模型发起的工具调用（调用前可见）。 -/
+/-- 模型发起的工具调用（调用前可见；`ts` 为宿主提供的单调/Unix 秒级时间戳，缺省为 0）。 -/
 structure Call where
   tool : String
   args : Fields
+  ts   : Nat := 0
   deriving DecidableEq, Repr
 
-/-- 已执行完毕并提交进日志的事件（`ok = false` 表示执行失败）。 -/
+/-- 已执行完毕并提交进日志的事件（`ok = false` 表示执行失败；`ts` 为提交秒级时间戳）。 -/
 structure Event where
   call : Call
   ok   : Bool
   out  : Fields
+  ts   : Nat := 0
   deriving DecidableEq, Repr
 
 /-- 引用调用参数或执行返回值字段。 -/
@@ -69,7 +71,19 @@ def Event.get (e : Event) : Field → Option Val
   | .out k => e.out.lookup k
 
 def Call.asEvent (c : Call) : Event :=
-  { call := c, ok := true, out := [] }
+  { call := c, ok := true, out := [], ts := c.ts }
+
+/-- 判断带 TTL 时效的前置证据在 `nowTs` 时刻是否仍新鲜（回拨/未来伪造时间戳一律 fail-closed）。 -/
+def isFresh (ttlOpt : Option Nat) (evTs nowTs : Nat) : Bool :=
+  match ttlOpt with
+  | none => true
+  | some ttl => decide (evTs ≤ nowTs ∧ nowTs - evTs ≤ ttl)
+
+/-- 从调用参数提取非负整数（用于 `sumOf` 聚合预算；缺失或负数返回 `none` 触发 fail-closed）。 -/
+def callNumNat (c : Call) (k : String) : Option Nat :=
+  match c.args.lookup k with
+  | some (.num n) => if n >= 0 then some n.toNat else none
+  | _ => none
 
 /-- 原子字段谓词。 -/
 inductive AtomPred where
@@ -170,11 +184,12 @@ structure Binding where
   invalidateField : Option Field := none
   deriving DecidableEq, Repr
 
-/-- `limit` 规则的计数模式。 -/
+/-- `limit` 规则的计数 / 聚合模式。 -/
 inductive LimitMode where
   | total
   | distinctBy (argKey : String)
   | consecutiveSame (argKey : String)
+  | sumOf (argKey : String)
   deriving DecidableEq, Repr
 
 /-- 工作流状态转移：在 `fromState`（或 `"*"` 任意状态）遇到匹配 `onEvent` 的成功事件后转入 `toState`。 -/
@@ -186,18 +201,20 @@ structure WorkflowTransition where
 
 /-- 通用规则的 5 种正交语义原语。 -/
 inductive RuleKind where
-  /-- 1. 带失效与可选单次消费的前置依赖（Past-LTL Since + Binding）。 -/
+  /-- 1. 带失效、可选单次消费与可选 TTL 时效的前置依赖（Past-LTL Since + Binding + Freshness）。 -/
   | requireSince
       (target        : Pattern)
       (need          : Pattern)
       (bind          : Option Binding := none)
       (invalidatedBy : Option Pattern := none)
       (consumeOnce   : Bool := false)
-  /-- 2. 因果禁忌 / 泛化污点隔离（`trigger` 发生后禁止 `forbidden`，直到 `clearedBy`）。 -/
+      (validForSecs  : Option Nat := none)
+  /-- 2. 因果禁忌 / 泛化污点隔离（`trigger` 发生后禁止 `forbidden`，可选按字段绑定隔离与受信任解除）。 -/
   | forbidAfter
       (trigger   : Pattern)
       (forbidden : Pattern)
       (clearedBy : Option Pattern := none)
+      (bind      : Option Binding := none)
   /-- 3. 用户自定义多阶段工作流状态机。 -/
   | workflow
       (initial       : String)
@@ -301,7 +318,96 @@ def specSinceBoundCount (target need : Pattern) (b : Binding) (invOpt : Option P
       let added := if isBoundWitness need b v e then prev + 1 else prev
       if isBoundConsume target b v e then added - 1 else added
 
-/-- 规范语义 2：`forbidAfter` 禁忌当前是否处于激活态。 -/
+/-- 在带 TTL 的无绑定单次消费袋中移除一条对 `nowTs` 仍新鲜（或最旧）的凭证。 -/
+def removeOneFreshTs (ttl nowTs : Nat) : List Nat → List Nat
+  | [] => []
+  | t :: rest => if isFresh (some ttl) t nowTs then rest else t :: removeOneFreshTs ttl nowTs rest
+
+/-- 在带 TTL 的绑定单次消费袋中移除一条匹配 `v` 且新鲜的凭证。 -/
+def removeOneFreshValTs (ttl nowTs : Nat) (v : Val) : List (Val × Nat) → List (Val × Nat)
+  | [] => []
+  | (w, t) :: rest =>
+    if w == v && isFresh (some ttl) t nowTs then rest else (w, t) :: removeOneFreshValTs ttl nowTs v rest
+
+def upsertValTs (v : Val) (t : Nat) (xs : List (Val × Nat)) : List (Val × Nat) :=
+  (v, t) :: xs.filter (fun p => p.1 != v)
+
+def removeValTs (v : Val) (xs : List (Val × Nat)) : List (Val × Nat) :=
+  xs.filter (fun p => p.1 != v)
+
+/-- 规范语义 1e：带 TTL、无绑定、非消费 `requireSince`（最近一次有效证据的时间戳）。 -/
+def specSinceLatestTs (need : Pattern) (invOpt : Option Pattern) : List Event → Option Nat
+  | [] => none
+  | e :: older =>
+    if isUnboundInvalid invOpt e then none
+    else if matchesEvent need e then some e.ts
+    else specSinceLatestTs need invOpt older
+
+/-- 带 TTL、无绑定、单次消费单步迁移（Spec 与 Fast 共用同一纯函数）。 -/
+def stepTimedTsBag (target need : Pattern) (invOpt : Option Pattern) (ttl : Nat)
+    (prev : List Nat) (e : Event) : List Nat :=
+  if isUnboundInvalid invOpt e then []
+  else
+    let added := if matchesEvent need e then e.ts :: prev else prev
+    if matchesEvent target e then removeOneFreshTs ttl e.ts added else added
+
+def specSinceTimedBag (target need : Pattern) (invOpt : Option Pattern) (ttl : Nat) :
+    List Event → List Nat
+  | [] => []
+  | e :: older => stepTimedTsBag target need invOpt ttl (specSinceTimedBag target need invOpt ttl older) e
+
+/-- 规范语义 1f：带 TTL、有绑定、非消费 `requireSince`（绑定值 `v` 最近一次有效证据时间戳）。 -/
+def specSinceBoundLatestTs (need : Pattern) (b : Binding) (invOpt : Option Pattern) (v : Val) :
+    List Event → Option Nat
+  | [] => none
+  | e :: older =>
+    if isBoundInvalid invOpt b v e then none
+    else if isBoundWitness need b v e then some e.ts
+    else specSinceBoundLatestTs need b invOpt v older
+
+/-- 带 TTL、有绑定、单次消费单步迁移（Spec 与 Fast 共用同一纯函数）。 -/
+def stepTimedValTsBag (target need : Pattern) (b : Binding) (invOpt : Option Pattern) (ttl : Nat)
+    (prev : List (Val × Nat)) (e : Event) : List (Val × Nat) :=
+  match invOpt with
+  | some inv =>
+    if matchesEvent inv e && b.invalidateField.isNone then []
+    else
+      let afterInv :=
+        if !matchesEvent inv e then prev
+        else match b.invalidateField with
+          | none => []
+          | some f => match e.get f with | some w => removeValTs w prev | none => prev
+      let afterAdd :=
+        if matchesEvent need e then
+          match e.get b.earlierField with
+          | some w => if isBoundInvalid invOpt b w e then afterInv else (w, e.ts) :: afterInv
+          | none => afterInv
+        else afterInv
+      if matchesEvent target e then
+        match e.call.args.lookup b.targetArg with
+        | some w => if isBoundInvalid invOpt b w e then afterAdd else removeOneFreshValTs ttl e.ts w afterAdd
+        | none => afterAdd
+      else afterAdd
+  | none =>
+    let afterAdd :=
+      if matchesEvent need e then
+        match e.get b.earlierField with
+        | some w => (w, e.ts) :: prev
+        | none => prev
+      else prev
+    if matchesEvent target e then
+      match e.call.args.lookup b.targetArg with
+      | some w => removeOneFreshValTs ttl e.ts w afterAdd
+      | none => afterAdd
+    else afterAdd
+
+def specSinceBoundTimedBag (target need : Pattern) (b : Binding) (invOpt : Option Pattern) (ttl : Nat) :
+    List Event → List (Val × Nat)
+  | [] => []
+  | e :: older =>
+    stepTimedValTsBag target need b invOpt ttl (specSinceBoundTimedBag target need b invOpt ttl older) e
+
+/-- 规范语义 2a：`forbidAfter` 无绑定禁忌当前是否处于激活态。 -/
 def specForbidActive (trigger : Pattern) (clearedBy : Option Pattern) : List Event → Bool
   | [] => false
   | e :: older =>
@@ -313,6 +419,15 @@ def specForbidActive (trigger : Pattern) (clearedBy : Option Pattern) : List Eve
     | none =>
       if matchesEvent trigger e then true
       else specForbidActive trigger none older
+
+/-- 规范语义 2b：`forbidAfter` 字段绑定禁忌（按实体/页签/租户值 `v` 精准隔离）。 -/
+def specForbidBoundActive (trigger : Pattern) (b : Binding) (clearedBy : Option Pattern) (v : Val) :
+    List Event → Bool
+  | [] => false
+  | e :: older =>
+    if isBoundInvalid clearedBy b v e then false
+    else if isBoundWitness trigger b v e then true
+    else specForbidBoundActive trigger b clearedBy v older
 
 /-- 规范语义 3：工作流单步状态转移。 -/
 def wfStep (transitions : List WorkflowTransition) (cur : String) (e : Event) : String :=
@@ -363,25 +478,61 @@ def specLimitStreak (target : Pattern) (argKey : String) (resetBy : Option Patte
         | none => prev
       else prev
 
+/-- 规范语义 4d：`limit` 数值聚合上限（`sumOf argKey`，累计非负数值字段总和）。 -/
+def specLimitSum (target : Pattern) (argKey : String) (resetBy : Option Pattern) : List Event → Nat
+  | [] => 0
+  | e :: older =>
+    if isUnboundInvalid resetBy e then 0
+    else specLimitSum target argKey resetBy older +
+      (if matchesEvent target e then (callNumNat e.call argKey).getD 0 else 0)
+
 /-- 单条规则的参考检查器（全量日志规范）。 -/
 def check (r : Rule) (hist : List Event) (c : Call) : Bool :=
   match r.kind with
-  | .requireSince target need bindOpt invOpt consumeOnce =>
+  | .requireSince target need bindOpt invOpt consumeOnce ttlOpt =>
     if !matchesCall target c then true
     else
-      match bindOpt with
+      match ttlOpt with
       | none =>
-        if consumeOnce then specSinceCount target need invOpt hist > 0
-        else specSinceFlag need invOpt hist
+        match bindOpt with
+        | none =>
+          if consumeOnce then specSinceCount target need invOpt hist > 0
+          else specSinceFlag need invOpt hist
+        | some b =>
+          match c.args.lookup b.targetArg with
+          | none => false
+          | some v =>
+            if consumeOnce then specSinceBoundCount target need b invOpt v hist > 0
+            else specSinceBoundFlag need b invOpt v hist
+      | some ttl =>
+        match bindOpt with
+        | none =>
+          if consumeOnce then
+            (specSinceTimedBag target need invOpt ttl hist).any (fun t => isFresh (some ttl) t c.ts)
+          else
+            match specSinceLatestTs need invOpt hist with
+            | some t => isFresh (some ttl) t c.ts
+            | none => false
+        | some b =>
+          match c.args.lookup b.targetArg with
+          | none => false
+          | some v =>
+            if consumeOnce then
+              (specSinceBoundTimedBag target need b invOpt ttl hist).any
+                (fun (w, t) => w == v && isFresh (some ttl) t c.ts)
+            else
+              match specSinceBoundLatestTs need b invOpt v hist with
+              | some t => isFresh (some ttl) t c.ts
+              | none => false
+  | .forbidAfter trigger forbidden clearedBy bindOpt =>
+    if !matchesCall forbidden c then true
+    else
+      match bindOpt with
+      | none => !specForbidActive trigger clearedBy hist
       | some b =>
         match c.args.lookup b.targetArg with
         | none => false
-        | some v =>
-          if consumeOnce then specSinceBoundCount target need b invOpt v hist > 0
-          else specSinceBoundFlag need b invOpt v hist
-  | .forbidAfter trigger forbidden clearedBy =>
-    if !matchesCall forbidden c then true
-    else !specForbidActive trigger clearedBy hist
+        | some v => !specForbidBoundActive trigger b clearedBy v hist
   | .workflow initial transitions forbidInState =>
     let cur := specWfState initial transitions hist
     !(forbidInState.any fun (st, pat) => (st == "*" || st == cur) && matchesCall pat c)
@@ -400,6 +551,10 @@ def check (r : Rule) (hist : List Event) (c : Call) : Bool :=
         match c.args.lookup k with
         | some v => !(lastOpt == some v && streak >= maxCount)
         | none => true
+      | .sumOf k =>
+        match callNumNat c k with
+        | some amt => specLimitSum target k resetBy hist + amt ≤ maxCount
+        | none => false
   | .deny target =>
     !matchesCall target c
 
@@ -526,7 +681,7 @@ theorem forbidAfter_blocks_after_trigger (id : String) (msg : Option String)
     (hnotClearTrig : match clearedBy with | some cl => matchesEvent cl trig = false | none => true)
     (hnoClear : ∀ x ∈ pre, match clearedBy with | some cl => matchesEvent cl x = false | none => true)
     (hforb : matchesCall forbidden c = true) :
-    check ⟨id, .forbidAfter trigger forbidden clearedBy, msg⟩ (pre ++ trig :: post) c = false := by
+    check ⟨id, .forbidAfter trigger forbidden clearedBy none, msg⟩ (pre ++ trig :: post) c = false := by
   have hact : specForbidActive trigger clearedBy (pre ++ trig :: post) = true := by
     cases clearedBy with
     | none =>
@@ -550,11 +705,142 @@ theorem forbidAfter_blocks_after_trigger (id : String) (msg : Option String)
         · simp [hmt, ih (fun x hx => hnoClear x (List.mem_cons_of_mem _ hx))]
   simp [check, hforb, hact]
 
+/-- 定理 P3b（`forbidAfter` 字段绑定实体级污点隔离可靠性，零 `sorry`）：
+    若历史上对实体 `v` 触发了 `trigger`（且自身及后续事件未对该实体解除），
+    则携带 `b.targetArg = v` 且匹配 `forbidden` 的调用必被拦截。 -/
+theorem forbidAfter_bound_blocks_after_trigger (id : String) (msg : Option String)
+    (trigger forbidden : Pattern) (clearedBy : Option Pattern) (b : Binding)
+    (v : Val) (pre : List Event) (trig : Event) (post : List Event) (c : Call)
+    (htrig : matchesEvent trigger trig = true)
+    (hval : trig.get b.earlierField = some v)
+    (hnotClearTrig : isBoundInvalid clearedBy b v trig = false)
+    (hnoClear : ∀ x ∈ pre, isBoundInvalid clearedBy b v x = false)
+    (hforb : matchesCall forbidden c = true)
+    (hcarg : c.args.lookup b.targetArg = some v) :
+    check ⟨id, .forbidAfter trigger forbidden clearedBy (some b), msg⟩ (pre ++ trig :: post) c = false := by
+  have hact : specForbidBoundActive trigger b clearedBy v (pre ++ trig :: post) = true := by
+    induction pre with
+    | nil =>
+      simp only [List.nil_append, specForbidBoundActive, hnotClearTrig, Bool.false_eq_true, ↓reduceIte]
+      have hw : isBoundWitness trigger b v trig = true := by
+        simp [isBoundWitness, htrig, hval]
+      simp [hw]
+    | cons hd tl ih =>
+      simp only [List.cons_append, specForbidBoundActive]
+      have hhd : isBoundInvalid clearedBy b v hd = false := hnoClear hd List.mem_cons_self
+      simp only [hhd, Bool.false_eq_true, ↓reduceIte]
+      by_cases hw : isBoundWitness trigger b v hd = true
+      · simp [hw]
+      · simp [hw, ih (fun x hx => hnoClear x (List.mem_cons_of_mem _ hx))]
+  simp [check, hforb, hcarg, hact]
+
 /-- 定理 P4（`deny` 无条件护栏可靠性）：匹配 `deny` 规则的调用绝不会被放行。 -/
 theorem deny_rule_blocks (id : String) (msg : Option String) (target : Pattern)
     (hist : List Event) (c : Call) (hm : matchesCall target c = true) :
     check ⟨id, .deny target, msg⟩ hist c = false := by
   simp [check, hm]
+
+/-- 定理 P5（`sumOf` 缺失/负数 fail-closed 定理）：对 `sumOf` 聚合预算规则，缺失数值参数或传入负数必被拦。 -/
+theorem sumOf_negative_or_missing_blocks (id : String) (msg : Option String)
+    (target : Pattern) (maxCount : Nat) (k : String) (resetBy : Option Pattern)
+    (hist : List Event) (c : Call)
+    (hm : matchesCall target c = true)
+    (hnone : callNumNat c k = none) :
+    check ⟨id, .limit target maxCount (.sumOf k) resetBy, msg⟩ hist c = false := by
+  simp [check, hm, hnone]
+
+/-- 定理 P6（TTL 无绑定新鲜证据存在性）：若 `specSinceLatestTs = some t` 且对 `nowTs` 新鲜，
+    则历史中必存在一次执行成功（`ok = true`）的前置事件 `e`，其后无失效事件，且 `e.ts ≤ nowTs ∧ nowTs - e.ts ≤ ttl`。 -/
+theorem sinceLatestTs_implies_fresh_ok_witness (need : Pattern) (invOpt : Option Pattern)
+    (ttl nowTs t : Nat) (hok : need.requireOk = true) (hist : List Event)
+    (h : specSinceLatestTs need invOpt hist = some t)
+    (hfresh : isFresh (some ttl) t nowTs = true) :
+    ∃ pre e post, hist = pre ++ e :: post ∧
+      matchesEvent need e = true ∧ e.ok = true ∧
+      e.ts ≤ nowTs ∧ nowTs - e.ts ≤ ttl ∧
+      ∀ x ∈ pre, isUnboundInvalid invOpt x = false := by
+  have hbounds : t ≤ nowTs ∧ nowTs - t ≤ ttl := by
+    unfold isFresh at hfresh
+    exact of_decide_eq_true hfresh
+  induction hist with
+  | nil => simp [specSinceLatestTs] at h
+  | cons hd tl ih =>
+    unfold specSinceLatestTs at h
+    cases hinv : isUnboundInvalid invOpt hd with
+    | true => simp [hinv] at h
+    | false =>
+      simp only [hinv, Bool.false_eq_true, ↓reduceIte] at h
+      cases hneed : matchesEvent need hd with
+      | true =>
+        simp only [hneed, ↓reduceIte, Option.some.injEq] at h
+        subst h
+        have hdok : hd.ok = true := by
+          unfold matchesEvent at hneed
+          simp [hok] at hneed
+          exact hneed.1.1
+        exact ⟨[], hd, tl, rfl, hneed, hdok, hbounds.1, hbounds.2, fun _ hm => by cases hm⟩
+      | false =>
+        simp only [hneed, Bool.false_eq_true, ↓reduceIte] at h
+        obtain ⟨pre, e, post, hsplit, hme, heok, hle, hdiff, hnoinv⟩ := ih h
+        refine ⟨hd :: pre, e, post, by simp [hsplit], hme, heok, hle, hdiff, ?_⟩
+        intro x hx
+        cases hx with
+        | head => exact hinv
+        | tail _ ht => exact hnoinv x ht
+
+/-- 定理 P7（TTL 超时必拦定理）：若最近一次证据时间戳 `t` 已超过有效期（`nowTs > t + ttl`），
+    则 `requireSince` 规则数学上必然拦截该调用。 -/
+theorem ttl_expired_blocks (id : String) (msg : Option String)
+    (target need : Pattern) (invOpt : Option Pattern) (ttl t : Nat)
+    (hist : List Event) (c : Call)
+    (hm : matchesCall target c = true)
+    (hts : specSinceLatestTs need invOpt hist = some t)
+    (hexp : c.ts > t + ttl) :
+    check ⟨id, .requireSince target need none invOpt false (some ttl), msg⟩ hist c = false := by
+  simp only [check, hm, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hts, isFresh]
+  apply decide_eq_false
+  omega
+
+/-- 定理 P8（TTL 有绑定新鲜证据存在性）：绑定 TTL 规则放行时，必存在匹配绑定值 `v` 且未失效、未过期的成功前置事件。 -/
+theorem sinceBoundLatestTs_implies_fresh_ok_witness (need : Pattern) (b : Binding)
+    (invOpt : Option Pattern) (v : Val) (ttl nowTs t : Nat) (hok : need.requireOk = true)
+    (hist : List Event) (h : specSinceBoundLatestTs need b invOpt v hist = some t)
+    (hfresh : isFresh (some ttl) t nowTs = true) :
+    ∃ pre e post, hist = pre ++ e :: post ∧
+      matchesEvent need e = true ∧ e.ok = true ∧ e.get b.earlierField = some v ∧
+      e.ts ≤ nowTs ∧ nowTs - e.ts ≤ ttl ∧
+      ∀ x ∈ pre, isBoundInvalid invOpt b v x = false := by
+  have hbounds : t ≤ nowTs ∧ nowTs - t ≤ ttl := by
+    unfold isFresh at hfresh
+    exact of_decide_eq_true hfresh
+  induction hist with
+  | nil => simp [specSinceBoundLatestTs] at h
+  | cons hd tl ih =>
+    unfold specSinceBoundLatestTs at h
+    cases hinv : isBoundInvalid invOpt b v hd with
+    | true => simp [hinv] at h
+    | false =>
+      simp only [hinv, Bool.false_eq_true, ↓reduceIte] at h
+      cases hw : isBoundWitness need b v hd with
+      | true =>
+        simp only [hw, ↓reduceIte, Option.some.injEq] at h
+        subst h
+        unfold isBoundWitness at hw
+        simp only [Bool.and_eq_true, beq_iff_eq] at hw
+        have hdok : hd.ok = true := by
+          have hme := hw.1
+          unfold matchesEvent at hme
+          simp [hok] at hme
+          exact hme.1.1
+        exact ⟨[], hd, tl, rfl, hw.1, hdok, hw.2, hbounds.1, hbounds.2, fun _ hm => by cases hm⟩
+      | false =>
+        simp only [hw, Bool.false_eq_true, ↓reduceIte] at h
+        obtain ⟨pre, e, post, hsplit, hme, heok, hget, hle, hdiff, hnoinv⟩ := ih h
+        refine ⟨hd :: pre, e, post, by simp [hsplit], hme, heok, hget, hle, hdiff, ?_⟩
+        intro x hx
+        cases hx with
+        | head => exact hinv
+        | tail _ ht => exact hnoinv x ht
 
 /-! ## 5. O(1) 增量索引引擎 (`FastState`) 与等价性主定理 -/
 
@@ -567,121 +853,191 @@ inductive RuleState where
   | valBag (vals : List Val)
   | wf (current : String)
   | streak (last : Option Val) (n : Nat)
+  | optTs (ts : Option Nat)
+  | tsBag (tsList : List Nat)
+  | valTsMap (entries : List (Val × Nat))
+  | valTsBag (entries : List (Val × Nat))
   deriving DecidableEq, Repr
 
 def initRuleState (r : Rule) : RuleState :=
   match r.kind with
-  | .requireSince _ _ bindOpt _ consumeOnce =>
-    match bindOpt with
-    | none => if consumeOnce then .count 0 else .flag false
-    | some _ => if consumeOnce then .valBag [] else .valSet []
-  | .forbidAfter _ _ _ => .flag false
+  | .requireSince _ _ bindOpt _ consumeOnce ttlOpt =>
+    match ttlOpt with
+    | none =>
+      match bindOpt with
+      | none => if consumeOnce then .count 0 else .flag false
+      | some _ => if consumeOnce then .valBag [] else .valSet []
+    | some _ =>
+      match bindOpt with
+      | none => if consumeOnce then .tsBag [] else .optTs none
+      | some _ => if consumeOnce then .valTsBag [] else .valTsMap []
+  | .forbidAfter _ _ _ none => .flag false
+  | .forbidAfter _ _ _ (some _) => .valSet []
   | .workflow initial _ _ => .wf initial
   | .limit _ _ mode _ =>
     match mode with
     | .total => .count 0
     | .distinctBy _ => .valSet []
     | .consecutiveSame _ => .streak none 0
+    | .sumOf _ => .count 0
   | .deny _ => .stateless
 
 /-- 当新事件 `e` 提交后，增量更新单条规则的 `RuleState`（O(1) / O(|active|)）。 -/
 def stepRuleState (r : Rule) (st : RuleState) (e : Event) : RuleState :=
   match r.kind with
-  | .requireSince target need bindOpt invOpt consumeOnce =>
-    match bindOpt with
+  | .requireSince target need bindOpt invOpt consumeOnce ttlOpt =>
+    match ttlOpt with
     | none =>
-      if consumeOnce then
-        let prev := match st with | .count n => n | _ => 0
-        if isUnboundInvalid invOpt e then .count 0
-        else
-          let added := if matchesEvent need e then prev + 1 else prev
-          .count (if matchesEvent target e then added - 1 else added)
-      else
-        let prev := match st with | .flag b => b | _ => false
-        if isUnboundInvalid invOpt e then .flag false
-        else if matchesEvent need e then .flag true
-        else .flag prev
-    | some b =>
-      if consumeOnce then
-        let prev := match st with | .valBag xs => xs | _ => []
-        let afterInv :=
-          match invOpt with
-          | none => prev
-          | some inv =>
-            if !matchesEvent inv e then prev
-            else
-              match b.invalidateField with
-              | none => []
-              | some f =>
-                match e.get f with
-                | some w => removeAll w prev
-                | none => prev
-        -- Check whether e invalidated a specific value w so witness/consume obey exact spec precedence:
-        -- In spec: if isBoundInvalid invOpt b v e then 0 else (prev + witness - consume)
-        -- Notice: if invOpt matches e with invalidateField = none, ALL values become 0!
-        match invOpt with
-        | some inv =>
-          if matchesEvent inv e && b.invalidateField.isNone then
-            .valBag []
+      match bindOpt with
+      | none =>
+        if consumeOnce then
+          let prev := match st with | .count n => n | _ => 0
+          if isUnboundInvalid invOpt e then .count 0
           else
+            let added := if matchesEvent need e then prev + 1 else prev
+            .count (if matchesEvent target e then added - 1 else added)
+        else
+          let prev := match st with | .flag b => b | _ => false
+          if isUnboundInvalid invOpt e then .flag false
+          else if matchesEvent need e then .flag true
+          else .flag prev
+      | some b =>
+        if consumeOnce then
+          let prev := match st with | .valBag xs => xs | _ => []
+          let afterInv :=
+            match invOpt with
+            | none => prev
+            | some inv =>
+              if !matchesEvent inv e then prev
+              else
+                match b.invalidateField with
+                | none => []
+                | some f =>
+                  match e.get f with
+                  | some w => removeAll w prev
+                  | none => prev
+          match invOpt with
+          | some inv =>
+            if matchesEvent inv e && b.invalidateField.isNone then
+              .valBag []
+            else
+              let afterAdd :=
+                if matchesEvent need e then
+                  match e.get b.earlierField with
+                  | some w => if isBoundInvalid invOpt b w e then afterInv else w :: afterInv
+                  | none => afterInv
+                else afterInv
+              let afterCons :=
+                if matchesEvent target e then
+                  match e.call.args.lookup b.targetArg with
+                  | some w => if isBoundInvalid invOpt b w e then afterAdd else removeOne w afterAdd
+                  | none => afterAdd
+                else afterAdd
+              .valBag afterCons
+          | none =>
             let afterAdd :=
               if matchesEvent need e then
                 match e.get b.earlierField with
-                | some w => if isBoundInvalid invOpt b w e then afterInv else w :: afterInv
-                | none => afterInv
-              else afterInv
+                | some w => w :: prev
+                | none => prev
+              else prev
             let afterCons :=
               if matchesEvent target e then
                 match e.call.args.lookup b.targetArg with
-                | some w => if isBoundInvalid invOpt b w e then afterAdd else removeOne w afterAdd
+                | some w => removeOne w afterAdd
                 | none => afterAdd
               else afterAdd
             .valBag afterCons
-        | none =>
+        else
+          let prev := match st with | .valSet xs => xs | _ => []
           let afterAdd :=
             if matchesEvent need e then
               match e.get b.earlierField with
-              | some w => w :: prev
+              | some w => insertUnique w prev
               | none => prev
             else prev
-          let afterCons :=
-            if matchesEvent target e then
-              match e.call.args.lookup b.targetArg with
-              | some w => removeOne w afterAdd
-              | none => afterAdd
-            else afterAdd
-          .valBag afterCons
-      else
-        let prev := match st with | .valSet xs => xs | _ => []
-        let afterAdd :=
-          if matchesEvent need e then
-            match e.get b.earlierField with
-            | some w => insertUnique w prev
-            | none => prev
-          else prev
-        let afterInv :=
-          match invOpt with
-          | none => afterAdd
-          | some inv =>
-            if !matchesEvent inv e then afterAdd
-            else
-              match b.invalidateField with
-              | none => []
-              | some f =>
-                match e.get f with
-                | some w => removeAll w afterAdd
-                | none => afterAdd
-        .valSet afterInv
-  | .forbidAfter trigger _ clearedBy =>
-    let prev := match st with | .flag b => b | _ => false
-    match clearedBy with
-    | some cl =>
-      if matchesEvent cl e then .flag false
-      else if matchesEvent trigger e then .flag true
-      else .flag prev
+          let afterInv :=
+            match invOpt with
+            | none => afterAdd
+            | some inv =>
+              if !matchesEvent inv e then afterAdd
+              else
+                match b.invalidateField with
+                | none => []
+                | some f =>
+                  match e.get f with
+                  | some w => removeAll w afterAdd
+                  | none => afterAdd
+          .valSet afterInv
+    | some ttl =>
+      match bindOpt with
+      | none =>
+        if consumeOnce then
+          let prev := match st with | .tsBag xs => xs | _ => []
+          .tsBag (stepTimedTsBag target need invOpt ttl prev e)
+        else
+          let prev := match st with | .optTs o => o | _ => none
+          if isUnboundInvalid invOpt e then .optTs none
+          else if matchesEvent need e then .optTs (some e.ts)
+          else .optTs prev
+      | some b =>
+        if consumeOnce then
+          let prev := match st with | .valTsBag xs => xs | _ => []
+          .valTsBag (stepTimedValTsBag target need b invOpt ttl prev e)
+        else
+          let prev := match st with | .valTsMap xs => xs | _ => []
+          let afterAdd :=
+            if matchesEvent need e then
+              match e.get b.earlierField with
+              | some w => upsertValTs w e.ts prev
+              | none => prev
+            else prev
+          let afterInv :=
+            match invOpt with
+            | none => afterAdd
+            | some inv =>
+              if !matchesEvent inv e then afterAdd
+              else
+                match b.invalidateField with
+                | none => []
+                | some f =>
+                  match e.get f with
+                  | some w => removeValTs w afterAdd
+                  | none => afterAdd
+          .valTsMap afterInv
+  | .forbidAfter trigger _ clearedBy bindOpt =>
+    match bindOpt with
     | none =>
-      if matchesEvent trigger e then .flag true
-      else .flag prev
+      let prev := match st with | .flag b => b | _ => false
+      match clearedBy with
+      | some cl =>
+        if matchesEvent cl e then .flag false
+        else if matchesEvent trigger e then .flag true
+        else .flag prev
+      | none =>
+        if matchesEvent trigger e then .flag true
+        else .flag prev
+    | some b =>
+      let prev := match st with | .valSet xs => xs | _ => []
+      let afterAdd :=
+        if matchesEvent trigger e then
+          match e.get b.earlierField with
+          | some w => insertUnique w prev
+          | none => prev
+        else prev
+      let afterClr :=
+        match clearedBy with
+        | none => afterAdd
+        | some cl =>
+          if !matchesEvent cl e then afterAdd
+          else
+            match b.invalidateField with
+            | none => []
+            | some f =>
+              match e.get f with
+              | some w => removeAll w afterAdd
+              | none => afterAdd
+      .valSet afterClr
   | .workflow initial transitions _ =>
     let cur := match st with | .wf s => s | _ => initial
     .wf (wfStep transitions cur e)
@@ -709,31 +1065,69 @@ def stepRuleState (r : Rule) (st : RuleState) (e : Event) : RuleState :=
           .streak nxt.1 nxt.2
         | none => .streak prev.1 prev.2
       else .streak prev.1 prev.2
+    | .sumOf k =>
+      let prev := match st with | .count n => n | _ => 0
+      if isUnboundInvalid resetBy e then .count 0
+      else .count (prev + (if matchesEvent target e then (callNumNat e.call k).getD 0 else 0))
   | .deny _ => .stateless
 
 /-- O(1) 单规则快速检查器。 -/
 def checkRuleFast (r : Rule) (st : RuleState) (c : Call) : Bool :=
   match r.kind with
-  | .requireSince target _ bindOpt _ consumeOnce =>
+  | .requireSince target _ bindOpt _ consumeOnce ttlOpt =>
     if !matchesCall target c then true
     else
-      match bindOpt with
+      match ttlOpt with
       | none =>
-        if consumeOnce then
-          match st with | .count n => n > 0 | _ => false
-        else
-          match st with | .flag b => b | _ => false
+        match bindOpt with
+        | none =>
+          if consumeOnce then
+            match st with | .count n => n > 0 | _ => false
+          else
+            match st with | .flag b => b | _ => false
+        | some b =>
+          match c.args.lookup b.targetArg with
+          | none => false
+          | some v =>
+            if consumeOnce then
+              match st with | .valBag xs => countEq v xs > 0 | _ => false
+            else
+              match st with | .valSet xs => xs.contains v | _ => false
+      | some ttl =>
+        match bindOpt with
+        | none =>
+          if consumeOnce then
+            match st with
+            | .tsBag xs => xs.any (fun t => isFresh (some ttl) t c.ts)
+            | _ => false
+          else
+            match st with
+            | .optTs (some t) => isFresh (some ttl) t c.ts
+            | _ => false
+        | some b =>
+          match c.args.lookup b.targetArg with
+          | none => false
+          | some v =>
+            if consumeOnce then
+              match st with
+              | .valTsBag xs => xs.any (fun (w, t) => w == v && isFresh (some ttl) t c.ts)
+              | _ => false
+            else
+              match st with
+              | .valTsMap xs =>
+                match xs.lookup v with
+                | some t => isFresh (some ttl) t c.ts
+                | none => false
+              | _ => false
+  | .forbidAfter _ forbidden _ bindOpt =>
+    if !matchesCall forbidden c then true
+    else
+      match bindOpt with
+      | none => match st with | .flag b => !b | _ => true
       | some b =>
         match c.args.lookup b.targetArg with
         | none => false
-        | some v =>
-          if consumeOnce then
-            match st with | .valBag xs => countEq v xs > 0 | _ => false
-          else
-            match st with | .valSet xs => xs.contains v | _ => false
-  | .forbidAfter _ forbidden _ =>
-    if !matchesCall forbidden c then true
-    else match st with | .flag b => !b | _ => true
+        | some v => match st with | .valSet xs => !xs.contains v | _ => true
   | .workflow initial _ forbidInState =>
     let cur := match st with | .wf s => s | _ => initial
     !(forbidInState.any fun (stName, pat) => (stName == "*" || stName == cur) && matchesCall pat c)
@@ -753,6 +1147,11 @@ def checkRuleFast (r : Rule) (st : RuleState) (c : Call) : Bool :=
         match c.args.lookup k with
         | some v => !(lastOpt == some v && streak >= maxCount)
         | none => true
+      | .sumOf k =>
+        match callNumNat c k with
+        | some amt =>
+          match st with | .count spent => spent + amt ≤ maxCount | _ => false
+        | none => false
   | .deny target =>
     !matchesCall target c
 
@@ -862,6 +1261,51 @@ private theorem countEq_removeOne_ne (v w : Val) (hne : v ≠ w) (xs : List Val)
       simp only [hne2, Bool.false_eq_true, ↓reduceIte, countEq]
       rw [ih]
 
+private theorem lookup_removeValTs_self (v : Val) (xs : List (Val × Nat)) :
+    (removeValTs v xs).lookup v = none := by
+  induction xs with
+  | nil => rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨w, t⟩
+    simp only [removeValTs, List.filter_cons]
+    by_cases hwv : w = v
+    · subst hwv
+      simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+      exact ih
+    · have hb : (w != v) = true := bne_iff_ne.mpr hwv
+      have hne : (v == w) = false := beq_false_of_ne (Ne.symm hwv)
+      simp only [hb, ↓reduceIte, List.lookup_cons, hne]
+      exact ih
+
+private theorem lookup_removeValTs_ne (v w : Val) (hne : v ≠ w) (xs : List (Val × Nat)) :
+    (removeValTs w xs).lookup v = xs.lookup v := by
+  induction xs with
+  | nil => rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨k, t⟩
+    simp only [removeValTs, List.filter_cons]
+    by_cases hkw : k = w
+    · subst hkw
+      have hne2 : (v == k) = false := beq_false_of_ne hne
+      simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, List.lookup_cons, hne2]
+      exact ih
+    · have hb : (k != w) = true := bne_iff_ne.mpr hkw
+      simp only [hb, ↓reduceIte, List.lookup_cons]
+      cases (v == k)
+      · exact ih
+      · rfl
+
+private theorem lookup_upsertValTs (v w : Val) (t : Nat) (xs : List (Val × Nat)) :
+    (upsertValTs w t xs).lookup v = if w == v then some t else xs.lookup v := by
+  unfold upsertValTs
+  simp only [List.lookup_cons]
+  by_cases hwv : w = v
+  · subst hwv; simp
+  · have h1 : (v == w) = false := beq_false_of_ne (Ne.symm hwv)
+    have h2 : (w == v) = false := beq_false_of_ne hwv
+    simp only [h1, h2, Bool.false_eq_true, ↓reduceIte]
+    exact lookup_removeValTs_ne v w (Ne.symm hwv) xs
+
 /-- 核心等价引理：单条规则的增量状态重放精确对应其参考规范函数。 -/
 theorem replay_checkRuleFast_eq_check (r : Rule) (hist : List Event) (c : Call) :
     checkRuleFast r (replayRuleState r hist) c = check r hist c := by
@@ -869,26 +1313,164 @@ theorem replay_checkRuleFast_eq_check (r : Rule) (hist : List Event) (c : Call) 
   cases kind with
   | deny target =>
     simp [checkRuleFast, check]
-  | forbidAfter trigger forbidden clearedBy =>
-    have hst : replayRuleState ⟨id, .forbidAfter trigger forbidden clearedBy, msg⟩ hist =
-        .flag (specForbidActive trigger clearedBy hist) := by
-      cases clearedBy with
-      | none =>
-        induction hist with
-        | nil => rfl
-        | cons e older ih =>
-          simp only [replayRuleState, ih, stepRuleState, specForbidActive]
-          split <;> rfl
-      | some cl =>
-        induction hist with
-        | nil => rfl
-        | cons e older ih =>
-          simp only [replayRuleState, ih, stepRuleState, specForbidActive]
-          split
-          · rfl
-          · split <;> rfl
-    rw [hst]
-    simp [checkRuleFast, check]
+  | forbidAfter trigger forbidden clearedBy bindOpt =>
+    cases bindOpt with
+    | none =>
+      have hst : replayRuleState ⟨id, .forbidAfter trigger forbidden clearedBy none, msg⟩ hist =
+          .flag (specForbidActive trigger clearedBy hist) := by
+        cases clearedBy with
+        | none =>
+          induction hist with
+          | nil => rfl
+          | cons e older ih =>
+            simp only [replayRuleState, ih, stepRuleState, specForbidActive]
+            split <;> rfl
+        | some cl =>
+          induction hist with
+          | nil => rfl
+          | cons e older ih =>
+            simp only [replayRuleState, ih, stepRuleState, specForbidActive]
+            split
+            · rfl
+            · split <;> rfl
+      rw [hst]
+      simp [checkRuleFast, check]
+    | some b =>
+      have hst : ∃ xs, replayRuleState ⟨id, .forbidAfter trigger forbidden clearedBy (some b), msg⟩ hist = .valSet xs ∧
+          ∀ v, xs.contains v = specForbidBoundActive trigger b clearedBy v hist := by
+        cases clearedBy with
+        | none =>
+          induction hist with
+          | nil => exact ⟨[], rfl, fun _ => rfl⟩
+          | cons e older ih =>
+            obtain ⟨xs, hxs, heq⟩ := ih
+            simp only [replayRuleState, hxs, stepRuleState]
+            refine ⟨_, rfl, fun v => ?_⟩
+            simp only [specForbidBoundActive, isBoundInvalid, Bool.false_eq_true, ↓reduceIte]
+            unfold isBoundWitness
+            cases hmt : matchesEvent trigger e with
+            | false =>
+              simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+              exact heq v
+            | true =>
+              simp only [Bool.true_and, ↓reduceIte]
+              cases hget : e.get b.earlierField with
+              | none =>
+                have h0 : (Option.none == some v) = false := rfl
+                simp only [h0, Bool.false_eq_true, ↓reduceIte]
+                exact heq v
+              | some w =>
+                simp only [contains_insertUnique, heq v]
+                by_cases hwv : w = v
+                · subst hwv; simp
+                · have hne1 : (w == v) = false := beq_false_of_ne hwv
+                  have hne2 : (some w == some v) = false := beq_false_of_ne (fun h => hwv (Option.some.inj h))
+                  simp [hne1, hne2]
+        | some cl =>
+          induction hist with
+          | nil => exact ⟨[], rfl, fun _ => rfl⟩
+          | cons e older ih =>
+            obtain ⟨xs, hxs, heq⟩ := ih
+            simp only [replayRuleState, hxs, stepRuleState]
+            refine ⟨_, rfl, fun v => ?_⟩
+            simp only [specForbidBoundActive]
+            cases hmc : matchesEvent cl e with
+            | false =>
+              have hinvF : isBoundInvalid (some cl) b v e = false := by
+                simp [isBoundInvalid, hmc]
+              simp only [hinvF, Bool.false_eq_true, Bool.not_false, ↓reduceIte]
+              unfold isBoundWitness
+              cases hmt : matchesEvent trigger e with
+              | false =>
+                simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+                exact heq v
+              | true =>
+                simp only [Bool.true_and, ↓reduceIte]
+                cases hget : e.get b.earlierField with
+                | none =>
+                  have h0 : (Option.none == some v) = false := rfl
+                  simp only [h0, Bool.false_eq_true, ↓reduceIte]
+                  exact heq v
+                | some w =>
+                  simp only [contains_insertUnique, heq v]
+                  by_cases hwv : w = v
+                  · subst hwv; simp
+                  · have hne1 : (w == v) = false := beq_false_of_ne hwv
+                    have hne2 : (some w == some v) = false := beq_false_of_ne (fun h => hwv (Option.some.inj h))
+                    simp [hne1, hne2]
+            | true =>
+              simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+              cases hbf : b.invalidateField with
+              | none =>
+                have hinvT : isBoundInvalid (some cl) b v e = true := by
+                  simp [isBoundInvalid, hmc, hbf]
+                simp [hinvT]
+              | some f =>
+                cases hef : e.get f with
+                | none =>
+                  have hinvF : isBoundInvalid (some cl) b v e = false := by
+                    simp [isBoundInvalid, hmc, hbf, hef]
+                  simp only [hef, hinvF, Bool.false_eq_true, ↓reduceIte]
+                  unfold isBoundWitness
+                  cases hmt : matchesEvent trigger e with
+                  | false =>
+                    simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+                    exact heq v
+                  | true =>
+                    simp only [Bool.true_and, ↓reduceIte]
+                    cases hget : e.get b.earlierField with
+                    | none =>
+                      have h0 : (Option.none == some v) = false := rfl
+                      simp only [h0, Bool.false_eq_true, ↓reduceIte]
+                      exact heq v
+                    | some w =>
+                      simp only [contains_insertUnique, heq v]
+                      by_cases hwv : w = v
+                      · subst hwv; simp
+                      · have hne1 : (w == v) = false := beq_false_of_ne hwv
+                        have hne2 : (some w == some v) = false := beq_false_of_ne (fun h => hwv (Option.some.inj h))
+                        simp [hne1, hne2]
+                | some w =>
+                  simp only [hef, contains_removeAll]
+                  by_cases hvw : v = w
+                  · subst hvw
+                    have hinvT : isBoundInvalid (some cl) b v e = true := by
+                      simp [isBoundInvalid, hmc, hbf, hef]
+                    simp [hinvT]
+                  · have hinvF : isBoundInvalid (some cl) b v e = false := by
+                      have hne : (some w == some v) = false := beq_false_of_ne (fun h => hvw (Option.some.inj h).symm)
+                      simp [isBoundInvalid, hmc, hbf, hef, hne]
+                    have hneB : (v != w) = true := bne_iff_ne.mpr hvw
+                    simp only [hinvF, hneB, Bool.false_eq_true, Bool.true_and, ↓reduceIte]
+                    unfold isBoundWitness
+                    cases hmt : matchesEvent trigger e with
+                    | false =>
+                      simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+                      exact heq v
+                    | true =>
+                      simp only [Bool.true_and, ↓reduceIte]
+                      cases hget : e.get b.earlierField with
+                      | none =>
+                        have h0 : (Option.none == some v) = false := rfl
+                        simp only [h0, Bool.false_eq_true, ↓reduceIte]
+                        exact heq v
+                      | some u =>
+                        simp only [contains_insertUnique, heq v]
+                        by_cases huv : u = v
+                        · subst huv; simp
+                        · have hne1 : (u == v) = false := beq_false_of_ne huv
+                          have hne2 : (some u == some v) = false := beq_false_of_ne (fun h => huv (Option.some.inj h))
+                          simp [hne1, hne2]
+      obtain ⟨xs, hst, heq⟩ := hst
+      rw [hst]
+      simp only [checkRuleFast, check]
+      cases matchesCall forbidden c with
+      | false => rfl
+      | true =>
+        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+        cases c.args.lookup b.targetArg with
+        | none => rfl
+        | some v => dsimp only; rw [heq v]
   | workflow initial transitions forbidInState =>
     have hst : replayRuleState ⟨id, .workflow initial transitions forbidInState, msg⟩ hist =
         .wf (specWfState initial transitions hist) := by
@@ -935,280 +1517,414 @@ theorem replay_checkRuleFast_eq_check (r : Rule) (hist : List Event) (c : Call) 
             · cases e.call.args.lookup k <;> rfl
             · rfl
       rw [hst]; simp [checkRuleFast, check]
-  | requireSince target need bindOpt invOpt consumeOnce =>
-    cases bindOpt with
+    | sumOf k =>
+      have hst : replayRuleState ⟨id, .limit target maxCount (.sumOf k) resetBy, msg⟩ hist =
+          .count (specLimitSum target k resetBy hist) := by
+        induction hist with
+        | nil => rfl
+        | cons e older ih =>
+          simp only [replayRuleState, ih, stepRuleState, specLimitSum]
+          split <;> rfl
+      rw [hst]
+      simp [checkRuleFast, check]
+  | requireSince target need bindOpt invOpt consumeOnce ttlOpt =>
+    cases ttlOpt with
     | none =>
-      cases consumeOnce with
-      | false =>
-        have hst : replayRuleState ⟨id, .requireSince target need none invOpt false, msg⟩ hist =
-            .flag (specSinceFlag need invOpt hist) := by
-          induction hist with
-          | nil => rfl
-          | cons e older ih =>
-            simp only [replayRuleState, ih, stepRuleState, specSinceFlag, Bool.false_eq_true, ↓reduceIte]
-            split
-            · rfl
-            · split <;> rfl
-        rw [hst]; simp [checkRuleFast, check]
-      | true =>
-        have hst : replayRuleState ⟨id, .requireSince target need none invOpt true, msg⟩ hist =
-            .count (specSinceCount target need invOpt hist) := by
-          induction hist with
-          | nil => rfl
-          | cons e older ih =>
-            simp only [replayRuleState, ih, stepRuleState, specSinceCount, ↓reduceIte]
-            split <;> rfl
-        rw [hst]; simp [checkRuleFast, check]
-    | some b =>
-      cases consumeOnce with
-      | false =>
-        have hst : ∃ xs, replayRuleState ⟨id, .requireSince target need (some b) invOpt false, msg⟩ hist = .valSet xs ∧
-            ∀ v, xs.contains v = specSinceBoundFlag need b invOpt v hist := by
-          cases invOpt with
-          | none =>
+      cases bindOpt with
+      | none =>
+        cases consumeOnce with
+        | false =>
+          have hst : replayRuleState ⟨id, .requireSince target need none invOpt false none, msg⟩ hist =
+              .flag (specSinceFlag need invOpt hist) := by
             induction hist with
-            | nil => exact ⟨[], rfl, fun _ => rfl⟩
+            | nil => rfl
             | cons e older ih =>
-              obtain ⟨xs, hxs, heq⟩ := ih
-              simp only [replayRuleState, hxs, stepRuleState, Bool.false_eq_true, ↓reduceIte]
-              refine ⟨_, rfl, fun v => ?_⟩
-              simp only [specSinceBoundFlag, isBoundInvalid, Bool.false_eq_true, ↓reduceIte]
-              unfold isBoundWitness
-              cases hmn : matchesEvent need e with
-              | false =>
-                simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte]
-                exact heq v
-              | true =>
-                simp only [↓reduceIte, Bool.true_and]
-                cases hg : e.get b.earlierField with
-                | none =>
-                  simp only [beq_iff_eq, reduceCtorEq, ↓reduceIte]
-                  exact heq v
-                | some w =>
-                  rw [contains_insertUnique, heq v]
-                  by_cases hwv : w = v
-                  · subst hwv; simp
-                  · simp [beq_false_of_ne hwv]
-          | some inv =>
+              simp only [replayRuleState, ih, stepRuleState, specSinceFlag, Bool.false_eq_true, ↓reduceIte]
+              split
+              · rfl
+              · split <;> rfl
+          rw [hst]; simp [checkRuleFast, check]
+        | true =>
+          have hst : replayRuleState ⟨id, .requireSince target need none invOpt true none, msg⟩ hist =
+              .count (specSinceCount target need invOpt hist) := by
             induction hist with
-            | nil => exact ⟨[], rfl, fun _ => rfl⟩
+            | nil => rfl
             | cons e older ih =>
-              obtain ⟨xs, hxs, heq⟩ := ih
-              simp only [replayRuleState, hxs, stepRuleState, Bool.false_eq_true, ↓reduceIte]
-              refine ⟨_, rfl, fun v => ?_⟩
-              unfold specSinceBoundFlag isBoundInvalid
-              have hadd :
-                  (if matchesEvent need e = true then
-                    match e.get b.earlierField with
-                    | some w => insertUnique w xs
-                    | none => xs
-                  else xs).contains v = (isBoundWitness need b v e || xs.contains v) := by
+              simp only [replayRuleState, ih, stepRuleState, specSinceCount, ↓reduceIte]
+              split <;> rfl
+          rw [hst]; simp [checkRuleFast, check]
+      | some b =>
+        cases consumeOnce with
+        | false =>
+          have hst : ∃ xs, replayRuleState ⟨id, .requireSince target need (some b) invOpt false none, msg⟩ hist = .valSet xs ∧
+              ∀ v, xs.contains v = specSinceBoundFlag need b invOpt v hist := by
+            cases invOpt with
+            | none =>
+              induction hist with
+              | nil => exact ⟨[], rfl, fun _ => rfl⟩
+              | cons e older ih =>
+                obtain ⟨xs, hxs, heq⟩ := ih
+                simp only [replayRuleState, hxs, stepRuleState, Bool.false_eq_true, ↓reduceIte]
+                refine ⟨_, rfl, fun v => ?_⟩
+                simp only [specSinceBoundFlag, isBoundInvalid, Bool.false_eq_true, ↓reduceIte]
                 unfold isBoundWitness
                 cases hmn : matchesEvent need e with
-                | false => simp
+                | false =>
+                  simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+                  exact heq v
                 | true =>
                   simp only [↓reduceIte, Bool.true_and]
                   cases hg : e.get b.earlierField with
-                  | none => simp
+                  | none =>
+                    simp only [beq_iff_eq, reduceCtorEq, ↓reduceIte]
+                    exact heq v
                   | some w =>
-                    rw [contains_insertUnique]
+                    rw [contains_insertUnique, heq v]
                     by_cases hwv : w = v
                     · subst hwv; simp
                     · simp [beq_false_of_ne hwv]
-              cases hmi : matchesEvent inv e with
-              | false =>
-                simp only [hmi, Bool.not_false, ↓reduceIte, Bool.false_eq_true]
-                rw [hadd, heq v]
-                cases isBoundWitness need b v e <;> simp
-              | true =>
-                simp only [hmi, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                cases hf : b.invalidateField with
-                | none => simp
-                | some f =>
-                  dsimp only
-                  split
-                  · next w hgf =>
-                    simp only [hgf]
-                    rw [contains_removeAll, hadd, heq v]
-                    by_cases hvw : v = w
-                    · subst hvw; simp
-                    · have hb1 : (v != w) = true := bne_iff_ne.mpr hvw
-                      simp only [hb1, Bool.true_and, Option.some.injEq, beq_iff_eq, Ne.symm hvw, ↓reduceIte]
-                      cases isBoundWitness need b v e <;> simp
-                  · next hgf =>
-                    simp only [hgf, beq_iff_eq, reduceCtorEq, ↓reduceIte]
-                    rw [hadd, heq v]
-                    cases isBoundWitness need b v e <;> simp
-        obtain ⟨xs, hxs, heq⟩ := hst
-        rw [hxs]
-        simp only [checkRuleFast, check, Bool.false_eq_true, ↓reduceIte]
-        split
-        · rfl
-        · cases c.args.lookup b.targetArg with
-          | none => rfl
-          | some v => exact heq v
-      | true =>
-        have hst : ∃ xs, replayRuleState ⟨id, .requireSince target need (some b) invOpt true, msg⟩ hist = .valBag xs ∧
-            ∀ v, countEq v xs = specSinceBoundCount target need b invOpt v hist := by
-          cases invOpt with
-          | none =>
-            induction hist with
-            | nil => exact ⟨[], rfl, fun _ => rfl⟩
-            | cons e older ih =>
-              obtain ⟨xs, hxs, heq⟩ := ih
-              simp only [replayRuleState, hxs, stepRuleState, ↓reduceIte]
-              refine ⟨_, rfl, fun v => ?_⟩
-              simp only [specSinceBoundCount, isBoundInvalid, Bool.false_eq_true, ↓reduceIte]
-              have hadd : ∀ (base : List Val),
-                  countEq v (if matchesEvent need e = true then
-                    match e.get b.earlierField with
-                    | some w => w :: base
-                    | none => base
-                  else base) = if isBoundWitness need b v e = true then countEq v base + 1 else countEq v base := by
-                intro base
-                unfold isBoundWitness
-                cases hmn : matchesEvent need e with
-                | false => simp
-                | true =>
-                  simp only [↓reduceIte, Bool.true_and]
-                  cases hg : e.get b.earlierField with
-                  | none => simp
-                  | some w =>
-                    by_cases hwv : w = v
-                    · subst hwv; simp [countEq]; omega
-                    · simp [countEq, beq_false_of_ne hwv]
-              have hcons : ∀ (base : List Val),
-                  countEq v (if matchesEvent target e = true then
-                    match e.call.args.lookup b.targetArg with
-                    | some w => removeOne w base
-                    | none => base
-                  else base) = if isBoundConsume target b v e = true then countEq v base - 1 else countEq v base := by
-                intro base
-                unfold isBoundConsume
-                cases hmt : matchesEvent target e with
-                | false => simp
-                | true =>
-                  simp only [↓reduceIte, Bool.true_and]
-                  cases hl : e.call.args.lookup b.targetArg with
-                  | none => simp
-                  | some w =>
-                    by_cases hwv : w = v
-                    · subst hwv; simp [countEq_removeOne_self]
-                    · simp [countEq_removeOne_ne v w (Ne.symm hwv), beq_false_of_ne hwv]
-              rw [hcons, hadd, heq]
-          | some inv =>
-            induction hist with
-            | nil => exact ⟨[], rfl, fun _ => rfl⟩
-            | cons e older ih =>
-              obtain ⟨xs, hxs, heq⟩ := ih
-              simp only [replayRuleState, hxs, stepRuleState, ↓reduceIte]
-              by_cases hglobal : (matchesEvent inv e && b.invalidateField.isNone) = true
-              · simp only [hglobal, ↓reduceIte]
-                refine ⟨[], rfl, fun v => ?_⟩
-                simp only [Bool.and_eq_true] at hglobal
-                have hbi : isBoundInvalid (some inv) b v e = true := by
-                  unfold isBoundInvalid
-                  dsimp only
-                  rw [hglobal.1]
-                  cases hf : b.invalidateField with
-                  | none => rfl
-                  | some _ => rw [hf] at hglobal; cases hglobal.2
-                simp [specSinceBoundCount, hbi, countEq]
-              · simp only [hglobal, Bool.false_eq_true, ↓reduceIte]
+            | some inv =>
+              induction hist with
+              | nil => exact ⟨[], rfl, fun _ => rfl⟩
+              | cons e older ih =>
+                obtain ⟨xs, hxs, heq⟩ := ih
+                simp only [replayRuleState, hxs, stepRuleState, Bool.false_eq_true, ↓reduceIte]
                 refine ⟨_, rfl, fun v => ?_⟩
-                unfold specSinceBoundCount
-                have hinvBase : countEq v (if !matchesEvent inv e then xs else
-                    match b.invalidateField with
-                    | none => []
-                    | some f => match e.get f with | some w => removeAll w xs | none => xs) =
-                    if isBoundInvalid (some inv) b v e = true then 0 else countEq v xs := by
-                  unfold isBoundInvalid
-                  dsimp only
-                  by_cases hmi : matchesEvent inv e = true
-                  · simp only [hmi, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                    cases b.invalidateField with
-                    | none => simp [countEq]
-                    | some f =>
-                      dsimp only
-                      split
-                      · next w hgf =>
-                        simp only [hgf]
-                        by_cases hvw : v = w
-                        · subst hvw; simp [countEq_removeAll_self]
-                        · simp [countEq_removeAll_ne v w hvw, Ne.symm hvw]
-                      · next hgf =>
-                        simp [hgf]
-                  · have hmf : matchesEvent inv e = false := by
-                      cases hm : matchesEvent inv e <;> simp_all
-                    simp [hmf]
-                have hadd : ∀ (base : List Val),
-                    countEq v (if matchesEvent need e = true then
+                unfold specSinceBoundFlag isBoundInvalid
+                have hadd :
+                    (if matchesEvent need e = true then
                       match e.get b.earlierField with
-                      | some w => if isBoundInvalid (some inv) b w e = true then base else w :: base
-                      | none => base
-                    else base) =
-                    if isBoundInvalid (some inv) b v e = true then countEq v base
-                    else if isBoundWitness need b v e = true then countEq v base + 1
-                    else countEq v base := by
-                  intro base
+                      | some w => insertUnique w xs
+                      | none => xs
+                    else xs).contains v = (isBoundWitness need b v e || xs.contains v) := by
                   unfold isBoundWitness
                   cases hmn : matchesEvent need e with
-                  | false =>
-                    cases isBoundInvalid (some inv) b v e <;> simp
+                  | false => simp
                   | true =>
                     simp only [↓reduceIte, Bool.true_and]
                     cases hg : e.get b.earlierField with
-                    | none =>
-                      cases isBoundInvalid (some inv) b v e <;> simp
+                    | none => simp
+                    | some w =>
+                      rw [contains_insertUnique]
+                      by_cases hwv : w = v
+                      · subst hwv; simp
+                      · simp [beq_false_of_ne hwv]
+                cases hmi : matchesEvent inv e with
+                | false =>
+                  simp only [hmi, Bool.not_false, ↓reduceIte, Bool.false_eq_true]
+                  rw [hadd, heq v]
+                  cases isBoundWitness need b v e <;> simp
+                | true =>
+                  simp only [hmi, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+                  cases hf : b.invalidateField with
+                  | none => simp
+                  | some f =>
+                    dsimp only
+                    split
+                    · next w hgf =>
+                      simp only [hgf]
+                      rw [contains_removeAll, hadd, heq v]
+                      by_cases hvw : v = w
+                      · subst hvw; simp
+                      · have hb1 : (v != w) = true := bne_iff_ne.mpr hvw
+                        simp only [hb1, Bool.true_and, Option.some.injEq, beq_iff_eq, Ne.symm hvw, ↓reduceIte]
+                        cases isBoundWitness need b v e <;> simp
+                    · next hgf =>
+                      simp only [hgf, beq_iff_eq, reduceCtorEq, ↓reduceIte]
+                      rw [hadd, heq v]
+                      cases isBoundWitness need b v e <;> simp
+          obtain ⟨xs, hxs, heq⟩ := hst
+          rw [hxs]
+          simp only [checkRuleFast, check, Bool.false_eq_true, ↓reduceIte]
+          split
+          · rfl
+          · cases c.args.lookup b.targetArg with
+            | none => rfl
+            | some v => exact heq v
+        | true =>
+          have hst : ∃ xs, replayRuleState ⟨id, .requireSince target need (some b) invOpt true none, msg⟩ hist = .valBag xs ∧
+              ∀ v, countEq v xs = specSinceBoundCount target need b invOpt v hist := by
+            cases invOpt with
+            | none =>
+              induction hist with
+              | nil => exact ⟨[], rfl, fun _ => rfl⟩
+              | cons e older ih =>
+                obtain ⟨xs, hxs, heq⟩ := ih
+                simp only [replayRuleState, hxs, stepRuleState, ↓reduceIte]
+                refine ⟨_, rfl, fun v => ?_⟩
+                simp only [specSinceBoundCount, isBoundInvalid, Bool.false_eq_true, ↓reduceIte]
+                have hadd : ∀ (base : List Val),
+                    countEq v (if matchesEvent need e = true then
+                      match e.get b.earlierField with
+                      | some w => w :: base
+                      | none => base
+                    else base) = if isBoundWitness need b v e = true then countEq v base + 1 else countEq v base := by
+                  intro base
+                  unfold isBoundWitness
+                  cases hmn : matchesEvent need e with
+                  | false => simp
+                  | true =>
+                    simp only [↓reduceIte, Bool.true_and]
+                    cases hg : e.get b.earlierField with
+                    | none => simp
                     | some w =>
                       by_cases hwv : w = v
-                      · subst hwv
-                        cases hbi : isBoundInvalid (some inv) b w e with
-                        | true => simp [hbi]
-                        | false => simp [hbi, countEq]; omega
-                      · have hne : (w == v) = false := beq_false_of_ne hwv
-                        cases hbiw : isBoundInvalid (some inv) b w e <;>
-                        cases hbiv : isBoundInvalid (some inv) b v e <;>
-                        simp [hbiw, hne, countEq]
+                      · subst hwv; simp [countEq]; omega
+                      · simp [countEq, beq_false_of_ne hwv]
                 have hcons : ∀ (base : List Val),
                     countEq v (if matchesEvent target e = true then
                       match e.call.args.lookup b.targetArg with
-                      | some w => if isBoundInvalid (some inv) b w e = true then base else removeOne w base
+                      | some w => removeOne w base
                       | none => base
-                    else base) =
-                    if isBoundInvalid (some inv) b v e = true then countEq v base
-                    else if isBoundConsume target b v e = true then countEq v base - 1
-                    else countEq v base := by
+                    else base) = if isBoundConsume target b v e = true then countEq v base - 1 else countEq v base := by
                   intro base
                   unfold isBoundConsume
                   cases hmt : matchesEvent target e with
-                  | false =>
-                    cases isBoundInvalid (some inv) b v e <;> simp
+                  | false => simp
                   | true =>
                     simp only [↓reduceIte, Bool.true_and]
                     cases hl : e.call.args.lookup b.targetArg with
-                    | none =>
-                      cases isBoundInvalid (some inv) b v e <;> simp
+                    | none => simp
                     | some w =>
                       by_cases hwv : w = v
-                      · subst hwv
-                        cases hbi : isBoundInvalid (some inv) b w e with
-                        | true => simp [hbi]
-                        | false => simp [hbi, countEq_removeOne_self]
-                      · have hne : (w == v) = false := beq_false_of_ne hwv
-                        cases hbiw : isBoundInvalid (some inv) b w e <;>
-                        cases hbiv : isBoundInvalid (some inv) b v e <;>
-                        simp [hbiw, hne, countEq_removeOne_ne v w (Ne.symm hwv)]
-                rw [hcons, hadd, hinvBase, heq]
-                cases isBoundInvalid (some inv) b v e <;> simp
-        obtain ⟨xs, hxs, heq⟩ := hst
-        rw [hxs]
-        simp only [checkRuleFast, check, ↓reduceIte]
-        split
-        · rfl
-        · cases c.args.lookup b.targetArg with
-          | none => rfl
-          | some v => simp [heq v]
+                      · subst hwv; simp [countEq_removeOne_self]
+                      · simp [countEq_removeOne_ne v w (Ne.symm hwv), beq_false_of_ne hwv]
+                rw [hcons, hadd, heq]
+            | some inv =>
+              induction hist with
+              | nil => exact ⟨[], rfl, fun _ => rfl⟩
+              | cons e older ih =>
+                obtain ⟨xs, hxs, heq⟩ := ih
+                simp only [replayRuleState, hxs, stepRuleState, ↓reduceIte]
+                by_cases hglobal : (matchesEvent inv e && b.invalidateField.isNone) = true
+                · simp only [hglobal, ↓reduceIte]
+                  refine ⟨[], rfl, fun v => ?_⟩
+                  simp only [Bool.and_eq_true] at hglobal
+                  have hbi : isBoundInvalid (some inv) b v e = true := by
+                    unfold isBoundInvalid
+                    dsimp only
+                    rw [hglobal.1]
+                    cases hf : b.invalidateField with
+                    | none => rfl
+                    | some _ => rw [hf] at hglobal; cases hglobal.2
+                  simp [specSinceBoundCount, hbi, countEq]
+                · simp only [hglobal, Bool.false_eq_true, ↓reduceIte]
+                  refine ⟨_, rfl, fun v => ?_⟩
+                  unfold specSinceBoundCount
+                  have hinvBase : countEq v (if !matchesEvent inv e then xs else
+                      match b.invalidateField with
+                      | none => []
+                      | some f => match e.get f with | some w => removeAll w xs | none => xs) =
+                      if isBoundInvalid (some inv) b v e = true then 0 else countEq v xs := by
+                    unfold isBoundInvalid
+                    dsimp only
+                    by_cases hmi : matchesEvent inv e = true
+                    · simp only [hmi, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+                      cases b.invalidateField with
+                      | none => simp [countEq]
+                      | some f =>
+                        dsimp only
+                        split
+                        · next w hgf =>
+                          simp only [hgf]
+                          by_cases hvw : v = w
+                          · subst hvw; simp [countEq_removeAll_self]
+                          · simp [countEq_removeAll_ne v w hvw, Ne.symm hvw]
+                        · next hgf =>
+                          simp [hgf]
+                    · have hmf : matchesEvent inv e = false := by
+                        cases hm : matchesEvent inv e <;> simp_all
+                      simp [hmf]
+                  have hadd : ∀ (base : List Val),
+                      countEq v (if matchesEvent need e = true then
+                        match e.get b.earlierField with
+                        | some w => if isBoundInvalid (some inv) b w e = true then base else w :: base
+                        | none => base
+                      else base) =
+                      if isBoundInvalid (some inv) b v e = true then countEq v base
+                      else if isBoundWitness need b v e = true then countEq v base + 1
+                      else countEq v base := by
+                    intro base
+                    unfold isBoundWitness
+                    cases hmn : matchesEvent need e with
+                    | false =>
+                      cases isBoundInvalid (some inv) b v e <;> simp
+                    | true =>
+                      simp only [↓reduceIte, Bool.true_and]
+                      cases hg : e.get b.earlierField with
+                      | none =>
+                        cases isBoundInvalid (some inv) b v e <;> simp
+                      | some w =>
+                        by_cases hwv : w = v
+                        · subst hwv
+                          cases hbi : isBoundInvalid (some inv) b w e with
+                          | true => simp [hbi]
+                          | false => simp [hbi, countEq]; omega
+                        · have hne : (w == v) = false := beq_false_of_ne hwv
+                          cases hbiw : isBoundInvalid (some inv) b w e <;>
+                          cases hbiv : isBoundInvalid (some inv) b v e <;>
+                          simp [hbiw, hne, countEq]
+                  have hcons : ∀ (base : List Val),
+                      countEq v (if matchesEvent target e = true then
+                        match e.call.args.lookup b.targetArg with
+                        | some w => if isBoundInvalid (some inv) b w e = true then base else removeOne w base
+                        | none => base
+                      else base) =
+                      if isBoundInvalid (some inv) b v e = true then countEq v base
+                      else if isBoundConsume target b v e = true then countEq v base - 1
+                      else countEq v base := by
+                    intro base
+                    unfold isBoundConsume
+                    cases hmt : matchesEvent target e with
+                    | false =>
+                      cases isBoundInvalid (some inv) b v e <;> simp
+                    | true =>
+                      simp only [↓reduceIte, Bool.true_and]
+                      cases hl : e.call.args.lookup b.targetArg with
+                      | none =>
+                        cases isBoundInvalid (some inv) b v e <;> simp
+                      | some w =>
+                        by_cases hwv : w = v
+                        · subst hwv
+                          cases hbi : isBoundInvalid (some inv) b w e with
+                          | true => simp [hbi]
+                          | false => simp [hbi, countEq_removeOne_self]
+                        · have hne : (w == v) = false := beq_false_of_ne hwv
+                          cases hbiw : isBoundInvalid (some inv) b w e <;>
+                          cases hbiv : isBoundInvalid (some inv) b v e <;>
+                          simp [hbiw, hne, countEq_removeOne_ne v w (Ne.symm hwv)]
+                  rw [hcons, hadd, hinvBase, heq]
+                  cases isBoundInvalid (some inv) b v e <;> simp
+          obtain ⟨xs, hxs, heq⟩ := hst
+          rw [hxs]
+          simp only [checkRuleFast, check, ↓reduceIte]
+          split
+          · rfl
+          · cases c.args.lookup b.targetArg with
+            | none => rfl
+            | some v => simp [heq v]
+    | some ttl =>
+      cases bindOpt with
+      | none =>
+        cases consumeOnce with
+        | false =>
+          have hst : replayRuleState ⟨id, .requireSince target need none invOpt false (some ttl), msg⟩ hist =
+              .optTs (specSinceLatestTs need invOpt hist) := by
+            induction hist with
+            | nil => rfl
+            | cons e older ih =>
+              simp only [replayRuleState, ih, stepRuleState, specSinceLatestTs, Bool.false_eq_true, ↓reduceIte]
+              split
+              · rfl
+              · split <;> rfl
+          rw [hst]
+          simp only [checkRuleFast, check, Bool.false_eq_true, ↓reduceIte]
+          split
+          · rfl
+          · cases specSinceLatestTs need invOpt hist <;> rfl
+        | true =>
+          have hst : replayRuleState ⟨id, .requireSince target need none invOpt true (some ttl), msg⟩ hist =
+              .tsBag (specSinceTimedBag target need invOpt ttl hist) := by
+            induction hist with
+            | nil => rfl
+            | cons e older ih =>
+              simp only [replayRuleState, ih, stepRuleState, specSinceTimedBag, ↓reduceIte]
+          rw [hst]; simp [checkRuleFast, check]
+      | some b =>
+        cases consumeOnce with
+        | false =>
+          have hst : ∃ xs, replayRuleState ⟨id, .requireSince target need (some b) invOpt false (some ttl), msg⟩ hist = .valTsMap xs ∧
+              ∀ v, xs.lookup v = specSinceBoundLatestTs need b invOpt v hist := by
+            cases invOpt with
+            | none =>
+              induction hist with
+              | nil => exact ⟨[], rfl, fun _ => rfl⟩
+              | cons e older ih =>
+                obtain ⟨xs, hxs, heq⟩ := ih
+                simp only [replayRuleState, hxs, stepRuleState, Bool.false_eq_true, ↓reduceIte]
+                refine ⟨_, rfl, fun v => ?_⟩
+                simp only [specSinceBoundLatestTs, isBoundInvalid, Bool.false_eq_true, ↓reduceIte]
+                unfold isBoundWitness
+                cases hmn : matchesEvent need e with
+                | false =>
+                  simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+                  exact heq v
+                | true =>
+                  simp only [↓reduceIte, Bool.true_and]
+                  cases hg : e.get b.earlierField with
+                  | none =>
+                    simp only [beq_iff_eq, reduceCtorEq, ↓reduceIte]
+                    exact heq v
+                  | some w =>
+                    rw [lookup_upsertValTs, heq v]
+                    by_cases hwv : w = v
+                    · subst hwv; simp
+                    · simp [beq_false_of_ne hwv]
+            | some inv =>
+              induction hist with
+              | nil => exact ⟨[], rfl, fun _ => rfl⟩
+              | cons e older ih =>
+                obtain ⟨xs, hxs, heq⟩ := ih
+                simp only [replayRuleState, hxs, stepRuleState, Bool.false_eq_true, ↓reduceIte]
+                refine ⟨_, rfl, fun v => ?_⟩
+                unfold specSinceBoundLatestTs isBoundInvalid
+                have hadd :
+                    (if matchesEvent need e = true then
+                      match e.get b.earlierField with
+                      | some w => upsertValTs w e.ts xs
+                      | none => xs
+                    else xs).lookup v =
+                    if isBoundWitness need b v e = true then some e.ts else xs.lookup v := by
+                  unfold isBoundWitness
+                  cases hmn : matchesEvent need e with
+                  | false => simp
+                  | true =>
+                    simp only [↓reduceIte, Bool.true_and]
+                    cases hg : e.get b.earlierField with
+                    | none => simp
+                    | some w =>
+                      rw [lookup_upsertValTs]
+                      by_cases hwv : w = v
+                      · subst hwv; simp
+                      · simp [beq_false_of_ne hwv]
+                cases hmi : matchesEvent inv e with
+                | false =>
+                  simp only [hmi, Bool.not_false, ↓reduceIte, Bool.false_eq_true]
+                  rw [hadd, heq v]
+                | true =>
+                  simp only [hmi, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+                  cases hf : b.invalidateField with
+                  | none => simp
+                  | some f =>
+                    dsimp only
+                    split
+                    · next w hgf =>
+                      simp only [hgf]
+                      by_cases hvw : v = w
+                      · subst hvw
+                        simp [lookup_removeValTs_self]
+                      · simp only [lookup_removeValTs_ne v w hvw, Option.some.injEq, beq_iff_eq, Ne.symm hvw, ↓reduceIte]
+                        rw [hadd, heq v]
+                    · next hgf =>
+                      simp only [hgf, beq_iff_eq, reduceCtorEq, ↓reduceIte]
+                      rw [hadd, heq v]
+          obtain ⟨xs, hxs, heq⟩ := hst
+          rw [hxs]
+          simp only [checkRuleFast, check, Bool.false_eq_true, ↓reduceIte]
+          split
+          · rfl
+          · cases c.args.lookup b.targetArg with
+            | none => rfl
+            | some v => simp [heq v]
+        | true =>
+          have hst : replayRuleState ⟨id, .requireSince target need (some b) invOpt true (some ttl), msg⟩ hist =
+              .valTsBag (specSinceBoundTimedBag target need b invOpt ttl hist) := by
+            induction hist with
+            | nil => rfl
+            | cons e older ih =>
+              simp only [replayRuleState, ih, stepRuleState, specSinceBoundTimedBag, ↓reduceIte]
+          rw [hst]
+          simp [checkRuleFast, check]
 
 /-- 规则组的增量状态列表（与 `rules` 一一对应）。 -/
 abbrev FastState := List RuleState
@@ -1258,16 +1974,26 @@ theorem checkFast_eq_allowed (rules : List Rule) (hist : List Event) (c : Call) 
     重要不变量：预占**只会扣减单次消费额度或累加限额计数**，绝不会提前伪造前置证据！ -/
 def reserveRuleState (r : Rule) (st : RuleState) (p : Call) : RuleState :=
   match r.kind with
-  | .requireSince target _ none _ true =>
+  | .requireSince target _ none _ true none =>
     let cur := match st with | .count n => n | _ => 0
     if matchesCall target p then .count (cur - 1) else .count cur
-  | .requireSince target _ (some b) _ true =>
+  | .requireSince target _ none _ true (some ttl) =>
+    let cur := match st with | .tsBag xs => xs | _ => []
+    if matchesCall target p then .tsBag (removeOneFreshTs ttl p.ts cur) else .tsBag cur
+  | .requireSince target _ (some b) _ true none =>
     let cur := match st with | .valBag xs => xs | _ => []
     if matchesCall target p then
       match p.args.lookup b.targetArg with
       | some w => .valBag (removeOne w cur)
       | none => .valBag cur
     else .valBag cur
+  | .requireSince target _ (some b) _ true (some ttl) =>
+    let cur := match st with | .valTsBag xs => xs | _ => []
+    if matchesCall target p then
+      match p.args.lookup b.targetArg with
+      | some w => .valTsBag (removeOneFreshValTs ttl p.ts w cur)
+      | none => .valTsBag cur
+    else .valTsBag cur
   | .limit target _ .total _ =>
     let cur := match st with | .count n => n | _ => 0
     if matchesCall target p then .count (cur + 1) else .count cur
@@ -1287,6 +2013,11 @@ def reserveRuleState (r : Rule) (st : RuleState) (p : Call) : RuleState :=
         .streak nxt.1 nxt.2
       | none => .streak cur.1 cur.2
     else .streak cur.1 cur.2
+  | .limit target _ (.sumOf k) _ =>
+    let cur := match st with | .count n => n | _ => 0
+    if matchesCall target p then
+      .count (cur + (callNumNat p k).getD 0)
+    else .count cur
   | _ => st
 
 def applyPending (r : Rule) (st : RuleState) (pending : List Call) : RuleState :=
@@ -1307,7 +2038,7 @@ private def countMatchingCalls (pat : Pattern) (cs : List Call) : Nat :=
 
 private theorem applyPending_consumeCount (id : String) (msg : Option String)
     (target need : Pattern) (invOpt : Option Pattern) (n : Nat) (pending : List Call) :
-    applyPending ⟨id, .requireSince target need none invOpt true, msg⟩ (.count n) pending =
+    applyPending ⟨id, .requireSince target need none invOpt true none, msg⟩ (.count n) pending =
       .count (n - countMatchingCalls target pending) := by
   induction pending generalizing n with
   | nil => simp [applyPending, countMatchingCalls]
@@ -1335,12 +2066,54 @@ theorem reserve_consumeOnce_blocks_when_exhausted (id : String) (msg : Option St
     (pending : List Call) (c : Call)
     (hmatch : matchesCall target c = true)
     (hexh : n ≤ countMatchingCalls target pending) :
-    checkRuleWithPending ⟨id, .requireSince target need none invOpt true, msg⟩ (.count n) pending c = false := by
+    checkRuleWithPending ⟨id, .requireSince target need none invOpt true none, msg⟩ (.count n) pending c = false := by
   unfold checkRuleWithPending
   rw [applyPending_consumeCount]
   simp only [checkRuleFast, hmatch, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
   have hz : n - countMatchingCalls target pending = 0 := Nat.sub_eq_zero_of_le hexh
   simp [hz]
+
+private def sumMatchingCalls (pat : Pattern) (k : String) : List Call → Nat
+  | [] => 0
+  | p :: rest => (if matchesCall pat p then (callNumNat p k).getD 0 else 0) + sumMatchingCalls pat k rest
+
+private theorem applyPending_limitSum (id : String) (msg : Option String)
+    (target : Pattern) (maxCount : Nat) (k : String) (resetBy : Option Pattern)
+    (spent : Nat) (pending : List Call) :
+    applyPending ⟨id, .limit target maxCount (.sumOf k) resetBy, msg⟩ (.count spent) pending =
+      .count (spent + sumMatchingCalls target k pending) := by
+  induction pending generalizing spent with
+  | nil => simp [applyPending, sumMatchingCalls]
+  | cons p rest ih =>
+    simp only [applyPending, List.foldl_cons, reserveRuleState, sumMatchingCalls]
+    cases hm : matchesCall target p with
+    | true =>
+      simp only [↓reduceIte]
+      have hrec := ih (spent + (callNumNat p k).getD 0)
+      unfold applyPending at hrec
+      rw [hrec]
+      congr 1
+      omega
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
+      have hrec := ih spent
+      unfold applyPending at hrec
+      exact hrec
+
+/-- 定理 R4（数值聚合预算 `sumOf` 并发防超支，零 `sorry`）：
+    若已累计花费 `spent` 且并发队列中待完成调用合计占用 `pendingSum`，
+    只要 `spent + pendingSum + amt > maxCount`，新的匹配调用 `c` 数学上必然被拦截！ -/
+theorem reserve_sumOf_blocks_when_over_budget (id : String) (msg : Option String)
+    (target : Pattern) (maxCount : Nat) (k : String) (resetBy : Option Pattern)
+    (spent amt : Nat) (pending : List Call) (c : Call)
+    (hmatch : matchesCall target c = true)
+    (hamt : callNumNat c k = some amt)
+    (hover : spent + sumMatchingCalls target k pending + amt > maxCount) :
+    checkRuleWithPending ⟨id, .limit target maxCount (.sumOf k) resetBy, msg⟩ (.count spent) pending c = false := by
+  unfold checkRuleWithPending
+  rw [applyPending_limitSum]
+  simp only [checkRuleFast, hmatch, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hamt]
+  exact decide_eq_false (Nat.not_le.mpr hover)
 
 private theorem applyPending_limitTotal (id : String) (msg : Option String)
     (target : Pattern) (maxCount : Nat) (resetBy : Option Pattern) (n : Nat) (pending : List Call) :
@@ -1378,6 +2151,358 @@ theorem reserve_limitTotal_blocks_when_saturated (id : String) (msg : Option Str
   simp only [checkRuleFast, hmatch, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
   simp [Nat.not_lt.mpr hsat]
 
+private def countBoundMatchingCalls (pat : Pattern) (argKey : String) (v : Val) : List Call → Nat
+  | [] => 0
+  | p :: rest =>
+    (if matchesCall pat p && p.args.lookup argKey == some v then 1 else 0) +
+    countBoundMatchingCalls pat argKey v rest
+
+private theorem applyPending_boundConsume (id : String) (msg : Option String)
+    (target need : Pattern) (b : Binding) (invOpt : Option Pattern)
+    (v : Val) (xs : List Val) (pending : List Call) :
+    ∃ ys, applyPending ⟨id, .requireSince target need (some b) invOpt true none, msg⟩ (.valBag xs) pending = .valBag ys ∧
+      countEq v ys = countEq v xs - countBoundMatchingCalls target b.targetArg v pending := by
+  induction pending generalizing xs with
+  | nil => exact ⟨xs, rfl, by simp [countBoundMatchingCalls]⟩
+  | cons p rest ih =>
+    simp only [applyPending, List.foldl_cons, reserveRuleState, countBoundMatchingCalls]
+    cases hm : matchesCall target p with
+    | false =>
+      simp only [Bool.false_eq_true, Bool.false_and, ↓reduceIte, Nat.zero_add]
+      exact ih xs
+    | true =>
+      simp only [Bool.true_and, ↓reduceIte]
+      cases hlu : p.args.lookup b.targetArg with
+      | none =>
+        have h0 : (Option.none == some v) = false := rfl
+        simp only [h0, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
+        exact ih xs
+      | some w =>
+        obtain ⟨ys, hys, hcnt⟩ := ih (removeOne w xs)
+        refine ⟨ys, hys, ?_⟩
+        by_cases hvw : v = w
+        · subst hvw
+          rw [hcnt, countEq_removeOne_self]
+          simp only [beq_self_eq_true, ↓reduceIte]
+          omega
+        · have hne : (some w == some v) = false := beq_false_of_ne (fun h => hvw (Option.some.inj h).symm)
+          rw [hcnt, countEq_removeOne_ne v w hvw]
+          simp only [hne, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
+
+/-- 定理 R5（带字段绑定的单次消费并发防双花，零 `sorry`）：
+    若实体 `v`（如 `draftId="dr-1"`）当前剩余 `countEq v xs` 份单次凭证，
+    且并发队列中已有至少 `countEq v xs` 个针对同一实体 `v` 的在途调用，
+    则新的针对 `v` 的匹配调用 `c` 数学上必然被拦截（彻底杜绝并行双发同一草稿）。 -/
+theorem reserve_consumeOnce_bound_blocks_when_exhausted (id : String) (msg : Option String)
+    (target need : Pattern) (b : Binding) (invOpt : Option Pattern)
+    (v : Val) (xs : List Val) (pending : List Call) (c : Call)
+    (hmatch : matchesCall target c = true)
+    (hcarg : c.args.lookup b.targetArg = some v)
+    (hexh : countEq v xs ≤ countBoundMatchingCalls target b.targetArg v pending) :
+    checkRuleWithPending ⟨id, .requireSince target need (some b) invOpt true none, msg⟩ (.valBag xs) pending c = false := by
+  obtain ⟨ys, hys, hcnt⟩ := applyPending_boundConsume id msg target need b invOpt v xs pending
+  unfold checkRuleWithPending
+  rw [hys]
+  simp only [checkRuleFast, hmatch, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hcarg]
+  have hz : countEq v ys = 0 := by omega
+  simp [hz]
+
+private def countFreshTs (ttl nowTs : Nat) : List Nat → Nat
+  | [] => 0
+  | t :: rest => (if isFresh (some ttl) t nowTs then 1 else 0) + countFreshTs ttl nowTs rest
+
+private theorem countFreshTs_eq_zero_iff_any_false (ttl nowTs : Nat) (xs : List Nat) :
+    countFreshTs ttl nowTs xs = 0 ↔ xs.any (fun t => isFresh (some ttl) t nowTs) = false := by
+  induction xs with
+  | nil => simp [countFreshTs]
+  | cons t rest ih =>
+    simp only [countFreshTs, List.any_cons, Bool.or_eq_false_iff]
+    cases hf : isFresh (some ttl) t nowTs <;> simp [ih]
+
+private theorem countFreshTs_removeOneFreshTs (ttl nowTs : Nat) (xs : List Nat) :
+    countFreshTs ttl nowTs (removeOneFreshTs ttl nowTs xs) = countFreshTs ttl nowTs xs - 1 := by
+  induction xs with
+  | nil => rfl
+  | cons t rest ih =>
+    unfold removeOneFreshTs
+    cases hf : isFresh (some ttl) t nowTs with
+    | true =>
+      simp only [↓reduceIte, countFreshTs, hf]
+      omega
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte, countFreshTs, hf, Nat.zero_add]
+      exact ih
+
+private theorem applyPending_ttlConsume (id : String) (msg : Option String)
+    (target need : Pattern) (invOpt : Option Pattern) (ttl nowTs : Nat)
+    (xs : List Nat) (pending : List Call)
+    (hsameTs : ∀ p ∈ pending, p.ts = nowTs) :
+    ∃ ys, applyPending ⟨id, .requireSince target need none invOpt true (some ttl), msg⟩ (.tsBag xs) pending = .tsBag ys ∧
+      countFreshTs ttl nowTs ys = countFreshTs ttl nowTs xs - countMatchingCalls target pending := by
+  induction pending generalizing xs with
+  | nil => exact ⟨xs, rfl, by simp [countMatchingCalls]⟩
+  | cons p rest ih =>
+    have hpTs : p.ts = nowTs := hsameTs p List.mem_cons_self
+    have hrestTs : ∀ q ∈ rest, q.ts = nowTs := fun q hq => hsameTs q (List.mem_cons_of_mem _ hq)
+    simp only [applyPending, List.foldl_cons, reserveRuleState, countMatchingCalls, List.filter_cons]
+    cases hm : matchesCall target p with
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      exact ih xs hrestTs
+    | true =>
+      simp only [↓reduceIte, hpTs, List.length_cons]
+      obtain ⟨ys, hys, hcnt⟩ := ih (removeOneFreshTs ttl nowTs xs) hrestTs
+      refine ⟨ys, hys, ?_⟩
+      unfold countMatchingCalls at hcnt
+      rw [hcnt, countFreshTs_removeOneFreshTs]
+      omega
+
+/-- 定理 R6（带 TTL 时效的单次消费并发防双花，零 `sorry`）：
+    在时刻 `c.ts` 下，若所有在途调用均处于同一时刻且已占满全部新鲜单次凭证，
+    则新的匹配调用 `c` 数学上必然被拦截。 -/
+theorem reserve_consumeOnce_ttl_blocks_when_exhausted (id : String) (msg : Option String)
+    (target need : Pattern) (invOpt : Option Pattern) (ttl : Nat)
+    (xs : List Nat) (pending : List Call) (c : Call)
+    (hmatch : matchesCall target c = true)
+    (hsameTs : ∀ p ∈ pending, p.ts = c.ts)
+    (hexh : countFreshTs ttl c.ts xs ≤ countMatchingCalls target pending) :
+    checkRuleWithPending ⟨id, .requireSince target need none invOpt true (some ttl), msg⟩ (.tsBag xs) pending c = false := by
+  obtain ⟨ys, hys, hcnt⟩ := applyPending_ttlConsume id msg target need invOpt ttl c.ts xs pending hsameTs
+  unfold checkRuleWithPending
+  rw [hys]
+  simp only [checkRuleFast, hmatch, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+  have hz : countFreshTs ttl c.ts ys = 0 := by omega
+  exact (countFreshTs_eq_zero_iff_any_false ttl c.ts ys).mp hz
+
+private def countFreshValTs (ttl nowTs : Nat) (v : Val) : List (Val × Nat) → Nat
+  | [] => 0
+  | (w, t) :: rest =>
+    (if w == v && isFresh (some ttl) t nowTs then 1 else 0) + countFreshValTs ttl nowTs v rest
+
+private theorem countFreshValTs_eq_zero_iff_any_false (ttl nowTs : Nat) (v : Val) (xs : List (Val × Nat)) :
+    countFreshValTs ttl nowTs v xs = 0 ↔
+      xs.any (fun (w, t) => w == v && isFresh (some ttl) t nowTs) = false := by
+  induction xs with
+  | nil => simp [countFreshValTs]
+  | cons hd rest ih =>
+    rcases hd with ⟨w, t⟩
+    simp only [countFreshValTs, List.any_cons, Bool.or_eq_false_iff]
+    cases hb : (w == v && isFresh (some ttl) t nowTs) <;> simp [ih]
+
+private theorem countFreshValTs_removeOneFreshValTs_self (ttl nowTs : Nat) (v : Val) (xs : List (Val × Nat)) :
+    countFreshValTs ttl nowTs v (removeOneFreshValTs ttl nowTs v xs) = countFreshValTs ttl nowTs v xs - 1 := by
+  induction xs with
+  | nil => rfl
+  | cons hd rest ih =>
+    rcases hd with ⟨w, t⟩
+    unfold removeOneFreshValTs
+    cases hb : (w == v && isFresh (some ttl) t nowTs) with
+    | true =>
+      simp only [↓reduceIte, countFreshValTs, hb]
+      omega
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte, countFreshValTs, hb, Nat.zero_add]
+      exact ih
+
+private theorem countFreshValTs_removeOneFreshValTs_ne (ttl nowTs : Nat) (v u : Val)
+    (hne : v ≠ u) (xs : List (Val × Nat)) :
+    countFreshValTs ttl nowTs v (removeOneFreshValTs ttl nowTs u xs) = countFreshValTs ttl nowTs v xs := by
+  induction xs with
+  | nil => rfl
+  | cons hd rest ih =>
+    rcases hd with ⟨w, t⟩
+    unfold removeOneFreshValTs
+    cases hwu : (w == u) with
+    | false =>
+      simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte, countFreshValTs]
+      rw [ih]
+    | true =>
+      have hwEq : w = u := eq_of_beq hwu
+      have hwNeV : (w == v) = false := beq_false_of_ne (by rw [hwEq]; exact Ne.symm hne)
+      cases hf : isFresh (some ttl) t nowTs with
+      | true =>
+        simp only [Bool.true_and, ↓reduceIte, countFreshValTs, hwNeV, Bool.false_and, Bool.false_eq_true, Nat.zero_add]
+      | false =>
+        simp only [Bool.true_and, Bool.false_eq_true, ↓reduceIte, countFreshValTs]
+        rw [ih]
+
+private theorem applyPending_boundTtlConsume (id : String) (msg : Option String)
+    (target need : Pattern) (b : Binding) (invOpt : Option Pattern) (ttl nowTs : Nat)
+    (v : Val) (xs : List (Val × Nat)) (pending : List Call)
+    (hsameTs : ∀ p ∈ pending, p.ts = nowTs) :
+    ∃ ys, applyPending ⟨id, .requireSince target need (some b) invOpt true (some ttl), msg⟩ (.valTsBag xs) pending = .valTsBag ys ∧
+      countFreshValTs ttl nowTs v ys =
+        countFreshValTs ttl nowTs v xs - countBoundMatchingCalls target b.targetArg v pending := by
+  induction pending generalizing xs with
+  | nil => exact ⟨xs, rfl, by simp [countBoundMatchingCalls]⟩
+  | cons p rest ih =>
+    have hpTs : p.ts = nowTs := hsameTs p List.mem_cons_self
+    have hrestTs : ∀ q ∈ rest, q.ts = nowTs := fun q hq => hsameTs q (List.mem_cons_of_mem _ hq)
+    simp only [applyPending, List.foldl_cons, reserveRuleState, countBoundMatchingCalls]
+    cases hm : matchesCall target p with
+    | false =>
+      simp only [Bool.false_eq_true, Bool.false_and, ↓reduceIte, Nat.zero_add]
+      exact ih xs hrestTs
+    | true =>
+      simp only [Bool.true_and, ↓reduceIte, hpTs]
+      cases hlu : p.args.lookup b.targetArg with
+      | none =>
+        have h0 : (Option.none == some v) = false := rfl
+        simp only [h0, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
+        exact ih xs hrestTs
+      | some w =>
+        obtain ⟨ys, hys, hcnt⟩ := ih (removeOneFreshValTs ttl nowTs w xs) hrestTs
+        refine ⟨ys, hys, ?_⟩
+        by_cases hvw : v = w
+        · subst hvw
+          rw [hcnt, countFreshValTs_removeOneFreshValTs_self]
+          simp only [beq_self_eq_true, ↓reduceIte]
+          omega
+        · have hne : (some w == some v) = false := beq_false_of_ne (fun h => hvw (Option.some.inj h).symm)
+          rw [hcnt, countFreshValTs_removeOneFreshValTs_ne ttl nowTs v w hvw]
+          simp only [hne, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
+
+/-- 定理 R7（带字段绑定 + TTL 时效的单次消费并发防双花，零 `sorry`）：
+    同一实体 `v` 的全部新鲜单次凭证被同刻并发调用占满时，新的针对 `v` 的调用必然被拦。 -/
+theorem reserve_consumeOnce_bound_ttl_blocks_when_exhausted (id : String) (msg : Option String)
+    (target need : Pattern) (b : Binding) (invOpt : Option Pattern) (ttl : Nat)
+    (v : Val) (xs : List (Val × Nat)) (pending : List Call) (c : Call)
+    (hmatch : matchesCall target c = true)
+    (hcarg : c.args.lookup b.targetArg = some v)
+    (hsameTs : ∀ p ∈ pending, p.ts = c.ts)
+    (hexh : countFreshValTs ttl c.ts v xs ≤ countBoundMatchingCalls target b.targetArg v pending) :
+    checkRuleWithPending ⟨id, .requireSince target need (some b) invOpt true (some ttl), msg⟩ (.valTsBag xs) pending c = false := by
+  obtain ⟨ys, hys, hcnt⟩ := applyPending_boundTtlConsume id msg target need b invOpt ttl c.ts v xs pending hsameTs
+  unfold checkRuleWithPending
+  rw [hys]
+  simp only [checkRuleFast, hmatch, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hcarg]
+  have hz : countFreshValTs ttl c.ts v ys = 0 := by omega
+  exact (countFreshValTs_eq_zero_iff_any_false ttl c.ts v ys).mp hz
+
+private theorem length_insertUnique_ge (w : Val) (xs : List Val) :
+    xs.length ≤ (insertUnique w xs).length := by
+  unfold insertUnique
+  cases xs.contains w <;> simp
+
+private theorem applyPending_distinctBy_monotone (id : String) (msg : Option String)
+    (target : Pattern) (maxCount : Nat) (k : String) (resetBy : Option Pattern)
+    (xs : List Val) (pending : List Call) :
+    ∃ ys, applyPending ⟨id, .limit target maxCount (.distinctBy k) resetBy, msg⟩ (.valSet xs) pending = .valSet ys ∧
+      xs.length ≤ ys.length ∧
+      (∀ w, ys.contains w = true →
+        xs.contains w = true ∨ ∃ p ∈ pending, matchesCall target p = true ∧ p.args.lookup k = some w) := by
+  induction pending generalizing xs with
+  | nil => exact ⟨xs, rfl, Nat.le_refl _, fun _ hw => Or.inl hw⟩
+  | cons p rest ih =>
+    simp only [applyPending, List.foldl_cons, reserveRuleState]
+    cases hm : matchesCall target p with
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨ys, hys, hlen, hmem⟩ := ih xs
+      refine ⟨ys, hys, hlen, fun w hw => ?_⟩
+      rcases hmem w hw with h1 | ⟨q, hq, hqm, hql⟩
+      · exact Or.inl h1
+      · exact Or.inr ⟨q, List.mem_cons_of_mem _ hq, hqm, hql⟩
+    | true =>
+      simp only [↓reduceIte]
+      cases hlu : p.args.lookup k with
+      | none =>
+        obtain ⟨ys, hys, hlen, hmem⟩ := ih xs
+        refine ⟨ys, hys, hlen, fun w hw => ?_⟩
+        rcases hmem w hw with h1 | ⟨q, hq, hqm, hql⟩
+        · exact Or.inl h1
+        · exact Or.inr ⟨q, List.mem_cons_of_mem _ hq, hqm, hql⟩
+      | some u =>
+        obtain ⟨ys, hys, hlen, hmem⟩ := ih (insertUnique u xs)
+        refine ⟨ys, hys, Nat.le_trans (length_insertUnique_ge u xs) hlen, fun w hw => ?_⟩
+        rcases hmem w hw with h1 | ⟨q, hq, hqm, hql⟩
+        · rw [contains_insertUnique] at h1
+          simp only [Bool.or_eq_true, beq_iff_eq] at h1
+          rcases h1 with rfl | hxs
+          · exact Or.inr ⟨p, List.mem_cons_self, hm, hlu⟩
+          · exact Or.inl hxs
+        · exact Or.inr ⟨q, List.mem_cons_of_mem _ hq, hqm, hql⟩
+
+/-- 定理 R8（去重爆炸半径 `distinctBy` 并发饱和必拦定理，零 `sorry`）：
+    当已触及集合达到上限（或经并发预占后达到上限），任何尚未触及的新目标 `v` 必然被拦。 -/
+theorem reserve_distinctBy_blocks_when_saturated (id : String) (msg : Option String)
+    (target : Pattern) (maxCount : Nat) (k : String) (resetBy : Option Pattern)
+    (xs : List Val) (pending : List Call) (c : Call) (v : Val)
+    (hmatch : matchesCall target c = true)
+    (hcarg : c.args.lookup k = some v)
+    (hnewXs : xs.contains v = false)
+    (hnewPend : ∀ p ∈ pending, matchesCall target p = true → p.args.lookup k ≠ some v)
+    (hsat : xs.length ≥ maxCount) :
+    checkRuleWithPending ⟨id, .limit target maxCount (.distinctBy k) resetBy, msg⟩ (.valSet xs) pending c = false := by
+  obtain ⟨ys, hys, hlen, hmem⟩ := applyPending_distinctBy_monotone id msg target maxCount k resetBy xs pending
+  unfold checkRuleWithPending
+  rw [hys]
+  simp only [checkRuleFast, hmatch, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hcarg]
+  have hnotIn : ys.contains v = false := by
+    cases hcv : ys.contains v with
+    | false => rfl
+    | true =>
+      rcases hmem v hcv with h1 | ⟨p, hp, hpm, hpl⟩
+      · rw [hnewXs] at h1; cases h1
+      · exact absurd hpl (hnewPend p hp hpm)
+  have hnotLt : decide (ys.length < maxCount) = false := decide_eq_false (Nat.not_lt.mpr (Nat.le_trans hsat hlen))
+  simp only [hnotIn, hnotLt, Bool.or_self]
+
+private theorem applyPending_consecutiveSame_all (id : String) (msg : Option String)
+    (target : Pattern) (maxCount : Nat) (k : String) (resetBy : Option Pattern)
+    (v : Val) (lp : Option Val) (n : Nat) (pending : List Call)
+    (hall : ∀ p ∈ pending, matchesCall target p = true ∧ p.args.lookup k = some v) :
+    applyPending ⟨id, .limit target maxCount (.consecutiveSame k) resetBy, msg⟩ (.streak lp n) pending =
+      if pending.isEmpty then .streak lp n
+      else .streak (some v) ((if lp == some v then n else 0) + pending.length) := by
+  induction pending generalizing lp n with
+  | nil => rfl
+  | cons p rest ih =>
+    have ⟨hm, hlu⟩ := hall p List.mem_cons_self
+    have hrest := fun q hq => hall q (List.mem_cons_of_mem _ hq)
+    simp only [applyPending, List.foldl_cons, reserveRuleState, hm, ↓reduceIte, hlu, nextStreakVal,
+      List.isEmpty_cons, Bool.false_eq_true, List.length_cons]
+    cases hlp : (lp == some v) with
+    | true =>
+      simp only [↓reduceIte]
+      have hrec := ih (some v) (n + 1) hrest
+      unfold applyPending at hrec
+      rw [hrec]
+      cases rest with
+      | nil => simp
+      | cons _ _ =>
+        simp only [List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
+        congr 1; omega
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      have hrec := ih (some v) 1 hrest
+      unfold applyPending at hrec
+      rw [hrec]
+      cases rest with
+      | nil => simp
+      | cons _ _ =>
+        simp only [List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
+        congr 1; omega
+
+/-- 定理 R9（连续同目标抗循环 `consecutiveSame` 并发熔断必拦定理，零 `sorry`）：
+    若并发队列中的调用均针对同一目标 `v`，且累计连写深度达到 `maxCount`，
+    则继续对 `v` 发起的新调用数学上必然被熔断拦截。 -/
+theorem reserve_consecutiveSame_blocks_when_saturated (id : String) (msg : Option String)
+    (target : Pattern) (maxCount : Nat) (k : String) (resetBy : Option Pattern)
+    (v : Val) (lp : Option Val) (n : Nat) (pending : List Call) (c : Call)
+    (hmatch : matchesCall target c = true)
+    (hcarg : c.args.lookup k = some v)
+    (hnonempty : pending ≠ [])
+    (hall : ∀ p ∈ pending, matchesCall target p = true ∧ p.args.lookup k = some v)
+    (hsat : (if lp == some v then n else 0) + pending.length ≥ maxCount) :
+    checkRuleWithPending ⟨id, .limit target maxCount (.consecutiveSame k) resetBy, msg⟩ (.streak lp n) pending c = false := by
+  have hne : pending.isEmpty = false := by cases pending with | nil => exact absurd rfl hnonempty | cons _ _ => rfl
+  unfold checkRuleWithPending
+  rw [applyPending_consecutiveSame_all id msg target maxCount k resetBy v lp n pending hall]
+  simp only [hne, Bool.false_eq_true, ↓reduceIte, checkRuleFast, hmatch, Bool.not_true, hcarg, beq_self_eq_true, Bool.true_and]
+  rw [decide_eq_true hsat]
+  rfl
+
 /-! ## 6. 状态感知纠错提示 & 抗上下文压缩摘要 -/
 
 def renderTools (tools : List String) : String :=
@@ -1394,32 +2519,45 @@ def hintFast (r : Rule) (st : RuleState) (c : Call) : String :=
     | none => ""
   let body :=
     match r.kind with
-    | .requireSince _target need bindOpt _ consumeOnce =>
+    | .requireSince _target need bindOpt _ consumeOnce ttlOpt =>
       let needDesc := renderTools need.tools
       let onceNote := if consumeOnce then " (single-use)" else ""
+      let ttlNote := match ttlOpt with
+        | some s => s!" (valid for {s}s)"
+        | none => ""
       match bindOpt with
       | none =>
-        s!"Before calling '{c.tool}', first satisfy '{needDesc}'{onceNote}."
+        s!"Before calling '{c.tool}', first satisfy '{needDesc}'{onceNote}{ttlNote}."
       | some b =>
         let validList := match st with
           | .valSet xs => xs
           | .valBag xs => xs
+          | .valTsMap xs => xs.map Prod.fst
+          | .valTsBag xs => xs.map Prod.fst
           | _ => []
         let availNote :=
           if validList.isEmpty then " Currently none are active."
           else s!" Currently active valid values: {renderVals validList}."
         match c.args.lookup b.targetArg with
         | some v =>
-          s!"No active successful '{needDesc}' has {b.earlierField.render} = {v.render}{onceNote}.{availNote} " ++
+          s!"No active fresh successful '{needDesc}' has {b.earlierField.render} = {v.render}{onceNote}{ttlNote}.{availNote} " ++
           s!"Call '{needDesc}' first or use an active valid '{b.targetArg}'."
         | none =>
-          s!"'{c.tool}' must specify argument '{b.targetArg}' matching {b.earlierField.render} of an active '{needDesc}'.{availNote}"
-    | .forbidAfter trigger _ clearedBy =>
+          s!"'{c.tool}' must specify argument '{b.targetArg}' matching {b.earlierField.render} of an active '{needDesc}'{ttlNote}.{availNote}"
+    | .forbidAfter trigger _ clearedBy bindOpt =>
       let trigDesc := renderTools trigger.tools
       let clearNote := match clearedBy with
         | some cl => s!" Cleared only by '{renderTools cl.tools}'."
         | none => " This restriction persists for the session."
-      s!"'{c.tool}' is forbidden after '{trigDesc}' occurred.{clearNote}"
+      match bindOpt with
+      | none =>
+        s!"'{c.tool}' is forbidden after '{trigDesc}' occurred.{clearNote}"
+      | some b =>
+        match c.args.lookup b.targetArg with
+        | some v =>
+          s!"'{c.tool}' with {b.targetArg}={v.render} is forbidden because '{trigDesc}' tainted {b.earlierField.render}={v.render}.{clearNote}"
+        | none =>
+          s!"'{c.tool}' requires '{b.targetArg}' for entity-scoped taint isolation rule '{r.id}' (fail-closed)."
     | .workflow initial transitions _ =>
       let cur := match st with | .wf s => s | _ => initial
       let nexts := transitions.filter (fun t => t.fromState == "*" || t.fromState == cur)
@@ -1443,6 +2581,13 @@ def hintFast (r : Rule) (st : RuleState) (c : Call) : String :=
       | .consecutiveSame k =>
         let streak := match st with | .streak _ n => n | _ => 0
         s!"Anti-loop triggered: repeated '{c.tool}' on the same '{k}' {streak}/{maxCount} consecutive times. Switch strategy or inspect errors.{resetNote}"
+      | .sumOf k =>
+        let spent := match st with | .count n => n | _ => 0
+        match callNumNat c k with
+        | some amt =>
+          s!"Aggregate budget exceeded on '{k}': spent {spent} + requested {amt} > cap {maxCount}.{resetNote}"
+        | none =>
+          s!"Aggregate budget rule requires a non-negative integer argument '{k}' (cap {maxCount}, spent {spent}).{resetNote}"
     | .deny _ =>
       s!"'{c.tool}' with these arguments is unconditionally denied by rule '{r.id}'."
   prefixMsg ++ body
@@ -1478,22 +2623,34 @@ def summarizeFastState (rules : List Rule) (sts : FastState) : List String :=
     match r.kind, st with
     | .workflow _ _ _, .wf cur =>
       some s!"{r.id}: state={cur}"
-    | .forbidAfter _ _ _, .flag true =>
+    | .forbidAfter _ _ _ none, .flag true =>
       some s!"{r.id}: ACTIVE(restricted)"
-    | .requireSince _ _ none _ false, .flag true =>
+    | .forbidAfter _ _ _ (some _), .valSet xs =>
+      if xs.isEmpty then none else some s!"{r.id}: TAINTED={renderVals xs}"
+    | .requireSince _ _ none _ false none, .flag true =>
       some s!"{r.id}: ready"
-    | .requireSince _ _ none _ true, .count n =>
+    | .requireSince _ _ none _ false (some ttl), .optTs (some t) =>
+      some s!"{r.id}: ready(ts={t}, ttl={ttl}s)"
+    | .requireSince _ _ none _ true none, .count n =>
       if n > 0 then some s!"{r.id}: credits={n}" else none
-    | .requireSince _ _ (some _) _ false, .valSet xs =>
+    | .requireSince _ _ none _ true (some ttl), .tsBag xs =>
+      if xs.isEmpty then none else some s!"{r.id}: credits={xs.length}(ttl={ttl}s)"
+    | .requireSince _ _ (some _) _ false none, .valSet xs =>
       if xs.isEmpty then none else some s!"{r.id}: valid={renderVals xs}"
-    | .requireSince _ _ (some _) _ true, .valBag xs =>
+    | .requireSince _ _ (some _) _ false (some ttl), .valTsMap xs =>
+      if xs.isEmpty then none else some s!"{r.id}: valid={renderVals (xs.map Prod.fst)}(ttl={ttl}s)"
+    | .requireSince _ _ (some _) _ true none, .valBag xs =>
       if xs.isEmpty then none else some s!"{r.id}: credits={renderVals xs}"
+    | .requireSince _ _ (some _) _ true (some ttl), .valTsBag xs =>
+      if xs.isEmpty then none else some s!"{r.id}: credits={renderVals (xs.map Prod.fst)}(ttl={ttl}s)"
     | .limit _ maxCount .total _, .count n =>
       if n > 0 then some s!"{r.id}: {n}/{maxCount}" else none
     | .limit _ maxCount (.distinctBy _) _, .valSet xs =>
       if xs.isEmpty then none else some s!"{r.id}: {xs.length}/{maxCount} distinct"
     | .limit _ maxCount (.consecutiveSame _) _, .streak (some v) n =>
       if n >= 2 then some s!"{r.id}: streak({v.render})={n}/{maxCount}" else none
+    | .limit _ maxCount (.sumOf k) _, .count spent =>
+      if spent > 0 then some s!"{r.id}: sum({k})={spent}/{maxCount}" else none
     | _, _ => none
 
 /-! ## 7. 静态规则一致性审计 (`auditRules`) -/
@@ -1537,7 +2694,7 @@ def auditRules (rules : List Rule) : List AuditFinding :=
             some { severity := "warning", code := "unreachableWorkflowState", ruleId := r.id,
                    message := s!"Workflow rule '{r.id}' forbids calls in unreachable state '{stName}'." }
           else none
-      | .requireSince target need _ _ _ =>
+      | .requireSince target need _ _ _ ttlOpt =>
         -- Warn if a deny rule unconditionally blocks the exact `need` tool with empty pred
         let blockedNeed := rules.any fun other =>
           match other.kind with
@@ -1553,8 +2710,13 @@ def auditRules (rules : List Rule) : List AuditFinding :=
           [{ severity := "warning", code := "overbroadRequireTarget", ruleId := r.id,
              message := s!"Rule '{r.id}' applies to EVERY tool call (including its own prerequisite '{renderTools need.tools}')." }]
           else []
-        w1 ++ w2
-      | .forbidAfter _ _ _ => []
+        let w3 := match ttlOpt with
+          | some 0 =>
+            [{ severity := "warning", code := "zeroTtl", ruleId := r.id,
+               message := s!"Rule '{r.id}' has validForSecs=0 (witness expires after 0s)." }]
+          | _ => []
+        w1 ++ w2 ++ w3
+      | .forbidAfter _ _ _ _ => []
     acc ++ fs
   ) []
   emptyIds ++ dupIds ++ perRule
@@ -1649,8 +2811,29 @@ private def singlePresetRules (name : String) : Except String (List Rule) :=
         none true
       message := some "Create a draft before sending; each draft may be sent at most once."
     }]
+  | "coding/fresh-test-before-push" =>
+    .ok [{
+      id := "coding:fresh-test-before-push"
+      kind := .requireSince
+        { tools := ["git_push"] }
+        { tools := ["$host:test_pass"] }
+        none
+        (some { tools := ["Edit", "MultiEdit", "Write", "Delete"] })
+        false
+        (some 600)
+      message := some "Verified tests must pass after the latest code edit AND within the last 600s before pushing."
+    }]
+  | "work/spend-limit" =>
+    .ok [{
+      id := "work:spend-limit"
+      kind := .limit
+        { tools := ["transfer_funds", "purchase", "spend"] }
+        10000 (.sumOf "amount")
+        (some { tools := ["$host:reset_budget"] })
+      message := some "Cumulative spend across the session must not exceed 10000 (reset via $host:reset_budget)."
+    }]
   | other =>
-    .error s!"Unknown protocol preset '{other}'. Available: coding/read-before-edit, coding/test-before-push, coding/anti-loop, coding/blast-radius, coding/strict-pack, net/secret-taint, browser/own-page, work/draft-before-send, work/verifier-gate"
+    .error s!"Unknown protocol preset '{other}'. Available: coding/read-before-edit, coding/test-before-push, coding/fresh-test-before-push, coding/anti-loop, coding/blast-radius, coding/strict-pack, net/secret-taint, browser/own-page, work/draft-before-send, work/verifier-gate, work/spend-limit"
 
 def presetRules (name : String) : Except String (List Rule) :=
   match name with
@@ -1665,8 +2848,11 @@ def presetRules (name : String) : Except String (List Rule) :=
 
 /-! ## 9. 编译期自检用例 (`#guard`) -/
 
-private def mkEv (tool : String) (args : Fields) (ok : Bool := true) (out : Fields := []) : Event :=
-  ⟨⟨tool, args⟩, ok, out⟩
+private def mkEv (tool : String) (args : Fields) (ok : Bool := true) (out : Fields := []) (ts : Nat := 0) : Event :=
+  { call := { tool, args, ts }, ok, out, ts }
+
+private def mkCall (tool : String) (args : Fields) (ts : Nat := 0) : Call :=
+  { tool, args, ts }
 
 private def pArgs (p : String) : Fields := [("path", .str p)]
 
@@ -1679,13 +2865,13 @@ private def testCodingRules : List Rule :=
       kind := .requireSince { tools := ["git_push"] } { tools := ["$host:test_pass"] }
         none (some { tools := ["Edit"] }) false } ]
 
-#guard allowed testCodingRules [] ⟨"Edit", pArgs "src/a.rs"⟩ == false
-#guard allowed testCodingRules [mkEv "Read" (pArgs "src/a.rs")] ⟨"Edit", pArgs "src/a.rs"⟩ == true
-#guard allowed testCodingRules [mkEv "Read" (pArgs "src/a.rs") false] ⟨"Edit", pArgs "src/a.rs"⟩ == false
+#guard allowed testCodingRules [] (mkCall "Edit" (pArgs "src/a.rs")) == false
+#guard allowed testCodingRules [mkEv "Read" (pArgs "src/a.rs")] (mkCall "Edit" (pArgs "src/a.rs")) == true
+#guard allowed testCodingRules [mkEv "Read" (pArgs "src/a.rs") false] (mkCall "Edit" (pArgs "src/a.rs")) == false
 -- 测试通过后允许 push，但一旦又改了代码，旧测试失效，push 再次被拦！
-#guard allowed testCodingRules [mkEv "$host:test_pass" []] ⟨"git_push", []⟩ == true
-#guard allowed testCodingRules [mkEv "Edit" (pArgs "src/a.rs"), mkEv "$host:test_pass" []] ⟨"git_push", []⟩ == false
-#guard checkFast testCodingRules (replayFast testCodingRules [mkEv "Edit" (pArgs "src/a.rs"), mkEv "$host:test_pass" []]) ⟨"git_push", []⟩ == false
+#guard allowed testCodingRules [mkEv "$host:test_pass" []] (mkCall "git_push" []) == true
+#guard allowed testCodingRules [mkEv "Edit" (pArgs "src/a.rs"), mkEv "$host:test_pass" []] (mkCall "git_push" []) == false
+#guard checkFast testCodingRules (replayFast testCodingRules [mkEv "Edit" (pArgs "src/a.rs"), mkEv "$host:test_pass" []]) (mkCall "git_push" []) == false
 
 -- 2) Browser: 新开页面 7 才能操作 7，关闭 7 后不能再操作 7，但 8 仍可操作！
 private def testBrowserRule : Rule :=
@@ -1702,10 +2888,10 @@ private def bHist : List Event :=
     mkEv "new_page" [] true [("pageId", .num 8)],
     mkEv "new_page" [] true [("pageId", .num 7)] ]
 
-#guard allowed [testBrowserRule] bHist ⟨"navigate_page", [("pageId", .num 7)]⟩ == false
-#guard allowed [testBrowserRule] bHist ⟨"navigate_page", [("pageId", .num 8)]⟩ == true
-#guard checkFast [testBrowserRule] (replayFast [testBrowserRule] bHist) ⟨"navigate_page", [("pageId", .num 7)]⟩ == false
-#guard checkFast [testBrowserRule] (replayFast [testBrowserRule] bHist) ⟨"navigate_page", [("pageId", .num 8)]⟩ == true
+#guard allowed [testBrowserRule] bHist (mkCall "navigate_page" [("pageId", .num 7)]) == false
+#guard allowed [testBrowserRule] bHist (mkCall "navigate_page" [("pageId", .num 8)]) == true
+#guard checkFast [testBrowserRule] (replayFast [testBrowserRule] bHist) (mkCall "navigate_page" [("pageId", .num 7)]) == false
+#guard checkFast [testBrowserRule] (replayFast [testBrowserRule] bHist) (mkCall "navigate_page" [("pageId", .num 8)]) == true
 
 -- 3) Single-use consume: 草稿只能发一次！
 private def testDraftRule : Rule :=
@@ -1716,18 +2902,53 @@ private def testDraftRule : Rule :=
 private def dHist1 : List Event := [mkEv "create_draft" [] true [("draftId", .str "d1")]]
 private def dHist2 : List Event := [mkEv "send_email" [("draftId", .str "d1")], mkEv "create_draft" [] true [("draftId", .str "d1")]]
 
-#guard allowed [testDraftRule] dHist1 ⟨"send_email", [("draftId", .str "d1")]⟩ == true
-#guard allowed [testDraftRule] dHist2 ⟨"send_email", [("draftId", .str "d1")]⟩ == false
-#guard checkFast [testDraftRule] (replayFast [testDraftRule] dHist2) ⟨"send_email", [("draftId", .str "d1")]⟩ == false
+#guard allowed [testDraftRule] dHist1 (mkCall "send_email" [("draftId", .str "d1")]) == true
+#guard allowed [testDraftRule] dHist2 (mkCall "send_email" [("draftId", .str "d1")]) == false
+#guard checkFast [testDraftRule] (replayFast [testDraftRule] dHist2) (mkCall "send_email" [("draftId", .str "d1")]) == false
 
--- 4) Workflow + Limit + ForbidAfter
+-- 4) Workflow + Limit(sumOf) + TTL
 private def testWfRule : Rule :=
   { id := "wf",
     kind := .workflow "explore"
       [{ fromState := "explore", onEvent := { tools := ["$host:phase"], pred := .atom (.eq (.arg "phase") (.str "implement")) }, toState := "implement" }]
       [("explore", { tools := ["Edit"] })] }
 
-#guard allowed [testWfRule] [] ⟨"Edit", pArgs "a.rs"⟩ == false
-#guard allowed [testWfRule] [mkEv "$host:phase" [("phase", .str "implement")]] ⟨"Edit", pArgs "a.rs"⟩ == true
+#guard allowed [testWfRule] [] (mkCall "Edit" (pArgs "a.rs")) == false
+#guard allowed [testWfRule] [mkEv "$host:phase" [("phase", .str "implement")]] (mkCall "Edit" (pArgs "a.rs")) == true
+
+private def testBudgetRule : Rule :=
+  { id := "budget", kind := .limit { tools := ["spend"] } 100 (.sumOf "amount") none }
+
+#guard allowed [testBudgetRule] [mkEv "spend" [("amount", .num 60)]] (mkCall "spend" [("amount", .num 40)]) == true
+#guard allowed [testBudgetRule] [mkEv "spend" [("amount", .num 60)]] (mkCall "spend" [("amount", .num 41)]) == false
+#guard allowed [testBudgetRule] [] (mkCall "spend" [("amount", .num (-10))]) == false
+#guard checkFastWithPending [testBudgetRule] (replayFast [testBudgetRule] [mkEv "spend" [("amount", .num 60)]]) [mkCall "spend" [("amount", .num 30)]] (mkCall "spend" [("amount", .num 11)]) == false
+
+private def testTtlRule : Rule :=
+  { id := "fresh-approve",
+    kind := .requireSince { tools := ["deploy"] } { tools := ["$host:approve"] } none none false (some 300) }
+
+#guard allowed [testTtlRule] [mkEv "$host:approve" [] true [] 1000] (mkCall "deploy" [] 1200) == true
+#guard allowed [testTtlRule] [mkEv "$host:approve" [] true [] 1000] (mkCall "deploy" [] 1301) == false
+#guard allowed [testTtlRule] [mkEv "$host:approve" [] true [] 1000] (mkCall "deploy" [] 999) == false
+#guard checkFast [testTtlRule] (replayFast [testTtlRule] [mkEv "$host:approve" [] true [] 1000]) (mkCall "deploy" [] 1301) == false
+
+-- 5) Per-entity bound `forbidAfter` (e.g. isolate tainted browser tab / tenantId)
+private def testBoundTaintRule : Rule :=
+  { id := "tab-taint",
+    kind := .forbidAfter
+      { tools := ["read_pii"] }
+      { tools := ["screenshot", "export_data"] }
+      (some { tools := ["$host:clear_tab"] })
+      (some { earlierField := .arg "pageId", targetArg := "pageId", invalidateField := some (.arg "pageId") }) }
+
+private def tHist1 : List Event := [mkEv "read_pii" [("pageId", .num 7)]]
+private def tHist2 : List Event := [mkEv "$host:clear_tab" [("pageId", .num 7)], mkEv "read_pii" [("pageId", .num 7)]]
+
+#guard allowed [testBoundTaintRule] tHist1 (mkCall "screenshot" [("pageId", .num 7)]) == false
+#guard allowed [testBoundTaintRule] tHist1 (mkCall "screenshot" [("pageId", .num 8)]) == true
+#guard allowed [testBoundTaintRule] tHist2 (mkCall "screenshot" [("pageId", .num 7)]) == true
+#guard checkFast [testBoundTaintRule] (replayFast [testBoundTaintRule] tHist1) (mkCall "screenshot" [("pageId", .num 7)]) == false
+#guard checkFast [testBoundTaintRule] (replayFast [testBoundTaintRule] tHist1) (mkCall "screenshot" [("pageId", .num 8)]) == true
 
 end AgentGuard.Protocol

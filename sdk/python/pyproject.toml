@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "lean-agent-guard"
 version = "1.5.0"
-description = "Zero-dependency Python SDK for LeanAgentGuard — mathematically verified Lean 4 runtime protocol guardrail for AI agents."
+description = "Zero-dependency Python SDK for agents.lean — mathematically verified Lean 4 runtime protocol guardrail for AI agents."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
@@ -21,8 +21,8 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/elloray/AgentCode"
-Repository = "https://github.com/elloray/AgentCode"
+Homepage = "https://github.com/elloray/agents.lean"
+Repository = "https://github.com/elloray/agents.lean"
 
 [tool.setuptools]
 py-modules = ["lean_agent_guard"]

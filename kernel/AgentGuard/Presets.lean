@@ -5,7 +5,7 @@ namespace AgentGuard
 /-!
 # Layer 1: Official Verified Rule Presets (`extends:`)
 
-Single source of truth for official LeanAgentGuard rule packs.
+Single source of truth for official Agents.lean rule packs.
 Every preset is monotonic when composed via `mergePresets` and carries
 machine-checked theorems proven in `AgentGuard.Theorems`.
 -/

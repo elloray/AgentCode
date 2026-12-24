@@ -1386,7 +1386,7 @@ pub fn print_llm_draft_prompt(requirements: &str) {
     println!(
         r#"=== Copy this prompt to Claude / GPT / Gemini, then verify with `agent-guard-proxy check-policy` ===
 
-You are authoring a LeanAgentGuard policy contract for `AGENTS.md`.
+You are authoring a Agents.lean policy contract for `AGENTS.md`.
 Output ONLY a single fenced ```` ```agent-guard ... ``` ```` block (no explanations) using ONLY the valid keys below:
 
 Top-level keys:
@@ -1446,7 +1446,7 @@ pub fn run_draft_and_verify(
 
     let draft = draft_policy_from_nl(input_text, workspace);
 
-    println!("=== LeanAgentGuard Natural-Language Auto-Formalizer ===");
+    println!("=== Agents.lean Natural-Language Auto-Formalizer ===");
     println!("Workspace : {}\n", workspace.display());
 
     println!("--- 1. Detected Intent -> Formal Rule -> Proven Lean 4 Theorem ---");

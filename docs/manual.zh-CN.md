@@ -1,4 +1,4 @@
-# LeanAgentGuard 使用与配置手册
+# agents.lean 使用与配置手册
 
 [English](manual.md) · **简体中文**
 
@@ -8,7 +8,7 @@
 
 ## 一、30 秒自然语言 / 零语法上手（推荐）
 
-假设你已经在 [AgentCode](../README.zh-CN.md) 目录跑过 `./scripts/build.sh`（并且把 `agent-guard-proxy` 加进 `PATH`，或者直接用它的完整路径）：
+假设你已经在 [agents.lean](../README.zh-CN.md) 目录跑过 `./scripts/build.sh`（并且把 `agent-guard-proxy` 加进 `PATH`，或者直接用它的完整路径）：
 
 ```sh
 # 进入你要保护的项目目录
@@ -25,8 +25,12 @@ agent-guard-proxy draft --from-file docs/agent-rules.txt --out AGENTS.md
 # 第 1 步（方式 B —— 预设模板）：自动扫描锁文件/迁移目录/CI 生成 AGENTS.md
 agent-guard-proxy init --profile coding
 
-# 第 2 步：自动把 PreToolUse Hook 合并写入 .claude/settings.json（不会覆盖你原有配置）
-agent-guard-proxy setup-claude --write
+# 第 2 步：自动接入你正在用的 Agent（不会覆盖你原有配置）
+agent-guard-proxy setup-claude --write    # Claude Code (.claude/settings.json)
+# 或：
+# agent-guard-proxy setup-codex --write   # OpenAI Codex CLI (.codex/hooks.json + .codex/config.toml；Codex 内执行 /hooks 信任)
+# agent-guard-proxy setup-cursor --write  # Cursor (.cursor/hooks.json + .cursor/mcp.json)
+# agent-guard-proxy setup-gemini --write  # Gemini CLI (.gemini/settings.json)
 
 # 第 3 步：一键体检，确认 5 项全绿
 agent-guard-proxy doctor
@@ -319,7 +323,7 @@ rules:
   - 绕过钩子或注入配置：`git push --no-verify`、`git -c ...`、`sed -i`、`rg --no-ignore`/`--hidden`、`find -exec`/`-delete`
   - 偷偷传本地文件：`curl -d @.env ...`、`curl -F ...`、`curl -T ...`、`curl -o ...`
   - 批量递归或任意脚本解释器：`rm -rf`、通配符 `*`、`bash -c`、`python -c`、`node -e`、`sudo`
-- **按 `session_id` 多会话隔离**：Claude Code / Cursor Hook 会自动携带 `session_id` / `conversation_id`，同一仓库里同时开多个终端或子 Agent 时彼此状态与审计日志严格隔离（不会因为终端 A 读了 `.env` 就把终端 B 也断网）；用 `agent-guard-proxy sessions` 查看所有活跃会话，用 `--session <ID>` 精准控制指定会话。
+- **按 `session_id` 多会话隔离**：Claude Code / Codex CLI / Cursor / Gemini CLI Hook 会自动携带 `session_id` / `conversation_id`，同一仓库里同时开多个终端或子 Agent 时彼此状态与审计日志严格隔离（不会因为终端 A 读了 `.env` 就把终端 B 也断网）；用 `agent-guard-proxy sessions` 查看所有活跃会话，用 `--session <ID>` 精准控制指定会话。
 
 > 如果需要运行项目测试（如 `cargo test`、`pnpm test`），请由你在独立终端跑 `agent-guard-proxy run-test -- <测试命令>`，既安全又能自动解锁保护分支推送。
 
@@ -344,7 +348,9 @@ rules:
 agent-guard-proxy draft [--workspace <DIR>] [--from-file <FILE>] [--llm-prompt] [--out <FILE>] [--append] ["<中文或英文规则>"]
 agent-guard-proxy init [--profile coding|db-readonly|ops-strict|minimal] [--out <FILE>] [--append]
 agent-guard-proxy setup-claude [--workspace <DIR>] [--write]
+agent-guard-proxy setup-codex [--workspace <DIR>] [--write]
 agent-guard-proxy setup-cursor [--workspace <DIR>] [--write]
+agent-guard-proxy setup-gemini [--workspace <DIR>] [--write]
 agent-guard-proxy doctor [--workspace <DIR>]
 agent-guard-proxy syntax
 

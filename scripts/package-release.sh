@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Packages a self-contained LeanAgentGuard release archive (~1.5 MB compressed) containing:
+# Packages a self-contained Agents.lean release archive (~1.5 MB compressed) containing:
 #   - bin/agent-guard-proxy  (1.8 MB Zero-Daemon Rust Guard Proxy, Multi-Agent Hooks, MCP & CLI)
 #   - bin/agent-guard-kernel (2.7 MB Pure-Init Lean 4 Formally Verified Policy Kernel)
 # plus docs, examples, and SHA-256 checksums for GitHub Releases distribution.

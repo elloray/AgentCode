@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LeanAgentGuard Formal Proof & Theorem Integrity Verifier
+# agents.lean Formal Proof & Theorem Integrity Verifier
 #
 # Checks three non-negotiable formal guarantees:
 # 1. `lake build` succeeds cleanly with 0 errors.
@@ -29,14 +29,25 @@ import AgentGuard
 #print axioms AgentGuard.Protocol.sinceFlag_implies_ok_witness
 #print axioms AgentGuard.Protocol.sinceBoundFlag_implies_ok_witness
 #print axioms AgentGuard.Protocol.forbidAfter_blocks_after_trigger
+#print axioms AgentGuard.Protocol.forbidAfter_bound_blocks_after_trigger
 #print axioms AgentGuard.Protocol.deny_rule_blocks
+#print axioms AgentGuard.Protocol.sumOf_negative_or_missing_blocks
+#print axioms AgentGuard.Protocol.sinceLatestTs_implies_fresh_ok_witness
+#print axioms AgentGuard.Protocol.ttl_expired_blocks
+#print axioms AgentGuard.Protocol.sinceBoundLatestTs_implies_fresh_ok_witness
 #print axioms AgentGuard.Protocol.replay_checkRuleFast_eq_check
 #print axioms AgentGuard.Protocol.checkFast_eq_allowed
 #print axioms AgentGuard.Protocol.explainFast_nil_iff
 #print axioms AgentGuard.Protocol.explainFast_replay_iff_allowed
 #print axioms AgentGuard.Protocol.checkFastWithPending_nil
 #print axioms AgentGuard.Protocol.reserve_consumeOnce_blocks_when_exhausted
+#print axioms AgentGuard.Protocol.reserve_consumeOnce_bound_blocks_when_exhausted
+#print axioms AgentGuard.Protocol.reserve_consumeOnce_ttl_blocks_when_exhausted
+#print axioms AgentGuard.Protocol.reserve_consumeOnce_bound_ttl_blocks_when_exhausted
 #print axioms AgentGuard.Protocol.reserve_limitTotal_blocks_when_saturated
+#print axioms AgentGuard.Protocol.reserve_sumOf_blocks_when_over_budget
+#print axioms AgentGuard.Protocol.reserve_distinctBy_blocks_when_saturated
+#print axioms AgentGuard.Protocol.reserve_consecutiveSame_blocks_when_saturated
 #print axioms AgentGuard.Protocol.explainFastWithPending_nil_iff
 
 -- Verify Microkernel composition & Layer-2/Layer-3 theorems on executed `composedStep`

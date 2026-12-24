@@ -76,7 +76,7 @@ fn virtual_guard_tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "guard_status",
-            "description": "Read-only LeanAgentGuard introspection tool: inspect your current Lean 4 protocol state summary, active prerequisites, pending checks, and tracked files without modifying state.",
+            "description": "Read-only Agents.lean introspection tool: inspect your current Lean 4 protocol state summary, active prerequisites, pending checks, and tracked files without modifying state.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -85,7 +85,7 @@ fn virtual_guard_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "guard_checklist",
-            "description": "Read-only LeanAgentGuard introspection tool: inspect a structured per-rule checklist of every active formal rule and its current Lean 4 FastState before planning risky actions.",
+            "description": "Read-only Agents.lean introspection tool: inspect a structured per-rule checklist of every active formal rule and its current Lean 4 FastState before planning risky actions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -264,9 +264,10 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
                                             cwd: None,
                                             agent_id: pctx.agent_id.as_deref(),
                                             wait_approval_secs: None,
+                                            now_ts: None,
                                         },
                                     ) {
-                                        eprintln!("[LeanAgentGuard MCP] protocol post-commit warning: {e}");
+                                        eprintln!("[Agents.lean MCP] protocol post-commit warning: {e}");
                                     }
                                 }
                             }
@@ -375,6 +376,7 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
                     cwd: None,
                     agent_id: pctx.agent_id.as_deref(),
                     wait_approval_secs: pctx.wait_approval_secs,
+                    now_ts: None,
                 },
             ) {
                 Ok(Some(dec)) => {
@@ -390,7 +392,7 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
                         );
                         if is_obs {
                             eprintln!(
-                                "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | tool={tool_name} | theorem=checkFast_eq_allowed] {reason}"
+                                "[Agents.lean OBSERVE MODE - WOULD BLOCK | tool={tool_name} | theorem=checkFast_eq_allowed] {reason}"
                             );
                         } else {
                             let deny_resp = build_mcp_deny_response(
@@ -421,7 +423,7 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
                     write_json_line(&client_stdout, &deny_resp)?;
                     continue;
                 }
-                Err(e) => eprintln!("[LeanAgentGuard OBSERVE MODE] protocol error: {e}"),
+                Err(e) => eprintln!("[Agents.lean OBSERVE MODE] protocol error: {e}"),
             }
         }
 
@@ -457,7 +459,7 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
                         .map(|v| v.message.as_str())
                         .unwrap_or("violation observed");
                     eprintln!(
-                        "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | tool={tool_name} | theorem={thm}] {vmsg}"
+                        "[Agents.lean OBSERVE MODE - WOULD BLOCK | tool={tool_name} | theorem={thm}] {vmsg}"
                     );
                 } else {
                     let deny_resp = format_deny_from_eval(&id, tool_name, &eval);
@@ -531,7 +533,7 @@ fn build_mcp_deny_response(
     repair_hint: &str,
 ) -> Value {
     let structured = json!({
-        "blockedBy": "LeanAgentGuard",
+        "blockedBy": "Agents.lean",
         "tool": tool_name,
         "violationCode": code,
         "provenTheorem": theorem,
@@ -540,7 +542,7 @@ fn build_mcp_deny_response(
         "repairHint": repair_hint,
     });
     let text = format!(
-        "[BLOCKED by LeanAgentGuard | theorem={theorem} | code={code}]\n\
+        "[BLOCKED by Agents.lean | theorem={theorem} | code={code}]\n\
          Reason: {message}\n\
          Repair Hint: {repair_hint}{}",
         needed_approval

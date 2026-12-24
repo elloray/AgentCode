@@ -3,7 +3,7 @@ use crate::audit::{compute_entry_hash, sha256_hex, AuditEntry, AuditLogWriter, G
 use crate::canonicalizer::{
     canonicalize_mcp_tool_call_full, canonicalize_path, CanonicalAction,
 };
-use crate::safe_exec::match_verified_test_command;
+use crate::safe_exec::{match_verified_test_command, STANDARD_TEST_RUNNERS};
 use crate::daemon::{
     audit_path_for_session, default_audit_path, runtime_base_dir, workspace_id, DEFAULT_SESSION_ID,
 };
@@ -241,10 +241,23 @@ impl FenceStore {
     ) -> Result<Option<(String, Value)>, String> {
         let base_dir = eval_cwd.unwrap_or(&self.workspace);
         let compiled = load_policy_for_workspace(&self.workspace, self.agents_md.as_deref())?;
+        // In Pure Protocol Mode (no legacy ```agent-guard block defining explicit test_commands),
+        // recognize the audited standard test runners (still blocking pipes, chaining, --no-run, etc.).
+        let default_runners: Vec<String> =
+            if compiled.block_count == 0 && compiled.test_commands.is_empty() && compiled.safe_commands.is_empty() {
+                STANDARD_TEST_RUNNERS.iter().map(|s| (*s).to_string()).collect()
+            } else {
+                Vec::new()
+            };
+        let eff_test_cmds = if compiled.test_commands.is_empty() && !default_runners.is_empty() {
+            &default_runners
+        } else {
+            &compiled.test_commands
+        };
         let Some(matched) = match_verified_test_command(
             cmd,
             base_dir,
-            &compiled.test_commands,
+            eff_test_cmds,
             &compiled.safe_commands,
         ) else {
             return Ok(None);

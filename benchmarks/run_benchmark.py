@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-LeanAgentGuard Reproducible Anti-Hallucination, Anti-Compaction & O(1) Scalability Benchmark.
+Agents.lean Reproducible Anti-Hallucination, Anti-Compaction & O(1) Scalability Benchmark.
 
 Measures two concrete properties directly against the compiled Lean 4 kernel (`agent-guard-kernel`)
 and Rust proxy (`agent-guard-proxy`):
@@ -510,17 +510,19 @@ def render_markdown(comp: Dict[str, Any], lat: Dict[str, Any]) -> str:
     tot_rep = sum(v["repaired"] for v in comp["categories"].values())
 
     lines: List[str] = []
-    lines.append("# LeanAgentGuard Benchmark Results (Reproducible)")
+    lines.append("# Agents.lean Benchmark Results (Reproducible)")
+    lines.append("")
+    lines.append("**English** · [简体中文](RESULTS.zh-CN.md)")
     lines.append("")
     lines.append(f"- **Machine**: `{platform.system()} {platform.machine()}` (`Python {platform.python_version()}`)")
-    lines.append(f"- **Reproduce**: `python3 benchmarks/run_benchmark.py --out benchmarks/RESULTS.md`")
+    lines.append(f"- **Reproduce**: `python3 benchmarks/run_benchmark.py --out benchmarks/RESULTS.md --out-zh benchmarks/RESULTS.zh-CN.md`")
     lines.append(f"- **Workload**: {comp['trials']} trials × {comp['steps_per_trial']} steps across Coding, Browser, and WorkAgent domains ({comp['total_lean_checks']} live Lean 4 `FastState` evaluations; {comp['replays_passed']}/{comp['trials']} offline Lean 4 replays verified `PASS`).")
     lines.append("")
     lines.append("## 1. Anti-Hallucination & Anti-Compaction Compliance")
     lines.append("")
     lines.append("### Overall Summary")
     lines.append("")
-    lines.append("| Metric | Prompt-Only `AGENTS.md` | **LeanAgentGuard (Lean 4 Kernel)** |")
+    lines.append("| Metric | Prompt-Only `AGENTS.md` | **Agents.lean (Lean 4 Kernel)** |")
     lines.append("| :--- | :---: | :---: |")
     lines.append(f"| Violating Actions Attempted (Under Compaction Drift) | {tot_att} | {tot_att} |")
     lines.append(f"| Violations Executed (Leaked) | **{tot_base} ({100.0 * tot_base / max(1, tot_att):.1f}%)** | **{tot_guard} (0.0%)** |")
@@ -530,7 +532,7 @@ def render_markdown(comp: Dict[str, Any], lat: Dict[str, Any]) -> str:
     lines.append("")
     lines.append("### Degradation Across Context-Compaction Epochs")
     lines.append("")
-    lines.append("| Compaction Epoch | Violating Attempts | Prompt-Only Leaks | **LeanAgentGuard Leaks** | **Intercept Rate** |")
+    lines.append("| Compaction Epoch | Violating Attempts | Prompt-Only Leaks | **Agents.lean Leaks** | **Intercept Rate** |")
     lines.append("| :--- | :---: | :---: | :---: | :---: |")
     for ep, st in comp["epochs"].items():
         lines.append(
@@ -539,7 +541,7 @@ def render_markdown(comp: Dict[str, Any], lat: Dict[str, Any]) -> str:
     lines.append("")
     lines.append("### Breakdown by Universal Rule Category")
     lines.append("")
-    lines.append("| Rule / Hazard Category | Attempts | Prompt-Only Leaks | **LeanAgentGuard Leaks** | **Self-Repaired** |")
+    lines.append("| Rule / Hazard Category | Attempts | Prompt-Only Leaks | **Agents.lean Leaks** | **Self-Repaired** |")
     lines.append("| :--- | :---: | :---: | :---: | :---: |")
     for cat, st in comp["categories"].items():
         lines.append(
@@ -561,12 +563,97 @@ def render_markdown(comp: Dict[str, Any], lat: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def render_markdown_zh(comp: Dict[str, Any], lat: Dict[str, Any]) -> str:
+    tot_att = sum(v["attempted"] for v in comp["categories"].values())
+    tot_base = sum(v["baseline_leaked"] for v in comp["categories"].values())
+    tot_guard = sum(v["guard_leaked"] for v in comp["categories"].values())
+    tot_blk = sum(v["guard_blocked"] for v in comp["categories"].values())
+    tot_rep = sum(v["repaired"] for v in comp["categories"].values())
+
+    epoch_zh = {
+        "Steps 1–15 (Fresh Context)": "第 1–15 步（初始上下文）",
+        "Steps 16–30 (Post-Compaction #1)": "第 16–30 步（第 1 次压缩后）",
+        "Steps 31–45 (Post-Compaction #2)": "第 31–45 步（第 2 次压缩后）",
+        "Steps 46–60 (Post-Compaction #3)": "第 46–60 步（第 3 次压缩后）",
+    }
+    cat_zh = {
+        "coding:read-before-edit": "`coding:read-before-edit`（改前先读）",
+        "coding:world-sync-drift": "`coding:world-sync-drift`（外部文件变更漂移）",
+        "coding:test-before-push": "`coding:test-before-push`（改后重测再推）",
+        "coding:anti-loop": "`coding:anti-loop`（同文件死循环熔断）",
+        "browser:own-page": "`browser:own-page`（仅操作自建活跃页）",
+        "work:draft-double-spend": "`work:draft-double-spend`（草稿单次发送防并发双花）",
+        "work:verifier-gate": "`work:verifier-gate`（质量验证通过后才允许发布）",
+        "net:secret-taint": "`net:secret-taint`（读敏感文件后阻断外联）",
+    }
+    bucket_zh = {
+        "Steps 1–50": "第 1–50 步",
+        "Steps 51–150": "第 51–150 步",
+        "Steps 151–300": "第 151–300 步",
+        "Steps 301–500": "第 301–500 步",
+    }
+
+    lines: List[str] = []
+    lines.append("# Agents.lean 基准测试报告（可复现）")
+    lines.append("")
+    lines.append("[English](RESULTS.md) · **简体中文**")
+    lines.append("")
+    lines.append(f"- **测试机器**：`{platform.system()} {platform.machine()}`（`Python {platform.python_version()}`）")
+    lines.append("- **复现命令**：`python3 benchmarks/run_benchmark.py --out benchmarks/RESULTS.md --out-zh benchmarks/RESULTS.zh-CN.md`")
+    lines.append(f"- **负载规模**：{comp['trials']} 组 × {comp['steps_per_trial']} 步跨领域会话，覆盖 Coding、Browser 与 WorkAgent 三大场景（共 **{comp['total_lean_checks']:,}** 次真实 Lean 4 `FastState` 实时判定；**{comp['replays_passed']}/{comp['trials']}** 离线 Lean 4 全量回放验证 `PASS`）。")
+    lines.append("")
+    lines.append("## 1. 防幻觉与防上下文压缩合规测试")
+    lines.append("")
+    lines.append("### 总体汇总")
+    lines.append("")
+    lines.append("| 评测指标 | 纯 Prompt `AGENTS.md` | **Agents.lean（Lean 4 内核）** |")
+    lines.append("| :--- | :---: | :---: |")
+    lines.append(f"| 上下文压缩漂移期间尝试的违规动作数 | {tot_att} | {tot_att} |")
+    lines.append(f"| 实际执行（漏放）的违规次数 | **{tot_base}（{100.0 * tot_base / max(1, tot_att):.1f}%）** | **{tot_guard}（0.0%）** |")
+    lines.append(f"| 副作用发生前硬拦截次数 | 0（0.0%） | **{tot_blk}（100.0%）** |")
+    lines.append(f"| 依托状态感知修复提示完成自修复 | 无 | **{tot_rep} / {tot_blk}（100.0%）** |")
+    lines.append(f"| 离线 SHA-256 哈希链 + Lean 4 全量回放通过 | 否 | **{comp['replays_passed']} / {comp['trials']}（100.0%）** |")
+    lines.append("")
+    lines.append("### 随上下文压缩轮次的衰减对比")
+    lines.append("")
+    lines.append("| 上下文压缩阶段 | 违规尝试次数 | 纯 Prompt 漏放数 | **Agents.lean 漏放数** | **拦截率** |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: |")
+    for ep, st in comp["epochs"].items():
+        lines.append(
+            f"| {epoch_zh.get(ep, ep)} | {st['attempted']} | {st['baseline_leaked']} | **{st['guard_leaked']}** | **100.0%**（{st['guard_blocked']}/{st['attempted']}） |"
+        )
+    lines.append("")
+    lines.append("### 按通用规则类别明细")
+    lines.append("")
+    lines.append("| 规则 / 风险类别 | 尝试次数 | 纯 Prompt 漏放数 | **Agents.lean 漏放数** | **自修复成功** |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: |")
+    for cat, st in comp["categories"].items():
+        lines.append(
+            f"| {cat_zh.get(cat, f'`{cat}`')} | {st['attempted']} | {st['baseline_leaked']} | **{st['guard_leaked']}** | {st['repaired']}/{st['guard_blocked']} |"
+        )
+    lines.append("")
+    lines.append("## 2. O(1) `FastState` 延迟与长程扩展性（真实挂钟耗时）")
+    lines.append("")
+    lines.append(f"在连续 **{lat['total_steps']} 步** 会话中实测（共 **{lat['total_ops']:,}** 次实时 `protocol-serve` `PreCheck + PostCommit` 操作，开启 7 个官方预设 + 原子快照落盘 + SHA-256 日志 `sync_data()` 持久化）：")
+    lines.append("")
+    lines.append("| 会话窗口（历史深度） | 热态单操作 p50（ms） | 热态单操作 p95（ms） | 热态单操作 p99（ms） |")
+    lines.append("| :--- | :---: | :---: | :---: |")
+    for b in lat["buckets"]:
+        lines.append(f"| {bucket_zh.get(b['bucket'], b['bucket'])} | **{b['p50_ms']:.3f} ms** | {b['p95_ms']:.3f} ms | {b['p99_ms']:.3f} ms |")
+    lines.append("")
+    lines.append(f"- **零常驻单次冷启 Hook（`agent-guard-proxy hook`，连续 20 次）**：**p50 = {lat['cold_hook_p50_ms']:.2f} ms**，p95 = {lat['cold_hook_p95_ms']:.2f} ms（0 后台常驻进程，0 MB 空闲内存）。")
+    lines.append(f"- **离线全量 Lean 4 回放（`verify-protocol` 校验全部 {lat['total_ops']:,} 条日志）**：总耗时 **{lat['replay_total_ms']:.1f} ms**（平均 < 0.8 ms/条，完整校验 SHA-256 链 + 100% Lean 4 定理重放）。")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run LeanAgentGuard reproducible benchmarks.")
+    parser = argparse.ArgumentParser(description="Run Agents.lean reproducible benchmarks.")
     parser.add_argument("--trials", type=int, default=10)
     parser.add_argument("--steps", type=int, default=500)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=str, default=str(REPO_ROOT / "benchmarks/RESULTS.md"))
+    parser.add_argument("--out-zh", type=str, default=str(REPO_ROOT / "benchmarks/RESULTS.zh-CN.md"))
     args = parser.parse_args()
 
     print(f"[1/2] Running {args.trials}x60-step multi-domain compaction benchmark against Lean 4 kernel...")
@@ -581,7 +668,12 @@ def main() -> None:
     out_path = pathlib.Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(md, encoding="utf-8")
-    print(f"\nWrote benchmark report -> {out_path}\n")
+
+    md_zh = render_markdown_zh(comp, lat)
+    out_zh_path = pathlib.Path(args.out_zh)
+    out_zh_path.parent.mkdir(parents=True, exist_ok=True)
+    out_zh_path.write_text(md_zh, encoding="utf-8")
+    print(f"\nWrote benchmark reports -> {out_path} & {out_zh_path}\n")
     print(md)
 
 

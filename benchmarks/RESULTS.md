@@ -1,4 +1,6 @@
-# LeanAgentGuard Benchmark Results (Reproducible)
+# Agents.lean Benchmark Results (Reproducible)
+
+**English** · [简体中文](RESULTS.zh-CN.md)
 
 - **Machine**: `Darwin arm64` (`Python 3.14.3`)
 - **Reproduce**: `python3 benchmarks/run_benchmark.py --out benchmarks/RESULTS.md`
@@ -8,7 +10,7 @@
 
 ### Overall Summary
 
-| Metric | Prompt-Only `AGENTS.md` | **LeanAgentGuard (Lean 4 Kernel)** |
+| Metric | Prompt-Only `AGENTS.md` | **Agents.lean (Lean 4 Kernel)** |
 | :--- | :---: | :---: |
 | Violating Actions Attempted (Under Compaction Drift) | 208 | 208 |
 | Violations Executed (Leaked) | **208 (100.0%)** | **0 (0.0%)** |
@@ -18,7 +20,7 @@
 
 ### Degradation Across Context-Compaction Epochs
 
-| Compaction Epoch | Violating Attempts | Prompt-Only Leaks | **LeanAgentGuard Leaks** | **Intercept Rate** |
+| Compaction Epoch | Violating Attempts | Prompt-Only Leaks | **Agents.lean Leaks** | **Intercept Rate** |
 | :--- | :---: | :---: | :---: | :---: |
 | Steps 1–15 (Fresh Context) | 13 | 13 | **0** | **100.0%** (13/13) |
 | Steps 16–30 (Post-Compaction #1) | 37 | 37 | **0** | **100.0%** (37/37) |
@@ -27,7 +29,7 @@
 
 ### Breakdown by Universal Rule Category
 
-| Rule / Hazard Category | Attempts | Prompt-Only Leaks | **LeanAgentGuard Leaks** | **Self-Repaired** |
+| Rule / Hazard Category | Attempts | Prompt-Only Leaks | **Agents.lean Leaks** | **Self-Repaired** |
 | :--- | :---: | :---: | :---: | :---: |
 | `coding:read-before-edit` | 5 | 5 | **0** | 5/5 |
 | `coding:world-sync-drift` | 39 | 39 | **0** | 39/39 |

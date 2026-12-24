@@ -514,7 +514,7 @@ pub fn canonicalize_mcp_tool_call_full(
         }
 
         // Filesystem Delete
-        "fs_delete" | "delete_file" | "remove_file" => {
+        "fs_delete" | "delete_file" | "remove_file" | "Delete" => {
             let Some(raw) = get_str(&["path", "file_path", "target"]) else {
                 return CanonicalAction::Unknown {
                     tool_name: tool_name.to_string(),
@@ -528,8 +528,10 @@ pub fn canonicalize_mcp_tool_call_full(
             }
         }
 
-        // Built-in Shell / Bash tools -> strictly routed through Safe-Exec fail-closed parser!
-        "Bash" | "Shell" | "Terminal" | "bash" | "run_command" => {
+        // Built-in Shell / Bash tools (Claude Code / Cursor / Gemini / OpenAI Codex CLI)
+        // -> strictly routed through Safe-Exec fail-closed parser!
+        "Bash" | "Shell" | "Terminal" | "bash" | "run_command" | "exec_command" | "shell"
+        | "shell_command" => {
             let Some(cmd) = get_str(&["command", "cmd", "CommandLine"]) else {
                 return CanonicalAction::Unknown {
                     tool_name: format!("{tool_name}:missing_command"),

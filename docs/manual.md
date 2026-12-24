@@ -1,4 +1,4 @@
-# LeanAgentGuard User Manual & Syntax Reference
+# agents.lean User Manual & Syntax Reference
 
 **English** · [简体中文](manual.zh-CN.md)
 
@@ -14,7 +14,7 @@ After building once via `./scripts/build.sh` (add `agent-guard-proxy` to your `P
 cd /path/to/your/project
 
 # Option A (Natural Language -> Auto-Verified Rules):
-# Describe your boundaries in plain English or Chinese; LeanAgentGuard drafts the rules
+# Describe your boundaries in plain English or Chinese; Agents.lean drafts the rules
 # AND runs automatic Stage-1 Rust + Stage-2 Lean 4 kernel self-check before writing!
 agent-guard-proxy draft \
   "Start in explore phase. Lock scope to src/auth. Do not modify migrations or billing. Max 10 modified files, max 4 consecutive edits to the same file. Never delete .sql files. Only allow hosts api.github.com." \
@@ -26,8 +26,12 @@ agent-guard-proxy draft --from-file docs/agent-rules.txt --out AGENTS.md
 # Option B (Preset Template): Auto-detect lockfiles / migrations / CI and generate AGENTS.md
 agent-guard-proxy init --profile coding
 
-# Step 2: Safely merge the PreToolUse hook into .claude/settings.json (preserves existing config)
-agent-guard-proxy setup-claude --write
+# Step 2: Safely wire your Agent CLI / IDE (preserves all existing config)
+agent-guard-proxy setup-claude --write    # Claude Code (.claude/settings.json)
+# Or:
+# agent-guard-proxy setup-codex --write   # OpenAI Codex CLI (.codex/hooks.json + .codex/config.toml; run /hooks to trust)
+# agent-guard-proxy setup-cursor --write  # Cursor (.cursor/hooks.json + .cursor/mcp.json)
+# agent-guard-proxy setup-gemini --write  # Gemini CLI (.gemini/settings.json)
 
 # Step 3: Run 5-point health check
 agent-guard-proxy doctor
@@ -270,7 +274,7 @@ rules:
 Built-in `Bash` calls are parsed fail-closed:
 - **Allowed (and routed into Lean 4 invariants)**: clean single-target reads (`cat`, `head`, `tail`, `ls`, `tree`, `stat`, `wc`, `file`, `sed -n '<range>p'`, safe `rg`/`grep` without `--no-ignore`/`--hidden`/`-u`/`--pre`/`-f`, safe `find` without `-exec`/`-delete`), workspace info (`pwd`, `whoami`, `uname`, `which`), single-file `rm <path>` (gated by approval), read-only `git status`/`diff`/`log`/`show`/`branch`/`rev-parse`/`ls-files`/`blame`/`describe`, explicit `git push <remote> <branch>`, single-URL `curl` (no file upload flags), and explicitly configured `safe_commands` prefixes (e.g. `cargo check`, `cargo test`, `pytest`).
 - **Hard-Denied (Fail-Closed)**: any chaining/redirection/expansion (`|`, `;`, `&`, `>`, `<`, `` ` ``, `$`, `\`), `git push --no-verify`, `git -c`, `curl -d @file` / `-F` / `-T` / `-o`, `sed -i`, `rg --no-ignore`/`--hidden`, `find -exec`/`-delete`, `rm -rf`, globs (`*`), and interpreters (`bash -c`, `python -c`, `node -e`, `sudo`).
-- **Zero-Daemon `flock` Sync & Per-`session_id` Isolation**: LeanAgentGuard runs with **0 background daemon processes** (0 MB idle RAM). Claude Code / Cursor hooks, MCP proxies, and operator CLI share an atomic POSIX `flock` state store (`~/.agent-guard/state/`) while isolating each `session_id` / `conversation_id` so parallel windows or subagents never contaminate each other's taint, phase, or blast-radius counters. Relative tool paths honor `payload["cwd"]`, and if a snapshot is ever interrupted or deleted, the store self-heals via verified SHA-256 + Lean 4 audit replay. Inspect active sessions with `agent-guard-proxy sessions` and target a specific one with `--session <ID>`.
+- **Zero-Daemon `flock` Sync & Per-`session_id` Isolation**: agents.lean runs with **0 background daemon processes** (0 MB idle RAM). Claude Code / Codex CLI / Cursor / Gemini CLI hooks, MCP proxies, and operator CLI share an atomic POSIX `flock` state store (`~/.agent-guard/state/`) while isolating each `session_id` / `conversation_id` so parallel windows or subagents never contaminate each other's taint, phase, or blast-radius counters. Relative tool paths honor `payload["cwd"]`, and if a snapshot is ever interrupted or deleted, the store self-heals via verified SHA-256 + Lean 4 audit replay. Inspect active sessions with `agent-guard-proxy sessions` and target a specific one with `--session <ID>`.
 
 ---
 

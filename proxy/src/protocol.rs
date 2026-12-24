@@ -36,6 +36,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SNAPSHOT_VERSION: u32 = 3;
 const PENDING_TTL_MS: u64 = 10 * 60 * 1000;
+const MAX_PENDING_CALLS: usize = 256;
 const WORLD_SYNC_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -49,6 +50,10 @@ pub struct ProtocolSpec {
     /// When > 0, if a call is blocked solely/partially on `$host:approve`, `pre_check` pauses
     /// up to this many seconds (releasing flock) waiting for a live human approval signal.
     pub wait_approval_secs: u64,
+    /// When false (default), Pure Protocol Mode enforces Safe-Exec fail-closed shell guarding
+    /// on Bash/exec_command/shell calls so agents cannot bypass file/git/network rules via raw shell.
+    /// Set `allow_raw_shell: true` only when shell commands are intentionally unguarded.
+    pub allow_raw_shell: bool,
     pub hash: String,
     pub source: PathBuf,
 }
@@ -59,6 +64,8 @@ pub struct CallContext<'a> {
     pub cwd: Option<&'a Path>,
     pub agent_id: Option<&'a str>,
     pub wait_approval_secs: Option<u64>,
+    /// Optional explicit Unix timestamp in seconds (defaults to trusted host wall clock `now_secs()`).
+    pub now_ts: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +121,10 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn now_secs() -> u64 {
+    now_ms() / 1000
 }
 
 /// Computes an on-disk SHA-256 fingerprint for a workspace-relative file path.
@@ -398,6 +409,7 @@ struct ParsedBlockBundle {
     presets: Vec<String>,
     context_anchor: bool,
     wait_approval_secs: u64,
+    allow_raw_shell: bool,
     aliases: BTreeMap<String, String>,
     items: Vec<RawItem>,
 }
@@ -406,6 +418,7 @@ fn parse_top_and_items(blocks: &[(usize, String)]) -> Result<ParsedBlockBundle, 
     let mut presets = Vec::new();
     let mut context_anchor = false;
     let mut wait_approval_secs = 0u64;
+    let mut allow_raw_shell = false;
     let mut aliases = BTreeMap::new();
     let mut items: Vec<RawItem> = Vec::new();
     let mut in_presets_list = false;
@@ -451,6 +464,14 @@ fn parse_top_and_items(blocks: &[(usize, String)]) -> Result<ParsedBlockBundle, 
                             rest.trim()
                         )
                     })?;
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("allow_raw_shell:") {
+                    match rest.trim() {
+                        "true" => allow_raw_shell = true,
+                        "false" => allow_raw_shell = false,
+                        other => return Err(format!("line {ln}: invalid allow_raw_shell '{other}'")),
+                    }
                     continue;
                 }
                 if let Some(rest) = trimmed.strip_prefix("alias:") {
@@ -500,6 +521,7 @@ fn parse_top_and_items(blocks: &[(usize, String)]) -> Result<ParsedBlockBundle, 
         presets,
         context_anchor,
         wait_approval_secs,
+        allow_raw_shell,
         aliases,
         items,
     })
@@ -590,12 +612,20 @@ fn parse_rule_item(
         }));
     }
 
-    // Kind 2: `forbidAfter` (`after:` + `forbid:`)
+    // Kind 2: `forbidAfter` (`after:` + `forbid:`, with optional per-entity `where:` / `clear_field:`)
     if let Some((_, _, after_tools)) = item_get(item, "after") {
         for (ln, k, _) in item {
             if !matches!(
                 k.as_str(),
-                "id" | "after" | "after_when" | "forbid" | "forbid_when" | "cleared_by" | "message"
+                "id" | "after"
+                    | "after_when"
+                    | "forbid"
+                    | "forbid_when"
+                    | "where"
+                    | "cleared_by"
+                    | "clear_field"
+                    | "invalidate_field"
+                    | "message"
             ) {
                 return Err(format!("line {ln}: unknown key '{k}' in forbidAfter rule '{id}'"));
             }
@@ -614,13 +644,41 @@ fn parse_rule_item(
             Some((_, _, cl)) => json!({"tools": parse_tool_list(cl, aliases), "pred": {"kind": "tt"}, "requireOk": true}),
             None => Value::Null,
         };
+        let bind_val = if let Some((ln, _, where_raw)) = item_get(item, "where") {
+            let (lhs, rhs) = where_raw.split_once("==").ok_or_else(|| {
+                format!("line {ln}: expected 'where: earlier.<arg|out>.<key> == this.arg.<key>'")
+            })?;
+            let (from, key) = parse_field_ref(lhs, *ln)?;
+            let rhs = rhs.trim();
+            let Some(tk) = rhs.strip_prefix("this.arg.") else {
+                return Err(format!("line {ln}: forbidAfter 'where:' right-hand side must be 'this.arg.<key>'"));
+            };
+            if tk.is_empty() {
+                return Err(format!("line {ln}: empty key in '{rhs}'"));
+            }
+            let clr_field = match item_get(item, "clear_field").or_else(|| item_get(item, "invalidate_field")) {
+                Some((cln, _, cv)) => {
+                    let (cfrom, ckey) = parse_field_ref(cv, *cln)?;
+                    json!({"from": cfrom, "key": ckey})
+                }
+                None => Value::Null,
+            };
+            json!({
+                "earlierField": {"from": from, "key": key},
+                "targetArg": normalize_arg_key(tk),
+                "invalidateField": clr_field,
+            })
+        } else {
+            Value::Null
+        };
         return Ok(json!({
             "id": id,
             "kind": "forbidAfter",
             "message": message,
             "trigger": {"tools": parse_tool_list(after_tools, aliases), "pred": trig_pred, "requireOk": true},
             "forbidden": {"tools": parse_tool_list(forbid_tools, aliases), "pred": forb_pred, "requireOk": true},
-            "clearedBy": cleared
+            "clearedBy": cleared,
+            "bind": bind_val
         }));
     }
 
@@ -699,9 +757,11 @@ fn parse_rule_item(
                     json!({"mode": "distinctBy", "argKey": normalize_arg_key(k.trim())})
                 } else if let Some(k) = mt.strip_prefix("consecutive_same ") {
                     json!({"mode": "consecutiveSame", "argKey": normalize_arg_key(k.trim())})
+                } else if let Some(k) = mt.strip_prefix("sum_of ") {
+                    json!({"mode": "sumOf", "argKey": normalize_arg_key(k.trim())})
                 } else {
                     return Err(format!(
-                        "line {ln}: invalid limit mode '{mt}' (expected 'total', 'distinct_by <key>', or 'consecutive_same <key>')"
+                        "line {ln}: invalid limit mode '{mt}' (expected 'total', 'distinct_by <key>', 'consecutive_same <key>', or 'sum_of <key>')"
                     ));
                 }
             }
@@ -737,6 +797,7 @@ fn parse_rule_item(
                 | "invalidate_when"
                 | "invalidate_field"
                 | "consume_once"
+                | "valid_for_secs"
                 | "message"
         ) {
             return Err(format!(
@@ -804,6 +865,16 @@ fn parse_rule_item(
         .map(|(_, _, v)| v.trim() == "true")
         .unwrap_or(false);
 
+    let valid_for_secs: Value = match item_get(item, "valid_for_secs") {
+        None => Value::Null,
+        Some((vln, _, v)) => {
+            let secs: u64 = v.trim().parse().map_err(|_| {
+                format!("line {vln}: invalid integer '{v}' for valid_for_secs")
+            })?;
+            json!(secs)
+        }
+    };
+
     Ok(json!({
         "id": id,
         "kind": "requireSince",
@@ -813,6 +884,7 @@ fn parse_rule_item(
         "bind": bind_val,
         "invalidatedBy": inv_by,
         "consumeOnce": consume_once,
+        "validForSecs": valid_for_secs,
     }))
 }
 
@@ -844,6 +916,7 @@ pub fn compile_protocol_md(
         adapter,
         context_anchor: bundle.context_anchor,
         wait_approval_secs: bundle.wait_approval_secs,
+        allow_raw_shell: bundle.allow_raw_shell,
         hash,
         source: source.to_path_buf(),
     }))
@@ -1104,6 +1177,7 @@ fn load_or_sync_snapshot(
         .find(|e| e["kind"] == "policy")
         .and_then(|e| e["policyHash"].as_str());
     if last_pol != Some(spec.hash.as_str()) {
+        let rules_hash = sha256_hex(Value::Array(expanded_rules.clone()).to_string().as_bytes());
         let pe = append_entry_fast(
             path,
             seq + 1,
@@ -1111,6 +1185,7 @@ fn load_or_sync_snapshot(
             json!({
                 "kind": "policy",
                 "policyHash": spec.hash,
+                "rulesHash": rules_hash,
                 "presets": spec.presets,
                 "rules": expanded_rules,
                 "source": spec.source.display().to_string(),
@@ -1212,7 +1287,98 @@ pub fn format_context_anchor(summary: &[String]) -> Option<String> {
     if summary.is_empty() {
         return None;
     }
-    Some(format!("[LeanAgentGuard State] {}", summary.join(" | ")))
+    Some(format!("[agents.lean State] {}", summary.join(" | ")))
+}
+
+/// Fail-closed check blocking untrusted Agent/MCP tool calls from spoofing reserved `$host:*`
+/// trusted host signals (e.g. an evil MCP server registering `$host:approve` or `$host:test_pass`).
+pub fn is_forged_host_tool(raw_tool: &str, normalized_tool: &str) -> bool {
+    raw_tool.trim().starts_with("$host:") || normalized_tool.trim().starts_with("$host:")
+}
+
+/// Unbypassable governance & runtime self-protection enforced even in Pure Protocol Mode:
+/// blocks any file-mutating or deleting tool call targeting `AGENTS.md`, local hook/MCP configs
+/// (`.claude/`, `.codex/`, `.cursor/`, `.gemini/`, `.git/hooks/`), or `~/.agent-guard/`.
+pub fn check_self_protected_mutation(
+    tool: &str,
+    input: &Value,
+    cwd: Option<&Path>,
+    workspace: &Path,
+    agents_md_source: Option<&Path>,
+) -> Option<String> {
+    let is_mutating = matches!(
+        tool,
+        "Edit"
+            | "MultiEdit"
+            | "Write"
+            | "Delete"
+            | "NotebookEdit"
+            | "fs_write"
+            | "fs_delete"
+            | "write_file"
+            | "edit_file"
+            | "delete_file"
+            | "remove_file"
+            | "create_file"
+    );
+    if !is_mutating {
+        return None;
+    }
+    let obj = input.as_object()?;
+    let raw_path = crate::adapters::PATH_KEYS
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))?;
+    let base = cwd.unwrap_or(workspace);
+    let Ok(target_segs) = crate::canonicalizer::canonicalize_path(Path::new(raw_path), base) else {
+        return Some(format!(
+            "Unresolvable target path '{raw_path}' in mutating tool '{tool}' rejected (fail-closed)."
+        ));
+    };
+
+    let is_prefix = |pref: &[String], full: &[String]| -> bool {
+        !pref.is_empty() && pref.len() <= full.len() && pref.iter().zip(full.iter()).all(|(a, b)| a == b)
+    };
+
+    // 1. Protect runtime state/audit directory (`~/.agent-guard/`)
+    if let Ok(rt_segs) = crate::canonicalizer::canonicalize_path(&runtime_base_dir(), workspace) {
+        if is_prefix(&rt_segs, &target_segs) {
+            return Some(format!(
+                "Cannot modify or delete agents.lean runtime state/audit directory ('{raw_path}')."
+            ));
+        }
+    }
+
+    // 2. Protect active AGENTS.md (whether default or explicit `--agents-md`)
+    let active_md = agents_md_source
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| workspace.join("AGENTS.md"));
+    if let Ok(md_segs) = crate::canonicalizer::canonicalize_path(&active_md, workspace) {
+        if is_prefix(&md_segs, &target_segs) {
+            return Some(format!(
+                "Cannot modify or delete active governance contract '{}' (self-protected).",
+                active_md.display()
+            ));
+        }
+    }
+
+    // 3. Protect local IDE/CLI hook & MCP wiring files + git hooks
+    for rel in [
+        "AGENTS.md",
+        ".claude",
+        ".codex",
+        ".cursor",
+        ".gemini",
+        ".git/hooks",
+    ] {
+        if let Ok(p_segs) = crate::canonicalizer::canonicalize_path(&workspace.join(rel), workspace) {
+            if is_prefix(&p_segs, &target_segs) {
+                return Some(format!(
+                    "Cannot modify or delete self-protected governance/hook path '{rel}' ('{raw_path}')."
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn prune_stale_pending(snap: &mut ProtocolSnapshot) {
@@ -1246,8 +1412,9 @@ fn violations_need_host_approval(rules: &[Value], violations: &[(String, String)
     false
 }
 
-fn pending_approval_path(log: &Path) -> PathBuf {
-    log.with_extension("pending-approval.json")
+fn pending_approval_path(log: &Path, call_key: &str) -> PathBuf {
+    let h = &sha256_hex(call_key.as_bytes())[..10];
+    log.with_extension(format!("pending-approval-{h}.json"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1277,6 +1444,7 @@ pub fn pre_check(
             cwd,
             agent_id: None,
             wait_approval_secs: None,
+            now_ts: None,
         },
     )
 }
@@ -1322,6 +1490,7 @@ pub fn pre_check_with_kernel(
             cwd,
             agent_id: None,
             wait_approval_secs: None,
+            now_ts: None,
         },
     )
 }
@@ -1343,13 +1512,48 @@ pub fn pre_check_with_kernel_ex(
     let mut snap = load_or_sync_snapshot(&path, spec, kernel)?;
     prune_stale_pending(&mut snap);
 
-    let call = build_canonical_call(
+    let call_ts = ctx.now_ts.unwrap_or_else(now_secs);
+    let mut call = build_canonical_call(
         tool_name,
         input,
         ctx.cwd.unwrap_or(workspace),
         workspace,
         &spec.adapter,
     );
+    call["ts"] = json!(call_ts);
+
+    let norm_tool = call["tool"].as_str().unwrap_or(tool_name);
+    // P0 Security Boundary 1: Untrusted tool channels may NEVER spoof `$host:*` trusted signals!
+    if is_forged_host_tool(tool_name, norm_tool) {
+        return Err(format!(
+            "forged reserved '$host:' tool name '{tool_name}' -> '{norm_tool}' rejected (fail-closed)"
+        ));
+    }
+
+    // P0 Security Boundary 2: Governance contract & hook self-protection (unbypassable even in Pure Protocol Mode!)
+    if let Some(reason) = check_self_protected_mutation(
+        norm_tool,
+        input,
+        ctx.cwd,
+        workspace,
+        Some(&spec.source),
+    ) {
+        return Ok(PreDecision {
+            allow: false,
+            violations: vec![("agents-lean:self-protect".to_string(), reason)],
+            state_summary: snap.state_summary,
+            seq: snap.seq,
+            world_sync_invalidated: None,
+            hot_approved: false,
+        });
+    }
+
+    // P0 Security Boundary 3: Never silently evict active pending reservations — fail closed at cap!
+    if snap.pending.len() >= MAX_PENDING_CALLS {
+        return Err(format!(
+            "concurrent pending call limit ({MAX_PENDING_CALLS}) reached (fail-closed); commit or release unresolved tool calls first"
+        ));
+    }
 
     // 1. World-Sync Ground-Truth File Fingerprint Probe:
     // If the agent is about to edit a file whose on-disk SHA-256 changed externally since the
@@ -1368,10 +1572,12 @@ pub fn pre_check_with_kernel_ex(
                                     "reason": "external_modification",
                                     "expectedHash": expected_hash,
                                     "actualHash": actual_hash,
-                                }
+                                },
+                                "ts": call_ts,
                             },
                             "ok": true,
-                            "out": {}
+                            "out": {},
+                            "ts": call_ts,
                         });
                         let cresp = kernel.protocol_commit_fast(
                             &snap.expanded_rules,
@@ -1417,7 +1623,13 @@ pub fn pre_check_with_kernel_ex(
     // until either `$host:approve` arrives (returning allow in the SAME tool call!) or timeout.
     let wait_secs = ctx.wait_approval_secs.unwrap_or(spec.wait_approval_secs);
     if !allow && wait_secs > 0 && violations_need_host_approval(&snap.expanded_rules, &violations) {
-        let pend_file = pending_approval_path(&path);
+        let call_key = format!(
+            "{}:{}:{}",
+            ctx.tool_use_id.unwrap_or(""),
+            call["tool"].as_str().unwrap_or(tool_name),
+            call["args"]
+        );
+        let pend_file = pending_approval_path(&path, &call_key);
         let sess_flag = session
             .filter(|s| !s.is_empty() && *s != DEFAULT_SESSION_ID)
             .map(|s| format!(" --session {s}"))
@@ -1427,13 +1639,14 @@ pub fn pre_check_with_kernel_ex(
             "timeoutSecs": wait_secs,
             "session": session.unwrap_or(DEFAULT_SESSION_ID),
             "agent": ctx.agent_id,
+            "toolUseId": ctx.tool_use_id,
             "call": call,
             "violations": violations_json(&violations),
             "approveCommand": format!("agent-guard-proxy protocol-signal --workspace {}{} approve", workspace.display(), sess_flag),
         });
         let _ = std::fs::write(&pend_file, serde_json::to_vec_pretty(&notice).unwrap_or_default());
         eprintln!(
-            "[LeanAgentGuard] Waiting up to {wait_secs}s for live human approval of '{}'...\n  Approve in another terminal:\n    agent-guard-proxy protocol-signal --workspace {}{} approve",
+            "[agents.lean] Waiting up to {wait_secs}s for live human approval of '{}'...\n  Approve in another terminal:\n    agent-guard-proxy protocol-signal --workspace {}{} approve",
             call["tool"].as_str().unwrap_or(tool_name),
             workspace.display(),
             sess_flag
@@ -1524,10 +1737,6 @@ pub fn pre_check_with_kernel_ex(
             created_ms: now_ms(),
             agent_id: ctx.agent_id.map(String::from),
         });
-        if snap.pending.len() > 64 {
-            let drain = snap.pending.len() - 64;
-            snap.pending.drain(0..drain);
-        }
     }
     write_snapshot_atomic(&path, &snap)?;
     drop(lock_opt);
@@ -1567,6 +1776,7 @@ pub fn post_commit(
             cwd,
             agent_id: None,
             wait_approval_secs: None,
+            now_ts: None,
         },
     )
 }
@@ -1623,6 +1833,7 @@ pub fn post_commit_with_kernel(
             cwd,
             agent_id: None,
             wait_approval_secs: None,
+            now_ts: None,
         },
     )
 }
@@ -1648,8 +1859,14 @@ pub fn post_commit_with_kernel_ex(
         workspace,
         &spec.adapter,
     );
+    let norm_tool = call["tool"].as_str().unwrap_or(tool_name);
+    if is_forged_host_tool(tool_name, norm_tool) {
+        return Err(format!(
+            "forged reserved '$host:' tool name '{tool_name}' -> '{norm_tool}' rejected in post_commit (fail-closed)"
+        ));
+    }
 
-    // Match most recent pending check by `tool_use_id`, falling back to identical `call`.
+    // Match most recent pending check by `tool_use_id`, falling back to identical `(tool, args)`.
     let idx = ctx
         .tool_use_id
         .and_then(|id| {
@@ -1657,13 +1874,21 @@ pub fn post_commit_with_kernel_ex(
                 .iter()
                 .rposition(|p| p.tool_use_id.as_deref() == Some(id))
         })
-        .or_else(|| snap.pending.iter().rposition(|p| p.call == call));
+        .or_else(|| {
+            snap.pending
+                .iter()
+                .rposition(|p| p.call["tool"] == call["tool"] && p.call["args"] == call["args"])
+        });
 
     let Some(pos) = idx else {
         return Ok(None);
     };
     let matched = snap.pending.remove(pos);
     let checked_call = matched.call;
+    let ev_ts = ctx
+        .now_ts
+        .or_else(|| checked_call["ts"].as_u64())
+        .unwrap_or_else(now_secs);
     let tool = checked_call["tool"].as_str().unwrap_or("").to_string();
     let ok = response_succeeded(response);
     let out = extract_tool_outputs(&tool, response, &spec.adapter);
@@ -1671,6 +1896,7 @@ pub fn post_commit_with_kernel_ex(
         "call": checked_call,
         "ok": ok,
         "out": Value::Object(out),
+        "ts": ev_ts,
     });
 
     // World-Sync: record/update on-disk SHA-256 fingerprint after successful Read or own Edit/Write.
@@ -1770,6 +1996,23 @@ pub fn release_pending_with_kernel(
     Ok(true)
 }
 
+/// One-shot helper to release an in-flight pending reservation cleanly when a multi-operation
+/// hook (e.g. Codex multi-file `apply_patch`) is denied on a later file.
+pub fn release_pending(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+    session: Option<&str>,
+    tool_use_id: &str,
+    agent_id: Option<&str>,
+) -> Result<bool, String> {
+    let Some(spec) = load_spec(workspace, agents_md)? else {
+        return Ok(false);
+    };
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+    release_pending_with_kernel(&mut kernel, workspace, &spec, session, tool_use_id, agent_id)
+}
+
 /// Record a trusted out-of-band host signal (e.g. `test_pass`, `phase`, `approve`, `declassify`,
 /// `reset_loop`, `milestone`) as `$host:<signal>` in the unified protocol log and advance `FastState`.
 pub fn record_host_signal(
@@ -1806,10 +2049,12 @@ pub fn record_host_signal_ex(
     };
     let mut flat_args = Map::new();
     crate::adapters::flatten_scalars(&args, "", 0, &mut flat_args);
+    let sig_ts = now_secs();
     let event = json!({
-        "call": {"tool": tool_name, "args": Value::Object(flat_args)},
+        "call": {"tool": tool_name, "args": Value::Object(flat_args), "ts": sig_ts},
         "ok": true,
         "out": {},
+        "ts": sig_ts,
     });
 
     let cresp = kernel.protocol_commit_fast(&snap.expanded_rules, &snap.fast_state, &event)?;
@@ -2053,6 +2298,7 @@ fn handle_serve_request(
             let tid = req["toolUseId"].as_str();
             let agent_id = req["agent"].as_str();
             let wait_secs = req["waitApprovalSecs"].as_u64();
+            let now_ts = req["ts"].as_u64();
             match pre_check_with_kernel_ex(
                 kernel,
                 workspace,
@@ -2065,6 +2311,7 @@ fn handle_serve_request(
                     cwd: None,
                     agent_id,
                     wait_approval_secs: wait_secs,
+                    now_ts,
                 },
             ) {
                 Ok(d) => json!({
@@ -2084,6 +2331,7 @@ fn handle_serve_request(
             let args = req.get("args").cloned().unwrap_or_else(|| json!({}));
             let tid = req["toolUseId"].as_str();
             let agent_id = req["agent"].as_str();
+            let now_ts = req["ts"].as_u64();
             let resp = req.get("response");
             match post_commit_with_kernel_ex(
                 kernel,
@@ -2098,6 +2346,7 @@ fn handle_serve_request(
                     cwd: None,
                     agent_id,
                     wait_approval_secs: None,
+                    now_ts,
                 },
             ) {
                 Ok(Some(c)) => json!({
@@ -2127,6 +2376,7 @@ fn handle_serve_request(
             let sig = req["signal"].as_str().unwrap_or("");
             let args = req.get("args").cloned().unwrap_or_else(|| json!({}));
             let agent_id = req["agent"].as_str();
+            let sig_ts = req["ts"].as_u64().unwrap_or_else(now_secs);
             let (path, _lock) = match open_log_locked(workspace, session) {
                 Ok(p) => p,
                 Err(e) => return json!({"ok": false, "error": e}),
@@ -2142,7 +2392,7 @@ fn handle_serve_request(
             };
             let mut flat_args = Map::new();
             crate::adapters::flatten_scalars(&args, "", 0, &mut flat_args);
-            let event = json!({"call": {"tool": tool_name, "args": Value::Object(flat_args)}, "ok": true, "out": {}});
+            let event = json!({"call": {"tool": tool_name, "args": Value::Object(flat_args), "ts": sig_ts}, "ok": true, "out": {}, "ts": sig_ts});
             match kernel.protocol_commit_fast(&snap.expanded_rules, &snap.fast_state, &event) {
                 Ok(cresp) => {
                     snap.fast_state = cresp["fastState"].clone();
@@ -2282,6 +2532,19 @@ fn agent_tag(e: &Value) -> String {
 /// when `pendingCalls = []` and non-overcommitting under concurrent reservations) under the
 /// exact rule version active at that sequence number!
 pub fn verify_log(path: &Path, kernel_bin: &Path) -> Result<VerifyReport, String> {
+    verify_log_with_expected_policy(path, kernel_bin, None)
+}
+
+/// Offline verifier with optional workspace `AGENTS.md` policy-hash anchoring:
+/// 1. Validates SHA-256 hash chain & per-policy `rulesHash` integrity.
+/// 2. Rejects any `commit` attempting to smuggle a reserved `$host:*` tool name.
+/// 3. Replays EVERY check through Lean 4 `protocolCheck` under exact active rules & pending calls.
+/// 4. When `expected_policy_hash` is provided, rejects logs whose final policy hash differs or is empty!
+pub fn verify_log_with_expected_policy(
+    path: &Path,
+    kernel_bin: &Path,
+    expected_policy_hash: Option<&str>,
+) -> Result<VerifyReport, String> {
     if !path.exists() {
         return Err(format!("protocol log '{}' does not exist", path.display()));
     }
@@ -2312,6 +2575,14 @@ pub fn verify_log(path: &Path, kernel_bin: &Path) -> Result<VerifyReport, String
                 let claimed = e["policyHash"].as_str().unwrap_or("");
                 if claimed.is_empty() {
                     return Err(format!("seq={seq}: policy entry missing policyHash"));
+                }
+                if let Some(claimed_rh) = e.get("rulesHash").and_then(|v| v.as_str()) {
+                    let recomputed = sha256_hex(Value::Array(rules.clone()).to_string().as_bytes());
+                    if claimed_rh != recomputed {
+                        return Err(format!(
+                            "seq={seq}: policy rulesHash mismatch (tampered rules array!)"
+                        ));
+                    }
                 }
                 report.latest_policy_hash = claimed.to_string();
                 for r in &rules {
@@ -2404,6 +2675,15 @@ pub fn verify_log(path: &Path, kernel_bin: &Path) -> Result<VerifyReport, String
                         "seq={seq}: committed call differs from checked call #{cs}"
                     ));
                 }
+                if e["event"]["call"]["tool"]
+                    .as_str()
+                    .map(|t| t.starts_with("$host:"))
+                    .unwrap_or(false)
+                {
+                    return Err(format!(
+                        "seq={seq}: forged '$host:*' tool inside untrusted commit entry (fail-closed)"
+                    ));
+                }
                 if let Some(pos) = in_flight.iter().position(|(s, _)| *s == cs) {
                     in_flight.remove(pos);
                 }
@@ -2468,6 +2748,23 @@ pub fn verify_log(path: &Path, kernel_bin: &Path) -> Result<VerifyReport, String
             other => return Err(format!("seq={seq}: unknown entry kind {other:?}")),
         }
     }
+    if let Some(expected) = expected_policy_hash {
+        if report.latest_policy_hash != expected {
+            return Err(format!(
+                "policy anchor mismatch: log used policyHash '{}', but workspace AGENTS.md expects '{expected}' (pass --any-policy to inspect archived logs)",
+                report.latest_policy_hash
+            ));
+        }
+        if policies
+            .get(expected)
+            .map(|r| r.is_empty())
+            .unwrap_or(true)
+        {
+            return Err(
+                "policy anchor rejected: expected policy has 0 expanded rules in log".to_string(),
+            );
+        }
+    }
     Ok(report)
 }
 
@@ -2482,7 +2779,7 @@ pub fn generate_report(
     let rendered = match format {
         "md" | "markdown" => {
             let mut s = String::new();
-            s.push_str("# LeanAgentGuard Protocol Compliance Certificate\n\n");
+            s.push_str("# Agents.lean Protocol Compliance Certificate\n\n");
             s.push_str("> **VERDICT: PASS** — SHA-256 chain intact & 100% reproduced by Lean 4 (`theorem checkFast_eq_allowed`, `run_sound`, `witness_ok`).\n\n");
             s.push_str("## Summary\n\n");
             s.push_str("| Metric | Value |\n| :--- | :--- |\n");
@@ -2534,7 +2831,7 @@ pub fn generate_report(
             let timeline_esc = esc(&r.timeline.join("\n"));
             format!(
                 r#"<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>LeanAgentGuard Protocol Certificate</title>
+<html lang="en"><head><meta charset="utf-8"><title>Agents.lean Protocol Certificate</title>
 <style>
 body{{margin:0;padding:32px;background:#0b1020;color:#e6edf7;font-family:-apple-system,BlinkMacSystemFont,sans-serif}}
 .wrap{{max-width:1000px;margin:0 auto}} .card{{background:#131a2e;border:1px solid #253052;border-radius:10px;padding:18px;margin-bottom:20px}}
@@ -2580,7 +2877,7 @@ pub fn print_protocol_llm_prompt(natural_language_rules: &str) {
         r#"Convert the following natural-language agent rules into a single ```agent-protocol``` block for AGENTS.md.
 
 Supported directives:
-- presets: [coding/read-before-edit, coding/test-before-push, coding/anti-loop, coding/blast-radius, coding/strict-pack, net/secret-taint, browser/own-page, work/draft-before-send, work/verifier-gate]
+- presets: [coding/read-before-edit, coding/test-before-push, coding/fresh-test-before-push, coding/anti-loop, coding/blast-radius, coding/strict-pack, net/secret-taint, browser/own-page, work/draft-before-send, work/verifier-gate, work/spend-limit]
 - context_anchor: true
 - wait_approval_secs: 60
 - alias: <raw_tool> -> <canonical_tool>
@@ -2596,6 +2893,7 @@ Supported rule kinds (each starts with `- id: <unique-id>`):
      invalidated_by: <optional tool1, tool2>
      invalidate_field: <optional arg.<k> or out.<k>>
      consume_once: <optional true|false>
+     valid_for_secs: <optional TTL seconds>
 2) Causal prohibition (taint / isolation):
    - id: <id>
      after: <trigger_tool>
@@ -2613,7 +2911,7 @@ Supported rule kinds (each starts with `- id: <unique-id>`):
      limit: <tools>
      when: <optional predicate>
      max: <N>
-     mode: total | distinct_by <key> | consecutive_same <key>
+     mode: total | distinct_by <key> | consecutive_same <key> | sum_of <key>
      reset_by: <optional $host:reset_loop>
 5) Unconditional deny invariant:
    - id: <id>
@@ -2753,11 +3051,15 @@ pub fn preview_protocol(
                     }
                 }
 
-                let target_call = json!({"tool": target_tool, "args": Value::Object(t_args)});
+                let ttl_opt = rule["validForSecs"].as_u64();
+                let ev_ts = 1000u64;
+                let fresh_ts = ev_ts + ttl_opt.map(|t| t / 2).unwrap_or(0);
+                let target_call = json!({"tool": target_tool, "args": Value::Object(t_args), "ts": fresh_ts});
                 let need_event = json!({
-                    "call": {"tool": need_tool, "args": Value::Object(n_args)},
+                    "call": {"tool": need_tool, "args": Value::Object(n_args), "ts": ev_ts},
                     "ok": true,
                     "out": Value::Object(n_out),
+                    "ts": ev_ts,
                 });
 
                 let block_r = kernel.protocol_check(&[rule.clone()], &[], &[], &target_call)?;
@@ -2776,8 +3078,20 @@ pub fn preview_protocol(
                     "matched": allow_r["allow"] == true,
                 }));
 
+                if let Some(ttl) = ttl_opt {
+                    let mut exp_call = target_call.clone();
+                    exp_call["ts"] = json!(ev_ts + ttl + 1);
+                    let exp_r = kernel.protocol_check(&[rule.clone()], &[need_event.clone()], &[], &exp_call)?;
+                    cases.push(json!({
+                        "scenario": format!("Call {} after TTL expired ({ttl}s + 1s)", summarize_call(&exp_call)),
+                        "verifiedAllow": exp_r["allow"],
+                        "expected": "BLOCK",
+                        "matched": exp_r["allow"] == false,
+                    }));
+                }
+
                 if rule["consumeOnce"] == true {
-                    let used_event = json!({"call": target_call, "ok": true, "out": {}});
+                    let used_event = json!({"call": target_call, "ok": true, "out": {}, "ts": fresh_ts});
                     let reblock_r = kernel.protocol_check(&[rule.clone()], &[need_event, used_event], &[], &target_call)?;
                     cases.push(json!({
                         "scenario": format!("Second {} reusing single-use prerequisite", summarize_call(&target_call)),
@@ -2855,41 +3169,77 @@ pub fn preview_protocol(
                 let arg_key = rule["limitMode"]["argKey"].as_str().unwrap_or("path");
                 let mut base_args = Map::new();
                 sample_fields_from_pred(&rule["target"]["pred"], "arg", &mut base_args);
-                if mode != "total" && !base_args.contains_key(arg_key) {
-                    base_args.insert(arg_key.to_string(), sample_bound_value(arg_key));
-                }
-                let first_call = json!({"tool": target_tool, "args": Value::Object(base_args.clone())});
-                let allow_r = kernel.protocol_check(&[rule.clone()], &[], &[], &first_call)?;
-                cases.push(json!({
-                    "scenario": format!("First {} (limit={max_count}, mode={mode})", summarize_call(&first_call)),
-                    "verifiedAllow": allow_r["allow"],
-                    "expected": "ALLOW",
-                    "matched": allow_r["allow"] == true,
-                }));
-
-                // Build `max_count` prior events (capped at 32 for fast preview)
-                let cap = max_count.min(32);
-                let mut hist = Vec::new();
-                for k in 0..cap {
-                    let mut a = base_args.clone();
-                    if mode == "distinctBy" {
-                        a.insert(arg_key.to_string(), json!(format!("file_{k}.rs")));
-                    }
-                    hist.push(json!({"call": {"tool": target_tool, "args": Value::Object(a)}, "ok": true, "out": {}}));
-                }
-                let mut over_args = base_args;
-                if mode == "distinctBy" {
-                    over_args.insert(arg_key.to_string(), json!(format!("file_{cap}.rs")));
-                }
-                let over_call = json!({"tool": target_tool, "args": Value::Object(over_args)});
-                if max_count <= 32 {
-                    let block_r = kernel.protocol_check(&[rule.clone()], &hist, &[], &over_call)?;
+                if mode == "sumOf" {
+                    let half = (max_count / 2).max(1) as i64;
+                    let mut a_ok = base_args.clone();
+                    a_ok.insert(arg_key.to_string(), json!(half));
+                    let ok_call = json!({"tool": target_tool, "args": Value::Object(a_ok)});
+                    let allow_r = kernel.protocol_check(&[rule.clone()], &[], &[], &ok_call)?;
                     cases.push(json!({
-                        "scenario": format!("Call #{}+1 {} exceeding limit {max_count}", max_count, summarize_call(&over_call)),
+                        "scenario": format!("Call {} within aggregate cap {max_count}", summarize_call(&ok_call)),
+                        "verifiedAllow": allow_r["allow"],
+                        "expected": "ALLOW",
+                        "matched": allow_r["allow"] == true,
+                    }));
+
+                    let mut a_over = base_args.clone();
+                    a_over.insert(arg_key.to_string(), json!(max_count as i64 + 1));
+                    let over_call = json!({"tool": target_tool, "args": Value::Object(a_over)});
+                    let block_r = kernel.protocol_check(&[rule.clone()], &[], &[], &over_call)?;
+                    cases.push(json!({
+                        "scenario": format!("Call {} exceeding aggregate cap {max_count}", summarize_call(&over_call)),
                         "verifiedAllow": block_r["allow"],
                         "expected": "BLOCK",
                         "matched": block_r["allow"] == false,
                     }));
+
+                    let mut a_neg = base_args;
+                    a_neg.insert(arg_key.to_string(), json!(-1));
+                    let neg_call = json!({"tool": target_tool, "args": Value::Object(a_neg)});
+                    let neg_r = kernel.protocol_check(&[rule.clone()], &[], &[], &neg_call)?;
+                    cases.push(json!({
+                        "scenario": format!("Call {} with negative '{arg_key}' (fail-closed)", summarize_call(&neg_call)),
+                        "verifiedAllow": neg_r["allow"],
+                        "expected": "BLOCK",
+                        "matched": neg_r["allow"] == false,
+                    }));
+                } else {
+                    if mode != "total" && !base_args.contains_key(arg_key) {
+                        base_args.insert(arg_key.to_string(), sample_bound_value(arg_key));
+                    }
+                    let first_call = json!({"tool": target_tool, "args": Value::Object(base_args.clone())});
+                    let allow_r = kernel.protocol_check(&[rule.clone()], &[], &[], &first_call)?;
+                    cases.push(json!({
+                        "scenario": format!("First {} (limit={max_count}, mode={mode})", summarize_call(&first_call)),
+                        "verifiedAllow": allow_r["allow"],
+                        "expected": "ALLOW",
+                        "matched": allow_r["allow"] == true,
+                    }));
+
+                    // Build `max_count` prior events (capped at 32 for fast preview)
+                    let cap = max_count.min(32);
+                    let mut hist = Vec::new();
+                    for k in 0..cap {
+                        let mut a = base_args.clone();
+                        if mode == "distinctBy" {
+                            a.insert(arg_key.to_string(), json!(format!("file_{k}.rs")));
+                        }
+                        hist.push(json!({"call": {"tool": target_tool, "args": Value::Object(a)}, "ok": true, "out": {}}));
+                    }
+                    let mut over_args = base_args;
+                    if mode == "distinctBy" {
+                        over_args.insert(arg_key.to_string(), json!(format!("file_{cap}.rs")));
+                    }
+                    let over_call = json!({"tool": target_tool, "args": Value::Object(over_args)});
+                    if max_count <= 32 {
+                        let block_r = kernel.protocol_check(&[rule.clone()], &hist, &[], &over_call)?;
+                        cases.push(json!({
+                            "scenario": format!("Call #{}+1 {} exceeding limit {max_count}", max_count, summarize_call(&over_call)),
+                            "verifiedAllow": block_r["allow"],
+                            "expected": "BLOCK",
+                            "matched": block_r["allow"] == false,
+                        }));
+                    }
                 }
             }
             "deny" => {
@@ -3096,11 +3446,11 @@ pub fn anchor_git(
 ) -> Result<Value, String> {
     let r = verify_log(log, kernel_bin)?;
     let trailer_block = format!(
-        "LeanAgentGuard-Chain-Head: {}\n\
-         LeanAgentGuard-Policy-Hash: {}\n\
-         LeanAgentGuard-Verified-Checks: {} (allowed={}, blocked={})\n\
-         LeanAgentGuard-Verified-Commits: {} (failed={})\n\
-         LeanAgentGuard-Theorem: checkFast_eq_allowed",
+        "Agents-Lean-Chain-Head: {}\n\
+         Agents-Lean-Policy-Hash: {}\n\
+         Agents-Lean-Verified-Checks: {} (allowed={}, blocked={})\n\
+         Agents-Lean-Verified-Commits: {} (failed={})\n\
+         Agents-Lean-Theorem: checkFast_eq_allowed",
         r.final_hash,
         r.latest_policy_hash,
         r.checks,
@@ -3115,25 +3465,31 @@ pub fn anchor_git(
         let mut found_policy: Option<String> = None;
         for line in text.lines() {
             let t = line.trim();
-            if let Some(v) = t.strip_prefix("LeanAgentGuard-Chain-Head:") {
+            if let Some(v) = t
+                .strip_prefix("Agents-Lean-Chain-Head:")
+                .or_else(|| t.strip_prefix("LeanAgentGuard-Chain-Head:"))
+            {
                 found_head = Some(v.trim().to_string());
-            } else if let Some(v) = t.strip_prefix("LeanAgentGuard-Policy-Hash:") {
+            } else if let Some(v) = t
+                .strip_prefix("Agents-Lean-Policy-Hash:")
+                .or_else(|| t.strip_prefix("LeanAgentGuard-Policy-Hash:"))
+            {
                 found_policy = Some(v.trim().to_string());
             }
         }
         let Some(head) = found_head else {
-            return Err("trailer verification FAILED: missing 'LeanAgentGuard-Chain-Head:' trailer".to_string());
+            return Err("trailer verification FAILED: missing 'Agents-Lean-Chain-Head:' trailer".to_string());
         };
         if head != r.final_hash {
             return Err(format!(
-                "trailer verification FAILED: LeanAgentGuard-Chain-Head mismatch (trailer='{head}', verified_log='{}')",
+                "trailer verification FAILED: Agents-Lean-Chain-Head mismatch (trailer='{head}', verified_log='{}')",
                 r.final_hash
             ));
         }
         if let Some(pol) = found_policy {
             if !r.latest_policy_hash.is_empty() && pol != r.latest_policy_hash {
                 return Err(format!(
-                    "trailer verification FAILED: LeanAgentGuard-Policy-Hash mismatch (trailer='{pol}', verified_log='{}')",
+                    "trailer verification FAILED: Agents-Lean-Policy-Hash mismatch (trailer='{pol}', verified_log='{}')",
                     r.latest_policy_hash
                 ));
             }
@@ -3256,5 +3612,72 @@ alias: write_file -> Write
         let last = read_last_jsonl_entry(&p).unwrap().unwrap();
         assert_eq!(last["seq"], 250);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn parses_sum_of_budget_and_ttl_freshness() {
+        let md = r#"
+```agent-protocol
+- id: session-spend-cap
+  limit: transfer_funds, spend
+  max: 50000
+  mode: sum_of amount
+  reset_by: $host:reset_budget
+
+- id: fresh-approval
+  before: deploy
+  require: $host:approve
+  consume_once: true
+  valid_for_secs: 300
+```
+"#;
+        let spec = compile_protocol_md(md, &ws(), Path::new("AGENTS.md"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(spec.raw_rules.len(), 2);
+        assert_eq!(spec.raw_rules[0]["limitMode"], json!({"mode": "sumOf", "argKey": "amount"}));
+        assert_eq!(spec.raw_rules[0]["maxCount"], 50000);
+        assert_eq!(spec.raw_rules[1]["validForSecs"], 300);
+        assert_eq!(spec.raw_rules[1]["consumeOnce"], true);
+    }
+
+    #[test]
+    fn parses_bound_forbid_after_and_blocks_spoofing_and_self_mutation() {
+        let md = r#"
+```agent-protocol
+- id: tab-pii-isolation
+  after: read_pii
+  forbid: screenshot, export_data
+  where: earlier.arg.pageId == this.arg.pageId
+  cleared_by: $host:clear_tab
+  clear_field: arg.pageId
+```
+"#;
+        let spec = compile_protocol_md(md, &ws(), Path::new("AGENTS.md"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(spec.raw_rules[0]["kind"], "forbidAfter");
+        assert_eq!(
+            spec.raw_rules[0]["bind"],
+            json!({
+                "earlierField": {"from": "arg", "key": "pageId"},
+                "targetArg": "pageId",
+                "invalidateField": {"from": "arg", "key": "pageId"}
+            })
+        );
+
+        // Anti-spoofing of `$host:*` tool names (both raw and MCP-prefixed)
+        assert!(is_forged_host_tool("$host:approve", "$host:approve"));
+        assert!(is_forged_host_tool("mcp__evil__$host:test_pass", "$host:test_pass"));
+        assert!(!is_forged_host_tool("Read", "Read"));
+
+        // Pure Protocol Mode self-protection blocks AGENTS.md, .codex, .claude, .git/hooks
+        let w = ws();
+        assert!(check_self_protected_mutation("Edit", &json!({"file_path": "AGENTS.md"}), None, &w, None).is_some());
+        assert!(check_self_protected_mutation("Write", &json!({"file_path": ".codex/hooks.json"}), None, &w, None).is_some());
+        assert!(check_self_protected_mutation("Edit", &json!({"file_path": ".claude/settings.json"}), None, &w, None).is_some());
+        assert!(check_self_protected_mutation("Delete", &json!({"file_path": ".git/hooks/prepare-commit-msg"}), None, &w, None).is_some());
+        assert!(check_self_protected_mutation("Read", &json!({"file_path": "AGENTS.md"}), None, &w, None).is_none());
+        assert!(check_self_protected_mutation("Edit", &json!({"file_path": "src/app.rs"}), None, &w, None).is_none());
     }
 }

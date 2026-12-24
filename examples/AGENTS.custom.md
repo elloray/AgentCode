@@ -1,6 +1,6 @@
 # Enterprise 3-Layer Agent Contract Example (`examples/AGENTS.custom.md`)
 
-This example showcases all three layers of **LeanAgentGuard**:
+This example showcases all three layers of **Agents.lean**:
 1. **Layer 1 (`extends:`)** — Official Lean-verified rule presets (`coding/strict@v1`, `db/readonly@v1`).
 2. **Layer 2 (`rules:`)** — User-authored declarative custom rules under the proven **Deny-Override** meta-theorem (`custom_rules_never_weaken_official`).
 3. **Layer 3 (`plugins:`)** — Compiled Lean 4 domain plugins (`finance` — `finance_plugin_protects_ledger`).

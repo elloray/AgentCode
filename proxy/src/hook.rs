@@ -149,25 +149,74 @@ pub fn run_pre_tool_use_hook(
     };
 
     let is_observe = store.is_observe_mode();
-    let has_legacy = crate::agents_md::load_policy_for_workspace(&workspace, agents_md)
-        .map(|c| c.block_count > 0)
-        .unwrap_or(true);
+    let compiled_opt = crate::agents_md::load_policy_for_workspace(&workspace, agents_md).ok();
+    let has_legacy = compiled_opt.as_ref().map(|c| c.block_count > 0).unwrap_or(true);
+    let safe_commands: Vec<String> = compiled_opt
+        .as_ref()
+        .map(|c| c.safe_commands.clone())
+        .unwrap_or_default();
+    let proto_spec_opt = crate::protocol::load_spec(&workspace, agents_md).ok().flatten();
+    let enforce_proto_shell = !has_legacy
+        && proto_spec_opt
+            .as_ref()
+            .map(|s| !s.allow_raw_shell)
+            .unwrap_or(false);
+    let base_dir = hook_cwd.as_deref().unwrap_or(workspace.as_path());
 
     // Universal Protocol Engine (```agent-protocol in AGENTS.md): O(1) FastState check
     // mathematically proven identical to full-log Spec (`theorem checkFast_eq_allowed`).
     let tool_use_id = payload.get("tool_use_id").and_then(|v| v.as_str());
+    let (proto_tool, proto_input) = if proto_spec_opt.is_some() && is_codex_shell_tool(tool_name) {
+        if let Some(cmd) = tool_input
+            .get("command")
+            .or_else(|| tool_input.get("cmd"))
+            .or_else(|| tool_input.get("CommandLine"))
+            .and_then(|v| v.as_str())
+        {
+            match classify_shell_for_protocol(
+                cmd,
+                base_dir,
+                &workspace,
+                &safe_commands,
+                enforce_proto_shell,
+            ) {
+                Ok(pair) => pair,
+                Err(reason) if !is_observe => {
+                    return emit_deny(
+                        "safeExecBlocked",
+                        "fail_closed_shell_guard",
+                        &reason,
+                        None,
+                        session_id.as_deref(),
+                        "Use structured Read/Edit/Write tools, allowlist via safe_commands, or opt-in to 'allow_raw_shell: true' only if intentionally unguarded.",
+                        exit_code_on_deny,
+                    );
+                }
+                Err(reason) => {
+                    eprintln!("[agents.lean OBSERVE MODE - WOULD BLOCK] {reason}");
+                    ("Bash".to_string(), tool_input.clone())
+                }
+            }
+        } else {
+            (tool_name.to_string(), tool_input.clone())
+        }
+    } else {
+        (tool_name.to_string(), tool_input.clone())
+    };
+
     match crate::protocol::pre_check_ex(
         &workspace,
         &kernel_bin,
         agents_md,
         session_id.as_deref(),
-        tool_name,
-        &tool_input,
+        &proto_tool,
+        &proto_input,
         crate::protocol::CallContext {
             tool_use_id,
             cwd: hook_cwd.as_deref(),
             agent_id: explicit_agent,
             wait_approval_secs,
+            now_ts: None,
         },
     ) {
         Ok(Some(dec)) => {
@@ -181,7 +230,7 @@ pub fn run_pre_tool_use_hook(
                 );
                 if is_observe {
                     eprintln!(
-                        "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | theorem=checkFast_eq_allowed] {message}"
+                        "[Agents.lean OBSERVE MODE - WOULD BLOCK | theorem=checkFast_eq_allowed] {message}"
                     );
                 } else {
                     return emit_deny(
@@ -219,7 +268,7 @@ pub fn run_pre_tool_use_hook(
                 exit_code_on_deny,
             );
         }
-        Err(e) => eprintln!("[LeanAgentGuard OBSERVE MODE] protocol error: {e}"),
+        Err(e) => eprintln!("[Agents.lean OBSERVE MODE] protocol error: {e}"),
     }
 
     // Resolve relative paths in Read/Edit/Write/Bash against `payload["cwd"]` when provided,
@@ -229,7 +278,7 @@ pub fn run_pre_tool_use_hook(
             if eval.decision != "allow" && is_observe {
                 if let Some(ref v) = eval.violation {
                     eprintln!(
-                        "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
+                        "[Agents.lean OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
                         v.theorem, v.code, v.message
                     );
                 }
@@ -324,19 +373,35 @@ pub fn run_post_tool_use_hook(
                 .get("tool_response")
                 .or_else(|| payload.get("tool_result"))
                 .or_else(|| payload.get("response"));
+            let (commit_tool, commit_input) = if is_codex_shell_tool(tool_name) {
+                let sc = crate::agents_md::load_policy_for_workspace(&ws, agents_md)
+                    .map(|c| c.safe_commands)
+                    .unwrap_or_default();
+                let bdir = cwd.as_deref().unwrap_or(ws.as_path());
+                input
+                    .get("command")
+                    .or_else(|| input.get("cmd"))
+                    .or_else(|| input.get("CommandLine"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|cmd| classify_shell_for_protocol(cmd, bdir, &ws, &sc, false).ok())
+                    .unwrap_or_else(|| (tool_name.to_string(), input.clone()))
+            } else {
+                (tool_name.to_string(), input.clone())
+            };
             match crate::protocol::post_commit_ex(
                 &ws,
                 &kb,
                 agents_md,
                 sid.as_deref(),
-                tool_name,
-                &input,
+                &commit_tool,
+                &commit_input,
                 resp,
                 crate::protocol::CallContext {
                     tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
                     cwd: cwd.as_deref(),
                     agent_id: explicit_agent,
                     wait_approval_secs: None,
+                    now_ts: None,
                 },
             ) {
                 Ok(Some(outcome)) => {
@@ -345,7 +410,7 @@ pub fn run_post_tool_use_hook(
                     }
                 }
                 Ok(None) => {}
-                Err(e) => eprintln!("[LeanAgentGuard] protocol commit skipped: {e}"),
+                Err(e) => eprintln!("[Agents.lean] protocol commit skipped: {e}"),
             }
         }
     }
@@ -364,7 +429,10 @@ pub fn run_post_tool_use_hook(
         }
     };
 
-    if !matches!(tool_name, "Bash" | "Shell" | "Terminal" | "bash" | "run_command") {
+    if !matches!(
+        tool_name,
+        "Bash" | "Shell" | "Terminal" | "bash" | "run_command" | "exec_command" | "shell" | "shell_command"
+    ) {
         emit_post_context(&context_notes);
         return 0;
     }
@@ -450,7 +518,7 @@ pub fn run_post_tool_use_hook(
                 json!({"command": matched}),
             );
             context_notes.push(format!(
-                "[LeanAgentGuard] Verified test command '{matched}' succeeded (exit 0) -> recorded HostEvent.recordTestPass + $host:test_pass."
+                "[Agents.lean] Verified test command '{matched}' succeeded (exit 0) -> recorded HostEvent.recordTestPass + $host:test_pass."
             ));
             emit_post_context(&context_notes);
         }
@@ -481,27 +549,59 @@ pub(crate) fn host_tool_response_succeeded(resp: Option<&Value>) -> bool {
                 return false;
             }
         }
-        // Check any explicit numeric exit code field.
+        // Check any explicit numeric exit code field (top-level or Codex `metadata`).
         for key in ["exit_code", "exitCode", "returnCode", "return_code", "status", "code"] {
             if let Some(code) = obj.get(key).and_then(|v| v.as_i64()) {
                 return code == 0;
             }
         }
-        // Claude Code standard Bash PostToolUse object (`{"stdout": "...", "stderr": "...", "interrupted": false}`):
-        // verify it has stdout/stderr/interrupted fields and neither indicates a non-zero exit banner.
-        let has_known_bash_fields =
-            obj.contains_key("stdout") || obj.contains_key("stderr") || obj.contains_key("interrupted");
+        if let Some(meta) = obj.get("metadata").and_then(|m| m.as_object()) {
+            for key in ["exit_code", "exitCode", "returnCode", "return_code", "status", "code"] {
+                if let Some(code) = meta.get(key).and_then(|v| v.as_i64()) {
+                    return code == 0;
+                }
+            }
+        }
+        // Claude Code / Codex standard Bash PostToolUse object:
+        let has_known_bash_fields = obj.contains_key("stdout")
+            || obj.contains_key("stderr")
+            || obj.contains_key("interrupted");
         if !has_known_bash_fields {
             return false;
         }
         for key in ["stdout", "stderr"] {
             if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
-                if s.contains("Exit code ") && !s.contains("Exit code 0") {
+                if crate::adapters::text_indicates_nonzero_exit(s) {
                     return false;
                 }
             }
         }
         return true;
+    }
+    // Codex CLI string `tool_response` (e.g. "Exit code: 0\nWall time: ...\nOutput:\n..."):
+    // strictly fail-closed — ONLY returns true when an explicit exit code 0 marker is present
+    // and no non-zero exit marker exists.
+    if let Some(s) = val.as_str() {
+        return text_has_explicit_zero_exit(s) && !crate::adapters::text_indicates_nonzero_exit(s);
+    }
+    false
+}
+
+fn text_has_explicit_zero_exit(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    for prefix in ["exit code:", "exit code ", "exit_code:", "exit_code="] {
+        let mut rest = lower.as_str();
+        while let Some(pos) = rest.find(prefix) {
+            let after = rest[pos + prefix.len()..].trim_start();
+            let digits: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if digits == "0" {
+                return true;
+            }
+            rest = &rest[pos + prefix.len()..];
+        }
     }
     false
 }
@@ -534,7 +634,7 @@ fn emit_hook_eval_response(
         emit_deny(
             "denied",
             "unknown",
-            "Action denied by LeanAgentGuard.",
+            "Action denied by Agents.lean.",
             None,
             session_id,
             "Review AGENTS.md policy constraints.",
@@ -563,7 +663,7 @@ fn emit_deny(
         .unwrap_or_default();
 
     let reason = format!(
-        "[BLOCKED by LeanAgentGuard | theorem={theorem} | code={code}]\n\
+        "[BLOCKED by Agents.lean | theorem={theorem} | code={code}]\n\
          Reason: {message}\n\
          Repair Hint: {repair_hint}{approval_line}"
     );
@@ -586,12 +686,24 @@ fn emit_deny(
 }
 
 /// Prints ready-to-paste Claude Code `.claude/settings.json` hook configuration and MCP wrapper.
-pub fn print_claude_setup(workspace: &Path, kernel_bin: &Path) -> Result<(), String> {
+pub fn print_claude_setup(workspace: &Path, kernel_bin: &Path, portable: bool) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("failed resolving current executable: {e}"))?;
     let exe_str = exe.display().to_string();
     let ws_str = workspace.display().to_string();
     let kernel_str = kernel_bin.display().to_string();
+
+    let (pre_cmd, post_cmd) = if portable {
+        (
+            "agent-guard-proxy hook".to_string(),
+            "agent-guard-proxy post-hook".to_string(),
+        )
+    } else {
+        (
+            format!("{exe_str} hook --workspace {ws_str} --kernel {kernel_str}"),
+            format!("{exe_str} post-hook --workspace {ws_str} --kernel {kernel_str}"),
+        )
+    };
 
     let settings = json!({
         "hooks": {
@@ -601,7 +713,7 @@ pub fn print_claude_setup(workspace: &Path, kernel_bin: &Path) -> Result<(), Str
                     "hooks": [
                         {
                             "type": "command",
-                            "command": format!("{exe_str} hook --workspace {ws_str} --kernel {kernel_str}")
+                            "command": pre_cmd
                         }
                     ]
                 }
@@ -612,7 +724,7 @@ pub fn print_claude_setup(workspace: &Path, kernel_bin: &Path) -> Result<(), Str
                     "hooks": [
                         {
                             "type": "command",
-                            "command": format!("{exe_str} post-hook --workspace {ws_str} --kernel {kernel_str}")
+                            "command": post_cmd
                         }
                     ]
                 }
@@ -824,6 +936,20 @@ pub fn run_cursor_hook(
     };
 
     let is_observe = store.is_observe_mode();
+    let compiled_opt = crate::agents_md::load_policy_for_workspace(&workspace, agents_md).ok();
+    let has_legacy = compiled_opt.as_ref().map(|c| c.block_count > 0).unwrap_or(true);
+    let safe_commands: Vec<String> = compiled_opt
+        .as_ref()
+        .map(|c| c.safe_commands.clone())
+        .unwrap_or_default();
+    let proto_spec_opt = crate::protocol::load_spec(&workspace, agents_md).ok().flatten();
+    let enforce_proto_shell = !has_legacy
+        && proto_spec_opt
+            .as_ref()
+            .map(|s| !s.allow_raw_shell)
+            .unwrap_or(false);
+    let base_dir = hook_cwd.as_deref().unwrap_or(workspace.as_path());
+
     let cursor_event = payload
         .get("hook_event_name")
         .or_else(|| payload.get("event"))
@@ -835,40 +961,88 @@ pub fn run_cursor_hook(
             .or_else(|| payload.get("tool_response"))
             .or_else(|| payload.get("output"))
             .or_else(|| payload.get("response"));
+        let (commit_tool, commit_input) = if is_codex_shell_tool(&tool_name) {
+            tool_input
+                .get("command")
+                .or_else(|| tool_input.get("cmd"))
+                .and_then(|v| v.as_str())
+                .and_then(|cmd| classify_shell_for_protocol(cmd, base_dir, &workspace, &safe_commands, false).ok())
+                .unwrap_or_else(|| (tool_name.clone(), tool_input.clone()))
+        } else {
+            (tool_name.clone(), tool_input.clone())
+        };
         let _ = crate::protocol::post_commit_ex(
             &workspace,
             &kernel_bin,
             agents_md,
             session_id.as_deref(),
-            &tool_name,
-            &tool_input,
+            &commit_tool,
+            &commit_input,
             resp,
             crate::protocol::CallContext {
                 tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
                 cwd: hook_cwd.as_deref(),
                 agent_id: explicit_agent,
                 wait_approval_secs: None,
+                now_ts: None,
             },
         );
+        if is_codex_shell_tool(&tool_name) && host_tool_response_succeeded(resp) {
+            if let Some(cmd) = tool_input.get("command").or_else(|| tool_input.get("cmd")).and_then(|v| v.as_str()) {
+                if let Ok(Some((matched, st_resp))) = store.record_test_pass_if_verified_cmd(cmd, hook_cwd.as_deref()) {
+                    if st_resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                        let _ = crate::protocol::record_host_signal(
+                            &workspace,
+                            &kernel_bin,
+                            agents_md,
+                            session_id.as_deref(),
+                            "test_pass",
+                            json!({"command": matched}),
+                        );
+                    }
+                }
+            }
+        }
         println!("{{}}");
         return 0;
     }
 
-    let has_legacy = crate::agents_md::load_policy_for_workspace(&workspace, agents_md)
-        .map(|c| c.block_count > 0)
-        .unwrap_or(true);
+    let (proto_tool, proto_input) = if proto_spec_opt.is_some() && is_codex_shell_tool(&tool_name) {
+        if let Some(cmd) = tool_input.get("command").or_else(|| tool_input.get("cmd")).and_then(|v| v.as_str()) {
+            match classify_shell_for_protocol(cmd, base_dir, &workspace, &safe_commands, enforce_proto_shell) {
+                Ok(pair) => pair,
+                Err(reason) if !is_observe => {
+                    return emit_cursor_deny(
+                        "safeExecBlocked",
+                        "fail_closed_shell_guard",
+                        &reason,
+                        None,
+                        session_id.as_deref(),
+                        "Use structured tools or configure safe_commands.",
+                        exit_code_on_deny,
+                    );
+                }
+                Err(_) => ("Bash".to_string(), tool_input.clone()),
+            }
+        } else {
+            (tool_name.clone(), tool_input.clone())
+        }
+    } else {
+        (tool_name.clone(), tool_input.clone())
+    };
     match crate::protocol::pre_check_ex(
         &workspace,
         &kernel_bin,
         agents_md,
         session_id.as_deref(),
-        &tool_name,
-        &tool_input,
+        &proto_tool,
+        &proto_input,
         crate::protocol::CallContext {
             tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
             cwd: hook_cwd.as_deref(),
             agent_id: explicit_agent,
             wait_approval_secs,
+            now_ts: None,
         },
     ) {
         Ok(Some(dec)) => {
@@ -912,7 +1086,7 @@ pub fn run_cursor_hook(
         Ok(eval) if is_observe => {
             if let Some(ref v) = eval.violation {
                 eprintln!(
-                    "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
+                    "[Agents.lean OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
                     v.theorem, v.code, v.message
                 );
             }
@@ -934,7 +1108,7 @@ pub fn run_cursor_hook(
                 emit_cursor_deny(
                     "denied",
                     "unknown",
-                    "Action denied by LeanAgentGuard.",
+                    "Action denied by Agents.lean.",
                     None,
                     session_id.as_deref(),
                     "Review AGENTS.md constraints.",
@@ -971,11 +1145,11 @@ fn emit_cursor_deny(
         .map(|tag| format!("\nApprove once: agent-guard-proxy approve {sess_flag}{tag}"))
         .unwrap_or_default();
     let agent_msg = format!(
-        "[BLOCKED by LeanAgentGuard | theorem={theorem} | code={code}]\n\
+        "[BLOCKED by Agents.lean | theorem={theorem} | code={code}]\n\
          Reason: {message}\n\
          Repair Hint: {repair_hint}{approval_line}"
     );
-    let user_msg = format!("LeanAgentGuard blocked action ({code}): {message}");
+    let user_msg = format!("Agents.lean blocked action ({code}): {message}");
     println!(
         "{}",
         json!({
@@ -1010,7 +1184,7 @@ pub fn run_gemini_hook(
     let mut raw_stdin = String::new();
     if let Err(e) = std::io::stdin().read_to_string(&mut raw_stdin) {
         return emit_gemini_deny(
-            &format!("[BLOCKED by LeanAgentGuard] Failed reading hook stdin: {e}"),
+            &format!("[BLOCKED by Agents.lean] Failed reading hook stdin: {e}"),
             exit_code_on_deny,
         );
     }
@@ -1018,7 +1192,7 @@ pub fn run_gemini_hook(
         Ok(v) => v,
         Err(e) => {
             return emit_gemini_deny(
-                &format!("[BLOCKED by LeanAgentGuard] Invalid JSON payload (fail-closed): {e}"),
+                &format!("[BLOCKED by Agents.lean] Invalid JSON payload (fail-closed): {e}"),
                 exit_code_on_deny,
             );
         }
@@ -1064,66 +1238,151 @@ pub fn run_gemini_hook(
 
     let kernel_bin = match resolve_kernel_binary(explicit_kernel, &workspace) {
         Ok(k) => k,
-        Err(e) => return emit_gemini_deny(&format!("[BLOCKED by LeanAgentGuard] {e}"), exit_code_on_deny),
+        Err(e) => return emit_gemini_deny(&format!("[BLOCKED by Agents.lean] {e}"), exit_code_on_deny),
     };
     let audit_path = match explicit_audit {
         Some(a) => a.to_path_buf(),
         None => match default_audit_path(&workspace) {
             Ok(a) => a,
-            Err(e) => return emit_gemini_deny(&format!("[BLOCKED by LeanAgentGuard] {e}"), exit_code_on_deny),
+            Err(e) => return emit_gemini_deny(&format!("[BLOCKED by Agents.lean] {e}"), exit_code_on_deny),
         },
     };
     let mut store = match FenceStore::open(&workspace, &kernel_bin, agents_md, plugins, &audit_path)
     {
         Ok(s) => s.with_session(session_id.clone()).with_observe(observe_override),
-        Err(e) => return emit_gemini_deny(&format!("[BLOCKED by LeanAgentGuard] {e}"), exit_code_on_deny),
+        Err(e) => return emit_gemini_deny(&format!("[BLOCKED by Agents.lean] {e}"), exit_code_on_deny),
     };
 
     let is_observe = store.is_observe_mode();
+    let compiled_opt = crate::agents_md::load_policy_for_workspace(&workspace, agents_md).ok();
+    let has_legacy = compiled_opt.as_ref().map(|c| c.block_count > 0).unwrap_or(true);
+    let safe_commands: Vec<String> = compiled_opt
+        .as_ref()
+        .map(|c| c.safe_commands.clone())
+        .unwrap_or_default();
+    let proto_spec_opt = crate::protocol::load_spec(&workspace, agents_md).ok().flatten();
+    let enforce_proto_shell = !has_legacy
+        && proto_spec_opt
+            .as_ref()
+            .map(|s| !s.allow_raw_shell)
+            .unwrap_or(false);
+    let base_dir = hook_cwd.as_deref().unwrap_or(workspace.as_path());
+
     let gemini_event = payload
         .get("hook_event_name")
         .or_else(|| payload.get("event"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if gemini_event == "AfterTool" {
+        let mut notes: Vec<String> = Vec::new();
         let resp = payload
             .get("tool_response")
             .or_else(|| payload.get("tool_result"))
             .or_else(|| payload.get("response"));
-        let _ = crate::protocol::post_commit_ex(
+        let (commit_tool, commit_input) = if is_codex_shell_tool(tool_name) {
+            tool_input
+                .get("command")
+                .or_else(|| tool_input.get("cmd"))
+                .or_else(|| tool_input.get("CommandLine"))
+                .and_then(|v| v.as_str())
+                .and_then(|cmd| classify_shell_for_protocol(cmd, base_dir, &workspace, &safe_commands, false).ok())
+                .unwrap_or_else(|| (tool_name.to_string(), tool_input.clone()))
+        } else {
+            (tool_name.to_string(), tool_input.clone())
+        };
+        if let Ok(Some(outcome)) = crate::protocol::post_commit_ex(
             &workspace,
             &kernel_bin,
             agents_md,
             session_id.as_deref(),
-            tool_name,
-            &tool_input,
+            &commit_tool,
+            &commit_input,
             resp,
             crate::protocol::CallContext {
                 tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
                 cwd: hook_cwd.as_deref(),
                 agent_id: explicit_agent,
                 wait_approval_secs: None,
+                now_ts: None,
             },
-        );
-        println!("{{}}");
+        ) {
+            if let Some(anchor) = outcome.context_anchor {
+                notes.push(anchor);
+            }
+        }
+        if is_codex_shell_tool(tool_name) && host_tool_response_succeeded(resp) {
+            if let Some(cmd) = tool_input
+                .get("command")
+                .or_else(|| tool_input.get("cmd"))
+                .or_else(|| tool_input.get("CommandLine"))
+                .and_then(|v| v.as_str())
+            {
+                if let Ok(Some((matched, st_resp))) = store.record_test_pass_if_verified_cmd(cmd, hook_cwd.as_deref()) {
+                    if st_resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                        let _ = crate::protocol::record_host_signal(
+                            &workspace,
+                            &kernel_bin,
+                            agents_md,
+                            session_id.as_deref(),
+                            "test_pass",
+                            json!({"command": matched}),
+                        );
+                        notes.push(format!(
+                            "[agents.lean] Verified test command '{matched}' succeeded (exit 0) -> recorded $host:test_pass."
+                        ));
+                    }
+                }
+            }
+        }
+        if notes.is_empty() {
+            println!("{{}}");
+        } else {
+            println!(
+                "{}",
+                json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "AfterTool",
+                        "additionalContext": notes.join("\n")
+                    }
+                })
+            );
+        }
         return 0;
     }
 
-    let has_legacy = crate::agents_md::load_policy_for_workspace(&workspace, agents_md)
-        .map(|c| c.block_count > 0)
-        .unwrap_or(true);
+    let (proto_tool, proto_input) = if proto_spec_opt.is_some() && is_codex_shell_tool(tool_name) {
+        if let Some(cmd) = tool_input
+            .get("command")
+            .or_else(|| tool_input.get("cmd"))
+            .or_else(|| tool_input.get("CommandLine"))
+            .and_then(|v| v.as_str())
+        {
+            match classify_shell_for_protocol(cmd, base_dir, &workspace, &safe_commands, enforce_proto_shell) {
+                Ok(pair) => pair,
+                Err(reason) if !is_observe => {
+                    return emit_gemini_deny(&format!("[BLOCKED by agents.lean] {reason}"), exit_code_on_deny);
+                }
+                Err(_) => ("Bash".to_string(), tool_input.clone()),
+            }
+        } else {
+            (tool_name.to_string(), tool_input.clone())
+        }
+    } else {
+        (tool_name.to_string(), tool_input.clone())
+    };
     match crate::protocol::pre_check_ex(
         &workspace,
         &kernel_bin,
         agents_md,
         session_id.as_deref(),
-        tool_name,
-        &tool_input,
+        &proto_tool,
+        &proto_input,
         crate::protocol::CallContext {
             tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
             cwd: hook_cwd.as_deref(),
             agent_id: explicit_agent,
             wait_approval_secs,
+            now_ts: None,
         },
     ) {
         Ok(Some(dec)) => {
@@ -1131,7 +1390,7 @@ pub fn run_gemini_hook(
                 let ids: Vec<&str> = dec.violations.iter().map(|(id, _)| id.as_str()).collect();
                 let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
                 let reason = format!(
-                    "[BLOCKED by LeanAgentGuard | theorem=checkFast_eq_allowed | code=protocolRuleViolated]\nReason: Protocol rule(s) [{}] not satisfied for '{tool_name}'.\nRepair Hint: {}",
+                    "[BLOCKED by Agents.lean | theorem=checkFast_eq_allowed | code=protocolRuleViolated]\nReason: Protocol rule(s) [{}] not satisfied for '{tool_name}'.\nRepair Hint: {}",
                     ids.join(", "),
                     hints.join("\n")
                 );
@@ -1143,7 +1402,7 @@ pub fn run_gemini_hook(
         }
         Ok(None) => {}
         Err(e) if !is_observe => {
-            return emit_gemini_deny(&format!("[BLOCKED by LeanAgentGuard] {e}"), exit_code_on_deny);
+            return emit_gemini_deny(&format!("[BLOCKED by Agents.lean] {e}"), exit_code_on_deny);
         }
         Err(_) => {}
     }
@@ -1156,7 +1415,7 @@ pub fn run_gemini_hook(
         Ok(eval) if is_observe => {
             if let Some(ref v) = eval.violation {
                 eprintln!(
-                    "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
+                    "[Agents.lean OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
                     v.theorem, v.code, v.message
                 );
             }
@@ -1171,15 +1430,15 @@ pub fn run_gemini_hook(
                     .map(|t| format!("\nApprove once: agent-guard-proxy approve {t}"))
                     .unwrap_or_default();
                 format!(
-                    "[BLOCKED by LeanAgentGuard | theorem={} | code={}]\nReason: {}\nRepair Hint: {}{approval_line}",
+                    "[BLOCKED by Agents.lean | theorem={} | code={}]\nReason: {}\nRepair Hint: {}{approval_line}",
                     v.theorem, v.code, v.message, v.repair_hint
                 )
             } else {
-                "[BLOCKED by LeanAgentGuard] Action denied.".to_string()
+                "[BLOCKED by Agents.lean] Action denied.".to_string()
             };
             emit_gemini_deny(&reason, exit_code_on_deny)
         }
-        Err(e) => emit_gemini_deny(&format!("[BLOCKED by LeanAgentGuard] {e}"), exit_code_on_deny),
+        Err(e) => emit_gemini_deny(&format!("[BLOCKED by Agents.lean] {e}"), exit_code_on_deny),
     }
 }
 
@@ -1191,6 +1450,708 @@ fn emit_gemini_deny(reason: &str, exit_code_on_deny: bool) -> i32 {
     } else {
         0
     }
+}
+
+/// Parses OpenAI Codex CLI's native `apply_patch` payload into individual `(tool_name, file_path)`
+/// operations so every touched file in a multi-file patch is checked by BOTH the Lean 4 Universal
+/// Protocol Engine and the legacy `FenceStore` (fail-closed if empty or unparseable).
+pub(crate) fn parse_codex_apply_patch(tool_input: &Value) -> Result<Vec<(&'static str, String)>, String> {
+    let raw_patch = match tool_input {
+        Value::String(s) => s.as_str(),
+        Value::Object(obj) => obj
+            .get("patch")
+            .or_else(|| obj.get("input"))
+            .or_else(|| obj.get("raw_input"))
+            .or_else(|| obj.get("diff"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                "apply_patch missing string 'patch'/'input' field (fail-closed)".to_string()
+            })?,
+        _ => {
+            return Err("apply_patch tool_input must be a string or object (fail-closed)".to_string());
+        }
+    };
+
+    let mut ops: Vec<(&'static str, String)> = Vec::new();
+    let mut last_update_path: Option<String> = None;
+
+    for raw_line in raw_patch.lines() {
+        let line = raw_line.trim();
+        if let Some(p) = line.strip_prefix("*** Add File:") {
+            let path = p.trim().to_string();
+            if path.is_empty() {
+                return Err("apply_patch contains empty '*** Add File:' path (fail-closed)".into());
+            }
+            ops.push(("Write", path));
+            last_update_path = None;
+        } else if let Some(p) = line.strip_prefix("*** Update File:") {
+            let path = p.trim().to_string();
+            if path.is_empty() {
+                return Err("apply_patch contains empty '*** Update File:' path (fail-closed)".into());
+            }
+            ops.push(("Edit", path.clone()));
+            last_update_path = Some(path);
+        } else if let Some(p) = line.strip_prefix("*** Delete File:") {
+            let path = p.trim().to_string();
+            if path.is_empty() {
+                return Err("apply_patch contains empty '*** Delete File:' path (fail-closed)".into());
+            }
+            ops.push(("Delete", path));
+            last_update_path = None;
+        } else if let Some(p) = line.strip_prefix("*** Move to:") {
+            let dest = p.trim().to_string();
+            if dest.is_empty() {
+                return Err("apply_patch contains empty '*** Move to:' path (fail-closed)".into());
+            }
+            if let Some(src) = last_update_path.take() {
+                // Moving/renaming deletes the source and writes the destination: enforce BOTH!
+                ops.push(("Delete", src));
+            }
+            ops.push(("Write", dest));
+        }
+    }
+
+    if ops.is_empty() {
+        return Err(
+            "apply_patch contained no recognizable '*** Add/Update/Delete File:' directives (fail-closed)"
+                .to_string(),
+        );
+    }
+    Ok(ops)
+}
+
+/// Projects clean Codex shell commands (`cat src/a.rs`, `git push origin main`, `rm tmp.txt`, `curl ...`)
+/// through Safe-Exec into canonical Universal Protocol tool calls (`Read`, `git_push`, `Delete`, `http_request`),
+/// so Codex's shell-first workflow seamlessly satisfies `coding/read-before-edit`, `coding/test-before-push`,
+/// `net/secret-taint`, and World-Sync SHA-256 tracking!
+/// Unified fail-closed Safe-Exec -> Universal Protocol shell classifier shared across
+/// Claude Code, OpenAI Codex CLI, Cursor, and Gemini CLI hooks!
+///
+/// - Clean reads/writes/creates/deletes/git_push/http_request project directly into canonical
+///   Universal Protocol tools (`Read`, `Edit`, `Write`, `Delete`, `git_push`, `http_request`).
+/// - Clean read-only git commands and audited standard test runners (`cargo test`, `pytest`, etc.)
+///   pass as `"Bash"` so verified test auto-unlock and `Bash` protocol rules work cleanly.
+/// - Opaque or unsafe shell bypasses (`python -c`, `bash -c`, `sed -i`, `rm -rf`, `>`, `curl -d @.env`)
+///   are **blocked fail-closed** when `enforce_safe_exec` is `true` (Pure Protocol Mode default!).
+pub(crate) fn classify_shell_for_protocol(
+    cmd: &str,
+    base: &Path,
+    workspace: &Path,
+    safe_commands: &[String],
+    enforce_safe_exec: bool,
+) -> Result<(String, Value), String> {
+    use crate::canonicalizer::CanonicalAction;
+    if let Some((proj_tool, proj_input)) =
+        project_codex_shell_for_protocol(cmd, base, workspace, safe_commands)
+    {
+        return Ok((proj_tool.to_string(), proj_input));
+    }
+    let action = if safe_commands.is_empty() {
+        crate::safe_exec::canonicalize_shell_command(cmd, base)
+    } else {
+        crate::safe_exec::canonicalize_shell_command_with_allowlist(cmd, base, safe_commands)
+    };
+    match action {
+        CanonicalAction::GitRead { .. } => return Ok(("Bash".to_string(), json!({"command": cmd}))),
+        CanonicalAction::Unknown { ref tool_name } => {
+            // Recognize clean standard test runners (no pipes/chaining/--no-run) in Pure Protocol Mode!
+            let defaults: Vec<String> = crate::safe_exec::STANDARD_TEST_RUNNERS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            if crate::safe_exec::match_verified_test_command(cmd, base, &defaults, safe_commands)
+                .is_some()
+            {
+                return Ok(("Bash".to_string(), json!({"command": cmd})));
+            }
+            if enforce_safe_exec {
+                return Err(format!(
+                    "Pure Protocol Mode Safe-Exec blocked opaque/unsafe shell command ({tool_name}): '{cmd}'."
+                ));
+            }
+            return Ok(("Bash".to_string(), json!({"command": cmd})));
+        }
+        _ => {}
+    }
+    Ok(("Bash".to_string(), json!({"command": cmd})))
+}
+
+pub(crate) fn project_codex_shell_for_protocol(
+    cmd: &str,
+    base: &Path,
+    workspace: &Path,
+    safe_commands: &[String],
+) -> Option<(&'static str, Value)> {
+    use crate::canonicalizer::CanonicalAction;
+    let action = if safe_commands.is_empty() {
+        crate::safe_exec::canonicalize_shell_command(cmd, base)
+    } else {
+        crate::safe_exec::canonicalize_shell_command_with_allowlist(cmd, base, safe_commands)
+    };
+    let ws_segs = crate::canonicalizer::canonicalize_path(workspace, workspace).ok()?;
+    let rel_or_abs = |segs: &[String]| -> String {
+        if segs.len() >= ws_segs.len() && segs[..ws_segs.len()] == ws_segs[..] {
+            segs[ws_segs.len()..].join("/")
+        } else {
+            format!("/{}", segs.join("/"))
+        }
+    };
+    match action {
+        CanonicalAction::FsRead { path } => {
+            let p = rel_or_abs(&path);
+            if p.is_empty() {
+                None
+            } else {
+                Some(("Read", json!({"file_path": p})))
+            }
+        }
+        CanonicalAction::FsWrite { path } => Some(("Edit", json!({"file_path": rel_or_abs(&path)}))),
+        CanonicalAction::FsCreate { path } => Some(("Write", json!({"file_path": rel_or_abs(&path)}))),
+        CanonicalAction::FsDelete { path } => Some(("Delete", json!({"file_path": rel_or_abs(&path)}))),
+        CanonicalAction::GitPush { branch, force, .. } => {
+            Some(("git_push", json!({"branch": branch, "force": force})))
+        }
+        CanonicalAction::HttpRequest {
+            host,
+            method,
+            has_body,
+        } => Some((
+            "http_request",
+            json!({"host": host, "method": method, "has_body": has_body}),
+        )),
+        _ => None,
+    }
+}
+
+fn is_codex_shell_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "Bash" | "Shell" | "Terminal" | "bash" | "run_command" | "exec_command" | "shell" | "shell_command"
+    )
+}
+
+/// Runs as an OpenAI Codex CLI native `PreToolUse` / `PostToolUse` hook (`.codex/hooks.json`).
+///
+/// Supports:
+/// - Both `PreToolUse` and `PostToolUse` events via `hook_event_name` (Zero-Daemon flock store).
+/// - Codex's native `apply_patch` multi-file edits (checks EVERY added/updated/deleted/moved path).
+/// - Codex's shell tools (`Bash`, `exec_command`, `shell`, `shell_command`) projected through Safe-Exec
+///   into Lean 4 Universal Protocol (`Read`, `git_push`, `Delete`, `http_request`) + verified test unlock.
+/// - Structured `hookSpecificOutput` JSON (`permissionDecision: "allow" | "deny"`, `additionalContext`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_codex_hook(
+    explicit_workspace: Option<&Path>,
+    explicit_kernel: Option<&Path>,
+    agents_md: Option<&Path>,
+    plugins: &[String],
+    explicit_audit: Option<&Path>,
+    explicit_session: Option<&str>,
+    explicit_agent: Option<&str>,
+    wait_approval_secs: Option<u64>,
+    observe_override: bool,
+    exit_code_on_deny: bool,
+) -> i32 {
+    let mut raw_stdin = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut raw_stdin) {
+        return emit_deny(
+            "hookInputError",
+            "fail_closed_runtime",
+            &format!("Failed to read Codex hook stdin: {e}"),
+            None,
+            None,
+            "Ensure Codex CLI passes valid hook JSON on stdin.",
+            exit_code_on_deny,
+        );
+    }
+
+    let payload: Value = match serde_json::from_str(raw_stdin.trim()) {
+        Ok(v) => v,
+        Err(e) => {
+            return emit_deny(
+                "hookJsonError",
+                "fail_closed_runtime",
+                &format!("Invalid Codex hook JSON payload (fail-closed): {e}"),
+                None,
+                None,
+                "Verify .codex/hooks.json configuration via 'agent-guard-proxy doctor'.",
+                exit_code_on_deny,
+            );
+        }
+    };
+
+    let event_name = payload
+        .get("hook_event_name")
+        .or_else(|| payload.get("event"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("PreToolUse");
+
+    let tool_name = payload
+        .get("tool_name")
+        .or_else(|| payload.get("tool"))
+        .or_else(|| payload.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("<missing>");
+
+    let raw_input = payload
+        .get("tool_input")
+        .or_else(|| payload.get("input"))
+        .or_else(|| payload.get("arguments"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let tool_input = match raw_input {
+        Value::String(ref s) => match serde_json::from_str::<Value>(s) {
+            Ok(v) if v.is_object() => v,
+            _ => Value::String(s.clone()),
+        },
+        other => other,
+    };
+
+    let session_id: Option<String> = explicit_session
+        .map(|s| s.to_string())
+        .or_else(|| {
+            payload
+                .get("session_id")
+                .or_else(|| payload.get("conversation_id"))
+                .or_else(|| payload.get("thread_id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let hook_cwd: Option<PathBuf> = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            tool_input
+                .get("workdir")
+                .or_else(|| tool_input.get("cwd"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let workspace: PathBuf = match explicit_workspace {
+        Some(w) => w.to_path_buf(),
+        None => hook_cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+    };
+
+    let tool_use_id = payload
+        .get("tool_use_id")
+        .or_else(|| payload.get("call_id"))
+        .and_then(|v| v.as_str());
+
+    let compiled_opt = crate::agents_md::load_policy_for_workspace(&workspace, agents_md).ok();
+    let safe_commands: Vec<String> = compiled_opt
+        .as_ref()
+        .map(|c| c.safe_commands.clone())
+        .unwrap_or_default();
+    let base_dir = hook_cwd.as_deref().unwrap_or(workspace.as_path());
+
+    // === PostToolUse: Commit real execution outcome + emit context_anchor / test-pass unlock ===
+    if event_name == "PostToolUse" {
+        let mut context_notes: Vec<String> = Vec::new();
+        let resp = payload
+            .get("tool_response")
+            .or_else(|| payload.get("tool_result"))
+            .or_else(|| payload.get("response"));
+
+        if let Ok(kb) = resolve_kernel_binary(explicit_kernel, &workspace) {
+            let mut commit_ops: Vec<(String, Value, Option<String>)> = Vec::new();
+            if tool_name == "apply_patch" {
+                if let Ok(ops) = parse_codex_apply_patch(&tool_input) {
+                    for (idx, (op, path)) in ops.into_iter().enumerate() {
+                        let sub_id = tool_use_id.map(|id| format!("{id}#{idx}"));
+                        commit_ops.push((op.to_string(), json!({"file_path": path}), sub_id));
+                    }
+                }
+            } else if is_codex_shell_tool(tool_name) {
+                if let Some(cmd) = tool_input
+                    .get("command")
+                    .or_else(|| tool_input.get("cmd"))
+                    .or_else(|| tool_input.get("CommandLine"))
+                    .and_then(|v| v.as_str())
+                {
+                    if let Some((proj_tool, proj_input)) =
+                        project_codex_shell_for_protocol(cmd, base_dir, &workspace, &safe_commands)
+                    {
+                        commit_ops.push((
+                            proj_tool.to_string(),
+                            proj_input,
+                            tool_use_id.map(|s| s.to_string()),
+                        ));
+                    } else {
+                        commit_ops.push((
+                            "Bash".to_string(),
+                            tool_input.clone(),
+                            tool_use_id.map(|s| s.to_string()),
+                        ));
+                    }
+                }
+            } else {
+                commit_ops.push((
+                    tool_name.to_string(),
+                    tool_input.clone(),
+                    tool_use_id.map(|s| s.to_string()),
+                ));
+            }
+
+            let mut latest_anchor: Option<String> = None;
+            for (op_tool, op_input, op_id) in commit_ops {
+                if let Ok(Some(outcome)) = crate::protocol::post_commit_ex(
+                    &workspace,
+                    &kb,
+                    agents_md,
+                    session_id.as_deref(),
+                    &op_tool,
+                    &op_input,
+                    resp,
+                    crate::protocol::CallContext {
+                        tool_use_id: op_id.as_deref(),
+                        cwd: hook_cwd.as_deref(),
+                        agent_id: explicit_agent,
+                        wait_approval_secs: None,
+                        now_ts: None,
+                    },
+                ) {
+                    if let Some(anchor) = outcome.context_anchor {
+                        latest_anchor = Some(anchor);
+                    }
+                }
+            }
+            if let Some(anchor) = latest_anchor {
+                context_notes.push(anchor);
+            }
+
+            // Verified test-command auto-unlock on shell exit 0
+            if is_codex_shell_tool(tool_name) && host_tool_response_succeeded(resp) {
+                if let Some(cmd) = tool_input
+                    .get("command")
+                    .or_else(|| tool_input.get("cmd"))
+                    .or_else(|| tool_input.get("CommandLine"))
+                    .and_then(|v| v.as_str())
+                {
+                    if let Ok(audit_path) = match explicit_audit {
+                        Some(a) => Ok(a.to_path_buf()),
+                        None => default_audit_path(&workspace),
+                    } {
+                        if let Ok(mut store) =
+                            FenceStore::open(&workspace, &kb, agents_md, plugins, &audit_path)
+                        {
+                            store.set_session(session_id.clone());
+                            if let Ok(Some((matched, st_resp))) =
+                                store.record_test_pass_if_verified_cmd(cmd, hook_cwd.as_deref())
+                            {
+                                if st_resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                    let _ = crate::protocol::record_host_signal(
+                                        &workspace,
+                                        &kb,
+                                        agents_md,
+                                        session_id.as_deref(),
+                                        "test_pass",
+                                        json!({"command": matched}),
+                                    );
+                                    context_notes.push(format!(
+                                        "[agents.lean] Verified test command '{matched}' succeeded (exit 0) -> recorded HostEvent.recordTestPass + $host:test_pass."
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if context_notes.is_empty() {
+            println!("{{}}");
+        } else {
+            let out = json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": context_notes.join("\n")
+                }
+            });
+            println!("{out}");
+        }
+        return 0;
+    }
+
+    // === PreToolUse: Fail-closed Lean 4 evaluation ===
+    let kernel_bin = match resolve_kernel_binary(explicit_kernel, &workspace) {
+        Ok(k) => k,
+        Err(e) => {
+            return emit_deny(
+                "kernelNotFound",
+                "fail_closed_runtime",
+                &e,
+                None,
+                session_id.as_deref(),
+                "Build Lean 4 kernel with './scripts/build.sh' or set AGENT_GUARD_KERNEL.",
+                exit_code_on_deny,
+            );
+        }
+    };
+
+    let audit_path = match explicit_audit {
+        Some(a) => a.to_path_buf(),
+        None => match default_audit_path(&workspace) {
+            Ok(a) => a,
+            Err(e) => {
+                return emit_deny(
+                    "auditPathError",
+                    "fail_closed_runtime",
+                    &e,
+                    None,
+                    session_id.as_deref(),
+                    "Verify workspace path exists.",
+                    exit_code_on_deny,
+                );
+            }
+        },
+    };
+
+    let mut store = match FenceStore::open(&workspace, &kernel_bin, agents_md, plugins, &audit_path)
+    {
+        Ok(s) => s.with_session(session_id.clone()).with_observe(observe_override),
+        Err(e) => {
+            return emit_deny(
+                "fenceStoreError",
+                "fail_closed_runtime",
+                &e,
+                None,
+                session_id.as_deref(),
+                "Check AGENTS.md syntax via 'agent-guard-proxy check-policy'.",
+                exit_code_on_deny,
+            );
+        }
+    };
+
+    let is_observe = store.is_observe_mode();
+    let has_legacy = compiled_opt.as_ref().map(|c| c.block_count > 0).unwrap_or(true);
+
+    // Expand `apply_patch` into per-file operations; project shell calls for Protocol Mode.
+    let fallback_patch_id = format!("codex-patch-{}", std::process::id());
+    let checks: Vec<(String, Value, String, Value, Option<String>)> = if tool_name == "apply_patch" {
+        match parse_codex_apply_patch(&tool_input) {
+            Ok(ops) => {
+                let base_id = tool_use_id.unwrap_or(&fallback_patch_id);
+                ops.into_iter()
+                    .enumerate()
+                    .map(|(idx, (op, path))| {
+                        let sub_id = Some(format!("{base_id}#{idx}"));
+                        let input = json!({"file_path": path});
+                        (op.to_string(), input.clone(), op.to_string(), input, sub_id)
+                    })
+                    .collect()
+            }
+            Err(e) => {
+                if is_observe {
+                    eprintln!("[agents.lean OBSERVE MODE] {e}");
+                    let out = json!({
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "allow"
+                        }
+                    });
+                    println!("{out}");
+                    return 0;
+                }
+                return emit_deny(
+                    "applyPatchParseError",
+                    "fail_closed_runtime",
+                    &e,
+                    None,
+                    session_id.as_deref(),
+                    "Provide a valid Codex apply_patch block containing '*** Add/Update/Delete File:' headers.",
+                    exit_code_on_deny,
+                );
+            }
+        }
+    } else if is_codex_shell_tool(tool_name) {
+        let proto_spec_opt = crate::protocol::load_spec(&workspace, agents_md).ok().flatten();
+        let enforce_proto_shell = !has_legacy
+            && proto_spec_opt
+                .as_ref()
+                .map(|s| !s.allow_raw_shell)
+                .unwrap_or(false);
+        let (pt, pi) = if let Some(cmd) = tool_input
+            .get("command")
+            .or_else(|| tool_input.get("cmd"))
+            .or_else(|| tool_input.get("CommandLine"))
+            .and_then(|v| v.as_str())
+        {
+            match classify_shell_for_protocol(cmd, base_dir, &workspace, &safe_commands, enforce_proto_shell) {
+                Ok(pair) => pair,
+                Err(reason) if !is_observe => {
+                    return emit_deny(
+                        "safeExecBlocked",
+                        "fail_closed_shell_guard",
+                        &reason,
+                        None,
+                        session_id.as_deref(),
+                        "Use structured apply_patch/read commands, allowlist via safe_commands, or set 'allow_raw_shell: true' only if intentionally unguarded.",
+                        exit_code_on_deny,
+                    );
+                }
+                Err(reason) => {
+                    eprintln!("[agents.lean OBSERVE MODE - WOULD BLOCK] {reason}");
+                    ("Bash".to_string(), tool_input.clone())
+                }
+            }
+        } else {
+            ("Bash".to_string(), tool_input.clone())
+        };
+        vec![(
+            pt,
+            pi,
+            tool_name.to_string(),
+            tool_input.clone(),
+            tool_use_id.map(|s| s.to_string()),
+        )]
+    } else {
+        vec![(
+            tool_name.to_string(),
+            tool_input.clone(),
+            tool_name.to_string(),
+            tool_input.clone(),
+            tool_use_id.map(|s| s.to_string()),
+        )]
+    };
+
+    // 1) Universal Protocol Engine check across every operation in this Codex tool call.
+    // Track any reserved sub-operation IDs so if a later file in a multi-file `apply_patch`
+    // is denied (by Protocol or FenceStore), earlier reservations are released atomically!
+    let mut proto_active = false;
+    let mut reserved_ids: Vec<String> = Vec::new();
+    let release_all_reserved = |ids: &[String]| {
+        for rid in ids {
+            let _ = crate::protocol::release_pending(
+                &workspace,
+                &kernel_bin,
+                agents_md,
+                session_id.as_deref(),
+                rid,
+                explicit_agent,
+            );
+        }
+    };
+
+    for (proto_tool, proto_input, _, _, sub_id) in &checks {
+        match crate::protocol::pre_check_ex(
+            &workspace,
+            &kernel_bin,
+            agents_md,
+            session_id.as_deref(),
+            proto_tool,
+            proto_input,
+            crate::protocol::CallContext {
+                tool_use_id: sub_id.as_deref(),
+                cwd: hook_cwd.as_deref(),
+                agent_id: explicit_agent,
+                wait_approval_secs,
+                now_ts: None,
+            },
+        ) {
+            Ok(Some(dec)) => {
+                proto_active = true;
+                if !dec.allow {
+                    let ids: Vec<&str> = dec.violations.iter().map(|(id, _)| id.as_str()).collect();
+                    let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+                    let message = format!(
+                        "Protocol rule(s) [{}] not satisfied for Codex tool '{tool_name}' -> '{proto_tool}' (log #{}).",
+                        ids.join(", "),
+                        dec.seq
+                    );
+                    if is_observe {
+                        eprintln!(
+                            "[agents.lean OBSERVE MODE - WOULD BLOCK | theorem=checkFast_eq_allowed] {message}"
+                        );
+                    } else {
+                        release_all_reserved(&reserved_ids);
+                        return emit_deny(
+                            "protocolRuleViolated",
+                            "checkFast_eq_allowed",
+                            &message,
+                            None,
+                            session_id.as_deref(),
+                            &hints.join("\n"),
+                            exit_code_on_deny,
+                        );
+                    }
+                } else if let Some(sid) = sub_id {
+                    reserved_ids.push(sid.clone());
+                }
+            }
+            Ok(None) => {}
+            Err(e) if !is_observe => {
+                release_all_reserved(&reserved_ids);
+                return emit_deny(
+                    "protocolError",
+                    "fail_closed_runtime",
+                    &e,
+                    None,
+                    session_id.as_deref(),
+                    "Check the ```agent-protocol block in AGENTS.md via 'agent-guard-proxy check-protocol'.",
+                    exit_code_on_deny,
+                );
+            }
+            Err(e) => eprintln!("[agents.lean OBSERVE MODE] protocol error: {e}"),
+        }
+    }
+
+    if proto_active && !has_legacy {
+        let out = json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow"
+            }
+        });
+        println!("{out}");
+        return 0;
+    }
+
+    // 2) Legacy `agent-guard` microkernel FenceStore check across every operation.
+    for (_, _, fence_tool, fence_input, _) in &checks {
+        match store.eval_tool_with_cwd("codex", fence_tool, fence_input, hook_cwd.as_deref()) {
+            Ok(eval) if eval.decision == "allow" => {}
+            Ok(eval) if is_observe => {
+                if let Some(ref v) = eval.violation {
+                    eprintln!(
+                        "[agents.lean OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
+                        v.theorem, v.code, v.message
+                    );
+                }
+            }
+            Ok(eval) => {
+                release_all_reserved(&reserved_ids);
+                return emit_hook_eval_response(&eval, session_id.as_deref(), exit_code_on_deny);
+            }
+            Err(e) => {
+                release_all_reserved(&reserved_ids);
+                return emit_deny(
+                    "fenceEvalError",
+                    "fail_closed_runtime",
+                    &e,
+                    None,
+                    session_id.as_deref(),
+                    "Verify AGENTS.md policy via 'agent-guard-proxy doctor'.",
+                    exit_code_on_deny,
+                );
+            }
+        }
+    }
+
+    let out = json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow"
+        }
+    });
+    println!("{out}");
+    0
 }
 
 #[cfg(test)]
@@ -1209,7 +2170,54 @@ mod tests {
         assert!(!host_tool_response_succeeded(Some(&json!({}))));
 
         assert!(host_tool_response_succeeded(Some(&json!({"exit_code": 0, "stdout": "test result: ok"}))));
+        assert!(host_tool_response_succeeded(Some(&json!({"metadata": {"exit_code": 0}, "output": "ok"}))));
+        assert!(!host_tool_response_succeeded(Some(&json!({"metadata": {"exit_code": 1}, "output": "fail"}))));
+        assert!(host_tool_response_succeeded(Some(&json!("Exit code: 0\nWall time: 0.3s\nOutput:\nok"))));
+        assert!(!host_tool_response_succeeded(Some(&json!("Exit code: 1\nOutput:\nfailed"))));
         assert!(host_tool_response_succeeded(Some(&json!({"stdout": "29 passed", "stderr": "", "interrupted": false}))));
+    }
+
+    #[test]
+    fn test_parse_codex_apply_patch_and_shell_projection() {
+        let patch = "*** Begin Patch\n\
+*** Add File: src/new_mod.rs\n\
++pub fn hi() {}\n\
+*** Update File: src/old.rs\n\
+*** Move to: src/renamed.rs\n\
+@@ -1 +1 @@\n\
+-a\n\
++b\n\
+*** Delete File: migrations/001.sql\n\
+*** End Patch\n";
+        let ops = parse_codex_apply_patch(&json!({"patch": patch})).unwrap();
+        assert_eq!(
+            ops,
+            vec![
+                ("Write", "src/new_mod.rs".to_string()),
+                ("Edit", "src/old.rs".to_string()),
+                ("Delete", "src/old.rs".to_string()),
+                ("Write", "src/renamed.rs".to_string()),
+                ("Delete", "migrations/001.sql".to_string()),
+            ]
+        );
+        // Plain string tool_input also supported
+        let ops_str = parse_codex_apply_patch(&json!("*** Begin Patch\n*** Update File: README.md\n*** End Patch")).unwrap();
+        assert_eq!(ops_str, vec![("Edit", "README.md".to_string())]);
+        // Empty / invalid patch fails closed
+        assert!(parse_codex_apply_patch(&json!({"patch": "not a patch"})).is_err());
+        assert!(parse_codex_apply_patch(&json!({})).is_err());
+
+        // Safe-Exec shell projection for Codex Protocol Mode
+        let ws = std::env::temp_dir();
+        let (t1, a1) = project_codex_shell_for_protocol("cat src/app.rs", &ws, &ws, &[]).unwrap();
+        assert_eq!(t1, "Read");
+        assert_eq!(a1["file_path"], "src/app.rs");
+
+        let (t2, a2) =
+            project_codex_shell_for_protocol("git push origin main", &ws, &ws, &[]).unwrap();
+        assert_eq!(t2, "git_push");
+        assert_eq!(a2["branch"], "main");
+        assert_eq!(a2["force"], false);
     }
 
     #[test]

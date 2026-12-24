@@ -46,7 +46,7 @@ pub fn run_watch_cockpit(
     let enforce_mode = st["enforceMode"].as_str().unwrap_or("enforce");
     let phase = st["state"]["phase"].as_str().unwrap_or("unrestricted");
 
-    println!("=== LeanAgentGuard Live Operator Cockpit (Zero-Daemon) ===");
+    println!("=== Agents.lean Live Operator Cockpit (Zero-Daemon) ===");
     println!("Workspace : {}", workspace.display());
     println!("Mode      : {enforce_mode} | Phase: {phase}");
     if let Some(sf) = session_filter {
@@ -142,7 +142,7 @@ pub fn run_watch_cockpit(
 
     stop_flag.store(true, Ordering::Relaxed);
     let _ = poller.join();
-    println!("Closed LeanAgentGuard cockpit.");
+    println!("Closed Agents.lean cockpit.");
     Ok(())
 }
 

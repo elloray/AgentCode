@@ -802,12 +802,15 @@ fn maybe_auto_protect(
     agents_md_path: Option<&Path>,
 ) -> Result<bool, String> {
     // Also self-protect local hook & MCP wiring files if they exist in the workspace
-    // so an agent cannot silently remove the guard hooks from `.claude/` / `.cursor/` / `.gemini/`.
+    // so an agent cannot silently remove the guard hooks from `.claude/` / `.codex/` / `.cursor/` / `.gemini/`.
     for rel in [
         ".claude/settings.json",
+        ".codex/hooks.json",
+        ".codex/config.toml",
         ".cursor/hooks.json",
         ".cursor/mcp.json",
         ".gemini/settings.json",
+        ".git/hooks",
     ] {
         let candidate = workspace.join(rel);
         if candidate.exists() {

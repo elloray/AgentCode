@@ -7,8 +7,8 @@ Works with **LangGraph**, **OpenAI Agents SDK**, **CrewAI**, **AutoGen**, or any
 ## Install
 
 ```sh
-# 1. Install LeanAgentGuard binaries (~4.5 MB total, zero daemon)
-curl -fsSL https://raw.githubusercontent.com/elloray/AgentCode/main/scripts/install.sh | sh
+# 1. Install agents.lean binaries (~5.5 MB total, zero daemon)
+curl -fsSL https://raw.githubusercontent.com/elloray/agents.lean/main/scripts/install.sh | sh
 
 # 2. Install the Python SDK from this repo (or copy lean_agent_guard.py directly — zero deps!)
 pip install ./sdk/python
@@ -17,9 +17,9 @@ pip install ./sdk/python
 ## Quick Start
 
 ```python
-from lean_agent_guard import LeanAgentGuard, ProtocolBlockedError
+from lean_agent_guard import AgentsLean, ProtocolBlockedError
 
-with LeanAgentGuard(workspace=".", session="task-42", agent="email-worker") as guard:
+with AgentsLean(workspace=".", session="task-42", agent="email-worker") as guard:
     @guard.tool("create_draft")
     def create_draft(subject: str, body: str):
         return {"draftId": "dr-001", "subject": subject}

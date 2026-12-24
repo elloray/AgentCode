@@ -130,7 +130,7 @@ fn render_markdown_report(
     }
 
     let mut out = String::new();
-    out.push_str("# LeanAgentGuard Verifiable Execution Proof Certificate\n\n");
+    out.push_str("# Agents.lean Verifiable Execution Proof Certificate\n\n");
     out.push_str("> **VERDICT: PASS** — Cryptographic SHA-256 hash chain intact & 100% independently replayed by the compiled Lean 4 microkernel.\n\n");
     if observed_denies > 0 {
         out.push_str(&format!(
@@ -216,7 +216,7 @@ fn render_html_report(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>LeanAgentGuard Verifiable Execution Proof</title>
+<title>Agents.lean Verifiable Execution Proof</title>
 <style>
   :root {{ --bg:#0b1020; --card:#131a2e; --border:#253052; --text:#e6edf7; --muted:#93a3be; --green:#22c55e; --red:#ef4444; --blue:#60a5fa; }}
   body {{ margin:0; padding:32px; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }}
@@ -243,7 +243,7 @@ fn render_html_report(
 <div class="wrap">
   <div class="banner">
     <span class="pill">VERIFIED BY LEAN 4 MICROKERNEL</span>
-    <h1>LeanAgentGuard Execution Proof Certificate</h1>
+    <h1>Agents.lean Execution Proof Certificate</h1>
     <div style="color:var(--muted);font-size:13px;">Policy: <code>{}</code></div>
     <div style="margin-top:8px;">SHA-256 Head: <span class="hash">{}</span></div>
   </div>

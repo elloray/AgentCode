@@ -1,5 +1,5 @@
 /**
- * LeanAgentGuard Zero-Dependency TypeScript / Node.js SDK.
+ * Agents.lean Zero-Dependency TypeScript / Node.js SDK.
  *
  * Wraps the long-lived `agent-guard-proxy protocol-serve` NDJSON sidecar (backed by the
  * compiled Lean 4 universal protocol kernel) so any TypeScript / Node.js agent
@@ -51,6 +51,7 @@ export interface CallOptions {
   session?: string;
   agent?: string;
   waitApprovalSecs?: number;
+  ts?: number;
   throwOnBlock?: boolean;
 }
 
@@ -62,7 +63,7 @@ export class ProtocolBlockedError extends Error {
   constructor(tool: string, violations: Violation[], seq?: number) {
     const ids = violations.map((v) => v.id).join(", ");
     const hints = violations.map((v) => v.hint).join("; ");
-    super(`[BLOCKED by LeanAgentGuard] tool='${tool}' violated [${ids}] (log #${seq ?? "?"}): ${hints}`);
+    super(`[BLOCKED by Agents.lean] tool='${tool}' violated [${ids}] (log #${seq ?? "?"}): ${hints}`);
     this.name = "ProtocolBlockedError";
     this.tool = tool;
     this.violations = violations;
@@ -173,6 +174,7 @@ export class LeanAgentGuard {
     if (agent) req.agent = agent;
     if (opts.toolUseId) req.toolUseId = opts.toolUseId;
     if (waitApprovalSecs !== undefined) req.waitApprovalSecs = waitApprovalSecs;
+    if (opts.ts !== undefined) req.ts = opts.ts;
 
     const resp = await this.send<PreCheckResult>(req);
     if (opts.throwOnBlock && !resp.allow) {
@@ -185,7 +187,7 @@ export class LeanAgentGuard {
     tool: string,
     args: Record<string, unknown> = {},
     response: unknown = { ok: true },
-    opts: Pick<CallOptions, "toolUseId" | "session" | "agent"> = {}
+    opts: Pick<CallOptions, "toolUseId" | "session" | "agent" | "ts"> = {}
   ): Promise<PostCommitResult> {
     const req: Record<string, unknown> = { cmd: "postCommit", tool, args, response };
     const session = opts.session ?? this.session;
@@ -193,6 +195,7 @@ export class LeanAgentGuard {
     if (session) req.session = session;
     if (agent) req.agent = agent;
     if (opts.toolUseId) req.toolUseId = opts.toolUseId;
+    if (opts.ts !== undefined) req.ts = opts.ts;
     return this.send<PostCommitResult>(req);
   }
 
@@ -211,13 +214,14 @@ export class LeanAgentGuard {
   public async hostSignal(
     signal: string,
     args: Record<string, unknown> = {},
-    opts: Pick<CallOptions, "session" | "agent"> = {}
+    opts: Pick<CallOptions, "session" | "agent" | "ts"> = {}
   ): Promise<Record<string, unknown>> {
     const req: Record<string, unknown> = { cmd: "hostSignal", signal, args };
     const session = opts.session ?? this.session;
     const agent = opts.agent ?? this.agent;
     if (session) req.session = session;
     if (agent) req.agent = agent;
+    if (opts.ts !== undefined) req.ts = opts.ts;
     return this.send(req);
   }
 
@@ -269,3 +273,6 @@ export class LeanAgentGuard {
     };
   }
 }
+
+/** Canonical alias matching the Agents.lean project name (while preserving LeanAgentGuard). */
+export { LeanAgentGuard as AgentsLean };

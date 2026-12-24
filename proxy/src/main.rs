@@ -8,6 +8,7 @@ mod hook;
 mod kernel_client;
 mod mcp;
 mod nl_draft;
+mod os_sandbox;
 mod policy_diff;
 mod protocol;
 mod report;
@@ -35,19 +36,22 @@ fn usage() -> &'static str {
     "Usage:
   Zero-Config Setup, Natural-Language Auto-Formalizer & Help:
     agent-guard-proxy draft        [--workspace <DIR>] [--kernel <BIN>] [--from-file <FILE>] [--llm-prompt] [--out <FILE>] [--append] [\"<RULES_TEXT>\"]
-    agent-guard-proxy init         [--workspace <DIR>] [--profile <coding|research|db-readonly|ops-strict|minimal>] [--global] [--out <FILE>] [--append]
-    agent-guard-proxy setup-claude [--workspace <DIR>] [--kernel <BIN>] [--write]
-    agent-guard-proxy setup-cursor [--workspace <DIR>] [--kernel <BIN>] [--write]
-    agent-guard-proxy setup-gemini [--workspace <DIR>] [--kernel <BIN>] [--write]
+    agent-guard-proxy init         [--workspace <DIR>] [--profile <protocol|browser|work|coding|research|db-readonly|ops-strict|minimal>] [--global] [--out <FILE>] [--append]
+    agent-guard-proxy setup-claude [--workspace <DIR>] [--kernel <BIN>] [--write] [--portable]
+    agent-guard-proxy setup-codex  [--workspace <DIR>] [--kernel <BIN>] [--write] [--portable]
+    agent-guard-proxy setup-cursor [--workspace <DIR>] [--kernel <BIN>] [--write] [--portable]
+    agent-guard-proxy setup-gemini [--workspace <DIR>] [--kernel <BIN>] [--write] [--portable]
     agent-guard-proxy doctor       [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
     agent-guard-proxy syntax
 
   Runtime Fence, Microkernel Plugins & Human Checkpoints (Zero-Daemon flock Store + Multi-Agent Hooks + MCP):
     agent-guard-proxy hook         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--exit-code-on-deny]
     agent-guard-proxy post-hook    [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>]
+    agent-guard-proxy codex-hook   [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--exit-code-on-deny]
     agent-guard-proxy cursor-hook  [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--exit-code-on-deny]
     agent-guard-proxy gemini-hook  [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--exit-code-on-deny]
-    agent-guard-proxy exec         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] -- <CMD...>
+    agent-guard-proxy exec         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--os-sandbox] [--observe] -- <CMD...>
+    agent-guard-proxy sandbox-profile [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>]
     agent-guard-proxy watch        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--once]
     agent-guard-proxy proxy        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--standalone] -- <MCP_CMD...>
     agent-guard-proxy phase        [--workspace <DIR>] [--session <ID>] <unrestricted|explore|implement|verify|release>
@@ -65,7 +69,7 @@ fn usage() -> &'static str {
     agent-guard-proxy sessions     [--workspace <DIR>]
     agent-guard-proxy reset        [--workspace <DIR>] [--session <ID>] [--clear-audit]
     agent-guard-proxy verify-audit [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--agents-md <FILE>] [--audit-log <FILE>]
-    agent-guard-proxy verify-protocol [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--audit-log <PROTOCOL_LOG>]
+    agent-guard-proxy verify-protocol [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--agents-md <FILE>] [--audit-log <PROTOCOL_LOG>] [--any-policy]
     agent-guard-proxy check-protocol  [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
     agent-guard-proxy preview-protocol [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
     agent-guard-proxy suggest-rules   [--workspace <DIR>] [--session <ID>] [--audit-log <PROTOCOL_LOG>]
@@ -142,6 +146,29 @@ fn main() {
             flags.audit_log.as_deref(),
             flags.session.as_deref(),
             flags.agent_id.as_deref(),
+        );
+        std::process::exit(code);
+    }
+
+    if args[0] == "codex-hook" {
+        let flags = match parse_common_flags(&args[1..]) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("codex-hook flag error: {e}");
+                std::process::exit(2);
+            }
+        };
+        let code = hook::run_codex_hook(
+            flags.explicit_workspace.as_deref(),
+            flags.kernel.as_deref(),
+            flags.agents_md.as_deref(),
+            &flags.plugins,
+            flags.audit_log.as_deref(),
+            flags.session.as_deref(),
+            flags.agent_id.as_deref(),
+            flags.wait_approval_secs,
+            flags.observe,
+            flags.exit_code_on_deny,
         );
         std::process::exit(code);
     }
@@ -234,11 +261,13 @@ fn main() {
         "protocol-report" => cmd_protocol_report(&args[1..]),
         "protocol-serve" => cmd_protocol_serve(&args[1..]),
         "protocol-presets" => cmd_protocol_presets(&args[1..]),
+        "sandbox-profile" => cmd_sandbox_profile(&args[1..]),
         "report" => cmd_report(&args[1..]),
         "policy-diff" => cmd_policy_diff(&args[1..]),
         "simulate" => cmd_simulate(&args[1..]),
         "repl" => cmd_repl(&args[1..]),
         "setup-claude" => cmd_setup_claude(&args[1..]),
+        "setup-codex" => cmd_setup_codex(&args[1..]),
         "setup-cursor" => cmd_setup_cursor(&args[1..]),
         "setup-gemini" => cmd_setup_gemini(&args[1..]),
         "list-plugins" => cmd_list_plugins(&args[1..]),
@@ -296,9 +325,12 @@ struct CommonFlags {
     append: bool,
     llm_prompt: bool,
     protocol_mode: bool,
+    os_sandbox: bool,
     observe: bool,
     once: bool,
     global: bool,
+    portable: bool,
+    any_policy: bool,
     positional: Vec<String>,
     upstream: Vec<String>,
 }
@@ -331,9 +363,12 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
     let mut append = false;
     let mut llm_prompt = false;
     let mut protocol_mode = false;
+    let mut os_sandbox = false;
     let mut observe = false;
     let mut once = false;
     let mut global = false;
+    let mut portable = false;
+    let mut any_policy = false;
     let mut positional: Vec<String> = Vec::new();
     let mut upstream: Vec<String> = Vec::new();
 
@@ -485,9 +520,12 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
             "--append" => append = true,
             "--llm-prompt" => llm_prompt = true,
             "--protocol" => protocol_mode = true,
+            "--os-sandbox" => os_sandbox = true,
             "--observe" => observe = true,
             "--once" => once = true,
             "--global" => global = true,
+            "--portable" => portable = true,
+            "--any-policy" => any_policy = true,
             "--" => {
                 upstream = args[i + 1..].to_vec();
                 break;
@@ -530,9 +568,12 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
         append,
         llm_prompt,
         protocol_mode,
+        os_sandbox,
         observe,
         once,
         global,
+        portable,
+        any_policy,
         positional,
         upstream,
     })
@@ -612,7 +653,7 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
             let mut store = open_store(&flags)?;
             let st = store.status()?;
             println!(
-                "LeanAgentGuard runs in zero-daemon mode (0 background processes; state synchronized atomically via POSIX flock).\n\
+                "Agents.lean runs in zero-daemon mode (0 background processes; state synchronized atomically via POSIX flock).\n\
                  No background daemon needs to be started.\n{}",
                 serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?
             );
@@ -625,7 +666,7 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
                 }
             }
             println!(
-                "LeanAgentGuard runs in zero-daemon mode (0 background processes running). Any legacy socket file has been cleaned up."
+                "Agents.lean runs in zero-daemon mode (0 background processes running). Any legacy socket file has been cleaned up."
             );
             Ok(())
         }
@@ -757,7 +798,7 @@ fn cmd_run_test(args: &[String]) -> Result<(), String> {
     }
 
     println!(
-        "[LeanAgentGuard Host] Running verified test command: {}",
+        "[Agents.lean Host] Running verified test command: {}",
         flags.upstream.join(" ")
     );
     let status = Command::new(&flags.upstream[0])
@@ -784,7 +825,7 @@ fn cmd_run_test(args: &[String]) -> Result<(), String> {
             json!({"command": flags.upstream.join(" ")}),
         );
     }
-    println!("[LeanAgentGuard Host] Tests passed! Recorded trusted HostEvent.recordTestPass:\n{resp}");
+    println!("[Agents.lean Host] Tests passed! Recorded trusted HostEvent.recordTestPass:\n{resp}");
     Ok(())
 }
 
@@ -820,7 +861,7 @@ fn cmd_run_milestone(args: &[String]) -> Result<(), String> {
         return Err("missing command after '--'".to_string());
     }
     println!(
-        "[LeanAgentGuard Host] Running verified milestone '{name}': {}",
+        "[Agents.lean Host] Running verified milestone '{name}': {}",
         flags.upstream.join(" ")
     );
     let status = Command::new(&flags.upstream[0])
@@ -835,7 +876,7 @@ fn cmd_run_milestone(args: &[String]) -> Result<(), String> {
     }
     let mut store = open_store(&flags)?;
     let resp = store.record_milestone(name)?;
-    println!("[LeanAgentGuard Host] Milestone '{name}' verified & recorded:\n{resp}");
+    println!("[Agents.lean Host] Milestone '{name}' verified & recorded:\n{resp}");
     Ok(())
 }
 
@@ -908,7 +949,7 @@ fn cmd_policy_diff(args: &[String]) -> Result<(), String> {
         .ok_or("missing required '--head <NEW_AGENTS.md>'")?;
 
     let diff = policy_diff::run_policy_diff(&flags.workspace, &kernel_bin, base, head)?;
-    println!("=== LeanAgentGuard Monotonic Policy Regression Check ===");
+    println!("=== Agents.lean Monotonic Policy Regression Check ===");
     println!("Base : {}", base.display());
     println!("Head : {}\n", head.display());
 
@@ -1047,7 +1088,7 @@ fn cmd_verify_audit(args: &[String]) -> Result<(), String> {
     let plugins = merge_plugins(&compiled.plugins, &flags.plugins);
 
     let report = verify_audit_trace(&audit_path, &kernel_bin, &compiled.policy, &plugins)?;
-    println!("=== LeanAgentGuard Offline Audit Verification ===");
+    println!("=== Agents.lean Offline Audit Verification ===");
     println!("Audit trace    : {}", audit_path.display());
     println!("Policy source  : {}", compiled.source_file);
     println!("Total entries  : {}", report.total_entries);
@@ -1068,8 +1109,14 @@ fn cmd_verify_protocol(args: &[String]) -> Result<(), String> {
         Some(p) => p.clone(),
         None => protocol::log_path(&flags.workspace, flags.session.as_deref())?,
     };
-    let r = protocol::verify_log(&log, &kernel_bin)?;
-    println!("=== LeanAgentGuard Protocol Replay ===");
+    let expected_hash = if flags.any_policy {
+        None
+    } else {
+        protocol::load_spec(&flags.workspace, flags.agents_md.as_deref())?
+            .map(|s| s.hash)
+    };
+    let r = protocol::verify_log_with_expected_policy(&log, &kernel_bin, expected_hash.as_deref())?;
+    println!("=== agents.lean Protocol Replay ===");
     println!("Log            : {}", log.display());
     println!("Entries        : {}", r.entries);
     println!("Rule versions  : {}", r.policies);
@@ -1099,7 +1146,7 @@ fn cmd_preview_protocol(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
     let resp = protocol::preview_protocol(&flags.workspace, &kernel_bin, flags.agents_md.as_deref())?;
-    println!("=== LeanAgentGuard Live Counterexample Rule Preview ===");
+    println!("=== Agents.lean Live Counterexample Rule Preview ===");
     println!("Source      : {}", resp["source"].as_str().unwrap_or("?"));
     println!("Policy Hash : {}", resp["policyHash"].as_str().unwrap_or("?"));
     println!("Rules       : {}\n", resp["ruleCount"].as_u64().unwrap_or(0));
@@ -1134,7 +1181,7 @@ fn cmd_suggest_rules(args: &[String]) -> Result<(), String> {
         None => protocol::log_path(&flags.workspace, flags.session.as_deref())?,
     };
     let resp = protocol::suggest_rules(&log)?;
-    println!("=== LeanAgentGuard Empirical Rule Suggester ===");
+    println!("=== Agents.lean Empirical Rule Suggester ===");
     println!("Analyzed Log: {}\n", resp["log"].as_str().unwrap_or("?"));
     if let Some(ev) = resp["evidence"].as_array() {
         if ev.is_empty() {
@@ -1178,7 +1225,7 @@ fn cmd_check_protocol(args: &[String]) -> Result<(), String> {
     let resp = protocol::audit_spec(&flags.workspace, &kernel_bin, flags.agents_md.as_deref())?;
     let ok = resp["ok"].as_bool().unwrap_or(false);
     let rule_count = resp["rules"].as_array().map(|a| a.len()).unwrap_or(0);
-    println!("=== LeanAgentGuard Universal Protocol Static Audit ===");
+    println!("=== Agents.lean Universal Protocol Static Audit ===");
     println!("Source        : {}", resp["source"].as_str().unwrap_or("?"));
     println!("Policy Hash   : {}", resp["policyHash"].as_str().unwrap_or("?"));
     println!("Expanded Rules: {rule_count}");
@@ -1329,7 +1376,7 @@ fn cmd_protocol_presets(args: &[String]) -> Result<(), String> {
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
     let mut kernel = KernelClient::spawn_raw(&kernel_bin)?;
     let resp = kernel.protocol_presets()?;
-    println!("=== LeanAgentGuard Universal Protocol Presets (`presets:` in ```agent-protocol) ===");
+    println!("=== Agents.lean Universal Protocol Presets (`presets:` in ```agent-protocol) ===");
     if let Some(arr) = resp["presets"].as_array() {
         for p in arr {
             println!(
@@ -1339,6 +1386,39 @@ fn cmd_protocol_presets(args: &[String]) -> Result<(), String> {
             );
         }
     }
+    Ok(())
+}
+
+fn cmd_sandbox_profile(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let compiled = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())?;
+    let fence_st = open_store(&flags).ok().and_then(|mut s| s.status().ok());
+    let proto_st = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)
+        .ok()
+        .and_then(|kb| {
+            protocol::status_summary(
+                &flags.workspace,
+                &kb,
+                flags.agents_md.as_deref(),
+                flags.session.as_deref(),
+            )
+            .ok()
+        });
+    let pol = os_sandbox::derive_policy_from_lean_state(
+        &flags.workspace,
+        fence_st.as_ref(),
+        proto_st.as_ref(),
+        &compiled.policy.protected_paths,
+    );
+    println!("=== Agents.lean Live OS Sandbox Profile ===");
+    println!("Backend         : {}", os_sandbox::backend_name());
+    println!("Workspace Root  : {}", pol.workspace_root.display());
+    println!("Derived State   : {}", pol.reason_summary);
+    println!("Writable Roots  : {:?}", pol.writable_paths);
+    println!("Denied Writes   : {} protected path(s)", pol.denied_write_paths.len());
+    println!("Outbound Network: {}", if pol.allow_network { "ALLOW" } else { "DENY (secret-tainted)" });
+    let sbpl = os_sandbox::render_macos_sbpl(&pol)?;
+    println!("\n--- Seatbelt SBPL Profile ---\n{sbpl}");
     Ok(())
 }
 
@@ -1368,9 +1448,19 @@ fn cmd_setup_claude(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
     if flags.write {
-        cli_ux::write_claude_settings(&flags.workspace, &kernel_bin)
+        cli_ux::write_claude_settings(&flags.workspace, &kernel_bin, flags.portable)
     } else {
-        hook::print_claude_setup(&flags.workspace, &kernel_bin)
+        hook::print_claude_setup(&flags.workspace, &kernel_bin, flags.portable)
+    }
+}
+
+fn cmd_setup_codex(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    if flags.write {
+        cli_ux::write_codex_settings(&flags.workspace, &kernel_bin, flags.portable)
+    } else {
+        cli_ux::print_codex_setup(&flags.workspace, &kernel_bin, flags.portable)
     }
 }
 
@@ -1378,9 +1468,9 @@ fn cmd_setup_cursor(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
     if flags.write {
-        cli_ux::write_cursor_settings(&flags.workspace, &kernel_bin)
+        cli_ux::write_cursor_settings(&flags.workspace, &kernel_bin, flags.portable)
     } else {
-        cli_ux::print_cursor_setup(&flags.workspace, &kernel_bin)
+        cli_ux::print_cursor_setup(&flags.workspace, &kernel_bin, flags.portable)
     }
 }
 
@@ -1388,9 +1478,9 @@ fn cmd_setup_gemini(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
     if flags.write {
-        cli_ux::write_gemini_settings(&flags.workspace, &kernel_bin)
+        cli_ux::write_gemini_settings(&flags.workspace, &kernel_bin, flags.portable)
     } else {
-        cli_ux::print_gemini_setup(&flags.workspace, &kernel_bin)
+        cli_ux::print_gemini_setup(&flags.workspace, &kernel_bin, flags.portable)
     }
 }
 
@@ -1433,7 +1523,7 @@ fn cmd_exec(args: &[String]) -> i32 {
     let mut store = match open_store(&flags) {
         Ok(s) => s.with_observe(flags.observe),
         Err(e) => {
-            eprintln!("[BLOCKED by LeanAgentGuard | fail-closed] {e}");
+            eprintln!("[BLOCKED by Agents.lean | fail-closed] {e}");
             return 126;
         }
     };
@@ -1460,6 +1550,7 @@ fn cmd_exec(args: &[String]) -> i32 {
                 cwd: None,
                 agent_id: flags.agent_id.as_deref(),
                 wait_approval_secs: flags.wait_approval_secs,
+                now_ts: None,
             },
         ) {
             Ok(Some(dec)) => {
@@ -1468,7 +1559,7 @@ fn cmd_exec(args: &[String]) -> i32 {
                     let ids: Vec<&str> = dec.violations.iter().map(|(i, _)| i.as_str()).collect();
                     let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
                     eprintln!(
-                        "[BLOCKED by LeanAgentGuard | theorem=checkFast_eq_allowed | code=protocolRuleViolated]\nReason: Protocol rule(s) [{}] not satisfied.\nRepair Hint: {}",
+                        "[BLOCKED by Agents.lean | theorem=checkFast_eq_allowed | code=protocolRuleViolated]\nReason: Protocol rule(s) [{}] not satisfied.\nRepair Hint: {}",
                         ids.join(", "),
                         hints.join("\n")
                     );
@@ -1477,7 +1568,7 @@ fn cmd_exec(args: &[String]) -> i32 {
             }
             Ok(None) => {}
             Err(e) if !is_observe => {
-                eprintln!("[BLOCKED by LeanAgentGuard | fail-closed] {e}");
+                eprintln!("[BLOCKED by Agents.lean | fail-closed] {e}");
                 return 126;
             }
             Err(_) => {}
@@ -1490,7 +1581,7 @@ fn cmd_exec(args: &[String]) -> i32 {
             Ok(eval) if is_observe => {
                 if let Some(ref v) = eval.violation {
                     eprintln!(
-                        "[LeanAgentGuard OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
+                        "[Agents.lean OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
                         v.theorem, v.code, v.message
                     );
                 }
@@ -1498,33 +1589,72 @@ fn cmd_exec(args: &[String]) -> i32 {
             Ok(eval) => {
                 if let Some(v) = &eval.violation {
                     eprintln!(
-                        "[BLOCKED by LeanAgentGuard | theorem={} | code={}]\nReason: {}\nRepair Hint: {}",
+                        "[BLOCKED by Agents.lean | theorem={} | code={}]\nReason: {}\nRepair Hint: {}",
                         v.theorem, v.code, v.message, v.repair_hint
                     );
                     if let Some(ref tag) = v.needed_approval {
                         eprintln!("Approve once: agent-guard-proxy approve {tag}");
                     }
                 } else {
-                    eprintln!("[BLOCKED by LeanAgentGuard] Command denied.");
+                    eprintln!("[BLOCKED by Agents.lean] Command denied.");
                 }
                 return 126;
             }
             Err(e) => {
-                eprintln!("[BLOCKED by LeanAgentGuard | fail-closed] {e}");
+                eprintln!("[BLOCKED by Agents.lean | fail-closed] {e}");
                 return 126;
             }
         }
     }
 
-    let status = match Command::new(&flags.upstream[0])
-        .args(&flags.upstream[1..])
-        .current_dir(&flags.workspace)
-        .status()
-    {
-        Ok(st) => st,
-        Err(e) => {
-            eprintln!("failed to launch '{}': {e}", flags.upstream[0]);
-            return 127;
+    let status = if flags.os_sandbox {
+        let compiled_for_sb = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())
+            .ok();
+        let protected_paths = compiled_for_sb
+            .as_ref()
+            .map(|c| c.policy.protected_paths.as_slice())
+            .unwrap_or(&[]);
+        let fence_st = store.status().ok();
+        let proto_st = kb_opt.as_ref().and_then(|kb| {
+            protocol::status_summary(
+                &flags.workspace,
+                kb,
+                flags.agents_md.as_deref(),
+                flags.session.as_deref(),
+            )
+            .ok()
+        });
+        let sb_pol = os_sandbox::derive_policy_from_lean_state(
+            &flags.workspace,
+            fence_st.as_ref(),
+            proto_st.as_ref(),
+            protected_paths,
+        );
+        eprintln!(
+            "[Agents.lean OS-Sandbox] backend={} | {} | denied_writes={} | network={}",
+            os_sandbox::backend_name(),
+            sb_pol.reason_summary,
+            sb_pol.denied_write_paths.len(),
+            if sb_pol.allow_network { "allow" } else { "BLOCKED" }
+        );
+        match os_sandbox::run_command_sandboxed(&flags.upstream, &flags.workspace, &sb_pol) {
+            Ok(st) => st,
+            Err(e) => {
+                eprintln!("[BLOCKED by Agents.lean OS-Sandbox | fail-closed] {e}");
+                return 126;
+            }
+        }
+    } else {
+        match Command::new(&flags.upstream[0])
+            .args(&flags.upstream[1..])
+            .current_dir(&flags.workspace)
+            .status()
+        {
+            Ok(st) => st,
+            Err(e) => {
+                eprintln!("failed to launch '{}': {e}", flags.upstream[0]);
+                return 127;
+            }
         }
     };
 
@@ -1544,6 +1674,7 @@ fn cmd_exec(args: &[String]) -> i32 {
                     cwd: None,
                     agent_id: flags.agent_id.as_deref(),
                     wait_approval_secs: None,
+                    now_ts: None,
                 },
             );
         }
@@ -1562,7 +1693,7 @@ fn cmd_exec(args: &[String]) -> i32 {
                 );
             }
             eprintln!(
-                "[LeanAgentGuard] Verified test command '{matched}' succeeded (exit 0) -> recorded HostEvent.recordTestPass."
+                "[Agents.lean] Verified test command '{matched}' succeeded (exit 0) -> recorded HostEvent.recordTestPass."
             );
         }
     }
@@ -1576,7 +1707,7 @@ fn cmd_list_plugins(args: &[String]) -> Result<(), String> {
     let mut kernel = KernelClient::spawn_raw(&kernel_bin)?;
     let resp = kernel.list_plugins()?;
 
-    println!("=== LeanAgentGuard Zero-Opinion Microkernel: Composable Atomic Plugins (`use:`) ===");
+    println!("=== Agents.lean Zero-Opinion Microkernel: Composable Atomic Plugins (`use:`) ===");
     if let Some(arr) = resp.get("atomicPlugins").and_then(|v| v.as_array()) {
         for p in arr {
             let id = p["id"].as_str().unwrap_or("?");
@@ -1726,7 +1857,7 @@ fn cmd_proxy(args: &[String]) -> Result<(), String> {
     if flags.standalone {
         let mut kernel = KernelClient::spawn(&kernel_bin, &compiled.policy, &plugins)?;
         eprintln!(
-            "[LeanAgentGuard] Standalone MCP proxy | policy={} | extends={:?} | rules={} | plugins={:?}",
+            "[Agents.lean] Standalone MCP proxy | policy={} | extends={:?} | rules={} | plugins={:?}",
             compiled.source_file,
             compiled.policy.extends,
             compiled.policy.custom_rules.len(),
@@ -1750,7 +1881,7 @@ fn cmd_proxy(args: &[String]) -> Result<(), String> {
             "enforce"
         };
         eprintln!(
-            "[LeanAgentGuard] Zero-daemon bidirectional MCP proxy (mode={eff_mode} | flock={}) | policy={}",
+            "[Agents.lean] Zero-daemon bidirectional MCP proxy (mode={eff_mode} | flock={}) | policy={}",
             fence.lock_path().display(),
             compiled.source_file
         );
@@ -1766,7 +1897,7 @@ fn cmd_demo(args: &[String]) -> Result<(), String> {
     let plugins = merge_plugins(&compiled.plugins, &flags.plugins);
     let mut kernel = KernelClient::spawn(&kernel_bin, &compiled.policy, &plugins)?;
 
-    println!("=== LeanAgentGuard End-to-End AGENTS.md Verification Demo ===");
+    println!("=== Agents.lean End-to-End AGENTS.md Verification Demo ===");
     println!("Policy source          : {}", compiled.source_file);
     println!("AGENTS.md rule blocks  : {}", compiled.block_count);
     println!("Extends                : {:?}", compiled.policy.extends);
@@ -1852,7 +1983,7 @@ fn cmd_demo_layers(args: &[String]) -> Result<(), String> {
     let compiled = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())?;
     let plugins = merge_plugins(&compiled.plugins, &flags.plugins);
 
-    println!("=== LeanAgentGuard 3-Layer Verification Demo ===");
+    println!("=== Agents.lean 3-Layer Verification Demo ===");
     println!("Policy source  : {}", compiled.source_file);
     println!("Layer 1 extends: {:?}", compiled.policy.extends);
     println!("Layer 2 rules  : {}", compiled.policy.custom_rules.len());
@@ -2011,7 +2142,7 @@ fn cmd_demo_fence(args: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(&demo_dir).map_err(|e| e.to_string())?;
     let audit_path = demo_dir.join("demo-fence.jsonl");
 
-    println!("=== LeanAgentGuard Live Runtime Fence Demo (Zero-Daemon flock Store) ===");
+    println!("=== Agents.lean Live Runtime Fence Demo (Zero-Daemon flock Store) ===");
     println!("Workspace : {}", flags.workspace.display());
     println!("Audit log : {}\n", audit_path.display());
 
@@ -2178,7 +2309,7 @@ protect_paths:
     std::fs::write(&policy_path, lh_policy_md).map_err(|e| e.to_string())?;
     let compiled = load_policy_for_workspace(&flags.workspace, Some(&policy_path))?;
 
-    println!("=== LeanAgentGuard Long-Horizon Temporal Runtime Fence Demo (Zero-Daemon) ===");
+    println!("=== Agents.lean Long-Horizon Temporal Runtime Fence Demo (Zero-Daemon) ===");
     println!("Workspace  : {}", flags.workspace.display());
     println!("Initial    : phase=explore | max_modified_files=2 | max_consecutive_same_file_writes=3");
     println!("Audit log  : {}\n", audit_path.display());
@@ -2316,7 +2447,7 @@ fn cmd_demo_microkernel(args: &[String]) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&demo_dir);
     std::fs::create_dir_all(&demo_dir).map_err(|e| e.to_string())?;
 
-    println!("=== LeanAgentGuard v1.0 Zero-Opinion Microkernel Demo ===\n");
+    println!("=== Agents.lean v1.0 Zero-Opinion Microkernel Demo ===\n");
 
     // --- PART A: Pure Microkernel Research Agent (ZERO forced coding/taint/workspace axioms!) ---
     println!("--- Part A: Research Agent (use: [net/host-allowlist, db/readonly, guard/step-budget]) ---");
@@ -2524,7 +2655,7 @@ max_steps: 100
     std::fs::write(&weaker_path, weaker_md).map_err(|e| e.to_string())?;
     let compiled = load_policy_for_workspace(&flags.workspace, Some(&pol_path))?;
 
-    println!("=== LeanAgentGuard v1.1+ Full-Optimization E2E Demo (Zero-Daemon) ===\n");
+    println!("=== Agents.lean v1.1+ Full-Optimization E2E Demo (Zero-Daemon) ===\n");
 
     let mut client = FenceStore::open(
         &flags.workspace,

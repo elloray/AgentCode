@@ -5,7 +5,7 @@ namespace AgentGuard
 /-!
 # Atomic Law-Carrying Guard Plugins (`AtomicPlugins.lean`)
 
-Every safety discipline in LeanAgentGuard is implemented as an **independent,
+Every safety discipline in Agents.lean is implemented as an **independent,
 state-isolated `AtomicGuard`** with its own machine-checked Lean 4 safety proof.
 
 Because the zero-opinion microkernel (`Microkernel.lean`) has **NO hardcoded

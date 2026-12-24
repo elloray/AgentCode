@@ -7,9 +7,9 @@ Works natively with Node 22.6+/25 (type stripping), Deno, Bun, Vercel AI SDK, La
 ## Quick Start
 
 ```ts
-import { LeanAgentGuard, ProtocolBlockedError } from "./lean_agent_guard.ts";
+import { AgentsLean, ProtocolBlockedError } from "./lean_agent_guard.ts";
 
-const guard = new LeanAgentGuard({
+const guard = new AgentsLean({
   workspace: ".",
   session: "task-1",
   agent: "ts-worker",

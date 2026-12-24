@@ -65,16 +65,24 @@ def parseStrListOptP (j : Json) (key : String) : Except String (List String) :=
     let arr ← v.getArr?
     arr.toList.mapM Json.getStr?
 
+def parseOptNatP (j : Json) (key : String) : Except String (Option Nat) :=
+  match j.getObjVal? key with
+  | .error _ => .ok none
+  | .ok Json.null => .ok none
+  | .ok v => some <$> v.getNat?
+
 def parseCall (j : Json) : Except String Call := do
   let tool ← (← j.getObjVal? "tool").getStr?
   let args ← optFields j "args"
-  pure { tool, args }
+  let ts := (← parseOptNatP j "ts").getD 0
+  pure { tool, args, ts }
 
 def parseEvent (j : Json) : Except String Event := do
   let call ← parseCall (← j.getObjVal? "call")
   let ok ← (← j.getObjVal? "ok").getBool?
   let out ← optFields j "out"
-  pure { call, ok, out }
+  let ts := (← parseOptNatP j "ts").getD call.ts
+  pure { call, ok, out, ts }
 
 /-! ## Field / AtomPred / Pred / Pattern 编解码 -/
 
@@ -198,6 +206,7 @@ def limitModeToJson : LimitMode → Json
   | .total => Json.mkObj [("mode", .str "total")]
   | .distinctBy k => Json.mkObj [("mode", .str "distinctBy"), ("argKey", .str k)]
   | .consecutiveSame k => Json.mkObj [("mode", .str "consecutiveSame"), ("argKey", .str k)]
+  | .sumOf k => Json.mkObj [("mode", .str "sumOf"), ("argKey", .str k)]
 
 def parseLimitMode (j : Json) : Except String LimitMode := do
   let m ← (← j.getObjVal? "mode").getStr?
@@ -205,6 +214,7 @@ def parseLimitMode (j : Json) : Except String LimitMode := do
   | "total" => pure .total
   | "distinctBy" => .distinctBy <$> (← j.getObjVal? "argKey").getStr?
   | "consecutiveSame" => .consecutiveSame <$> (← j.getObjVal? "argKey").getStr?
+  | "sumOf" => .sumOf <$> (← j.getObjVal? "argKey").getStr?
   | other => throw s!"unknown limit mode '{other}'"
 
 def wfTransitionToJson (t : WorkflowTransition) : Json :=
@@ -223,7 +233,7 @@ def parseWfTransition (j : Json) : Except String WorkflowTransition := do
 def ruleToJson (r : Rule) : Json :=
   let msgJson := match r.message with | some m => .str m | none => .null
   match r.kind with
-  | .requireSince target need bindOpt invOpt consumeOnce =>
+  | .requireSince target need bindOpt invOpt consumeOnce ttlOpt =>
     Json.mkObj [
       ("id", .str r.id),
       ("kind", .str "requireSince"),
@@ -232,16 +242,18 @@ def ruleToJson (r : Rule) : Json :=
       ("need", patternToJson need),
       ("bind", match bindOpt with | some b => bindingToJson b | none => .null),
       ("invalidatedBy", match invOpt with | some i => patternToJson i | none => .null),
-      ("consumeOnce", .bool consumeOnce)
+      ("consumeOnce", .bool consumeOnce),
+      ("validForSecs", match ttlOpt with | some s => .num (Int.ofNat s) | none => .null)
     ]
-  | .forbidAfter trigger forbidden clearedBy =>
+  | .forbidAfter trigger forbidden clearedBy bindOpt =>
     Json.mkObj [
       ("id", .str r.id),
       ("kind", .str "forbidAfter"),
       ("message", msgJson),
       ("trigger", patternToJson trigger),
       ("forbidden", patternToJson forbidden),
-      ("clearedBy", match clearedBy with | some cl => patternToJson cl | none => .null)
+      ("clearedBy", match clearedBy with | some cl => patternToJson cl | none => .null),
+      ("bind", match bindOpt with | some b => bindingToJson b | none => .null)
     ]
   | .workflow initial transitions forbidInState =>
     let forbids := forbidInState.map fun (st, pat) =>
@@ -283,12 +295,14 @@ def parseRule (j : Json) : Except String Rule := do
     let bindOpt ← parseOptBinding j "bind"
     let invOpt ← parseOptPattern j "invalidatedBy"
     let consumeOnce := (← parseOptBoolP j "consumeOnce").getD false
-    pure { id, kind := .requireSince target need bindOpt invOpt consumeOnce, message }
+    let ttlOpt ← parseOptNatP j "validForSecs"
+    pure { id, kind := .requireSince target need bindOpt invOpt consumeOnce ttlOpt, message }
   | "forbidAfter" =>
     let trigger ← parsePattern (← j.getObjVal? "trigger")
     let forbidden ← parsePattern (← j.getObjVal? "forbidden")
     let clearedBy ← parseOptPattern j "clearedBy"
-    pure { id, kind := .forbidAfter trigger forbidden clearedBy, message }
+    let bindOpt ← parseOptBinding j "bind"
+    pure { id, kind := .forbidAfter trigger forbidden clearedBy bindOpt, message }
   | "workflow" =>
     let initial ← (← j.getObjVal? "initial").getStr?
     let trArr ← (← j.getObjVal? "transitions").getArr?
@@ -333,6 +347,10 @@ def ruleStateTag : RuleState → String
   | .valBag _ => "valBag"
   | .wf _ => "wf"
   | .streak _ _ => "streak"
+  | .optTs _ => "optTs"
+  | .tsBag _ => "tsBag"
+  | .valTsMap _ => "valTsMap"
+  | .valTsBag _ => "valTsBag"
 
 def ruleStateToJson : RuleState → Json
   | .stateless => Json.mkObj [("kind", .str "stateless")]
@@ -347,6 +365,28 @@ def ruleStateToJson : RuleState → Json
       ("last", match lp with | some v => valToJson v | none => .null),
       ("n", .num (Int.ofNat n))
     ]
+  | .optTs o =>
+    Json.mkObj [
+      ("kind", .str "optTs"),
+      ("ts", match o with | some t => .num (Int.ofNat t) | none => .null)
+    ]
+  | .tsBag xs =>
+    Json.mkObj [("kind", .str "tsBag"), ("tsList", .arr (xs.map (fun t => .num (Int.ofNat t))).toArray)]
+  | .valTsMap xs =>
+    Json.mkObj [
+      ("kind", .str "valTsMap"),
+      ("entries", .arr (xs.map fun (v, t) => Json.mkObj [("val", valToJson v), ("ts", .num (Int.ofNat t))]).toArray)
+    ]
+  | .valTsBag xs =>
+    Json.mkObj [
+      ("kind", .str "valTsBag"),
+      ("entries", .arr (xs.map fun (v, t) => Json.mkObj [("val", valToJson v), ("ts", .num (Int.ofNat t))]).toArray)
+    ]
+
+private def parseValTsEntry (j : Json) : Except String (Val × Nat) := do
+  let v ← parseVal (← j.getObjVal? "val")
+  let t ← (← j.getObjVal? "ts").getNat?
+  pure (v, t)
 
 def parseRuleState (j : Json) : Except String RuleState := do
   let k ← (← j.getObjVal? "kind").getStr?
@@ -368,6 +408,16 @@ def parseRuleState (j : Json) : Except String RuleState := do
       | .ok v => some <$> parseVal v
     let n ← (← j.getObjVal? "n").getNat?
     pure (.streak last n)
+  | "optTs" => .optTs <$> parseOptNatP j "ts"
+  | "tsBag" => do
+    let arr ← (← j.getObjVal? "tsList").getArr?
+    .tsBag <$> arr.toList.mapM Json.getNat?
+  | "valTsMap" => do
+    let arr ← (← j.getObjVal? "entries").getArr?
+    .valTsMap <$> arr.toList.mapM parseValTsEntry
+  | "valTsBag" => do
+    let arr ← (← j.getObjVal? "entries").getArr?
+    .valTsBag <$> arr.toList.mapM parseValTsEntry
   | other => throw s!"unknown RuleState kind '{other}'"
 
 def fastStateToJson (sts : FastState) : Json :=
@@ -517,13 +567,15 @@ def handleProtocolPresets : Json :=
   let names := [
     ("coding/read-before-edit", "Require successful Read(path) before Edit/MultiEdit/Write(path)."),
     ("coding/test-before-push", "Require $host:test_pass since last code edit before git_push."),
+    ("coding/fresh-test-before-push", "Require $host:test_pass after latest edit AND within 600s TTL before git_push."),
     ("coding/anti-loop", "Trip circuit breaker after 5 consecutive edits to the same file (reset via $host:reset_loop)."),
     ("coding/blast-radius", "Cap distinct modified files to 15 per session."),
     ("coding/strict-pack", "Complete coding bundle: read-before-edit (with external file-change invalidation) + test-before-push + anti-loop + blast-radius + secret-taint."),
     ("net/secret-taint", "Block outbound network fetches after reading secret files (cleared via $host:declassify)."),
     ("browser/own-page", "Browser agent may only interact with active pages it opened via new_page (invalidated on close_page)."),
     ("work/draft-before-send", "Require create_draft before send_email/send_message (each draft sent at most once)."),
-    ("work/verifier-gate", "A-class deterministic gate locking B-class verifier: require verify_quality(verdict='pass') after edits before deploy/publish/release.")
+    ("work/verifier-gate", "A-class deterministic gate locking B-class verifier: require verify_quality(verdict='pass') after edits before deploy/publish/release."),
+    ("work/spend-limit", "Aggregate numeric spend cap (sum_of amount <= 10000) with concurrent non-overcommit reservation.")
   ]
   Json.mkObj [
     ("ok", .bool true),

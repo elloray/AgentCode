@@ -269,8 +269,51 @@ pub fn response_succeeded(resp: Option<&Value>) -> bool {
                 }
             }
         }
+        if let Some(meta) = o.get("metadata").and_then(|m| m.as_object()) {
+            for key in ["exit_code", "exitCode", "returnCode", "return_code"] {
+                if let Some(code) = meta.get(key).and_then(|x| x.as_i64()) {
+                    if code != 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        for key in ["stdout", "stderr", "output"] {
+            if let Some(s) = o.get(key).and_then(|x| x.as_str()) {
+                if text_indicates_nonzero_exit(s) {
+                    return false;
+                }
+            }
+        }
+    } else if let Some(s) = v.as_str() {
+        if text_indicates_nonzero_exit(s) {
+            return false;
+        }
     }
     true
+}
+
+/// Detect explicit non-zero shell exit banners in plain-text tool outputs (e.g. Codex CLI
+/// `"Exit code: 1\nOutput:..."` or Claude `"Exit code 101"`).
+pub fn text_indicates_nonzero_exit(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    for prefix in ["exit code:", "exit code ", "exit_code:", "exit_code="] {
+        let mut rest = lower.as_str();
+        while let Some(pos) = rest.find(prefix) {
+            let after = rest[pos + prefix.len()..].trim_start();
+            let digits: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if let Ok(code) = digits.parse::<i64>() {
+                if code != 0 {
+                    return true;
+                }
+            }
+            rest = &rest[pos + prefix.len()..];
+        }
+    }
+    false
 }
 
 fn collect_texts(v: &Value, out: &mut Vec<String>) {

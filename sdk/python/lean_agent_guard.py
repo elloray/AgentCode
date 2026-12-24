@@ -1,5 +1,5 @@
 """
-LeanAgentGuard Zero-Dependency Python SDK.
+Agents.lean Zero-Dependency Python SDK.
 
 Wraps the long-lived `agent-guard-proxy protocol-serve` NDJSON sidecar (backed by the
 compiled Lean 4 universal protocol kernel) so any Python agent framework (LangGraph,
@@ -46,7 +46,7 @@ class ProtocolBlockedError(RuntimeError):
         ids = ", ".join(v.get("id", "?") for v in violations)
         hints = "; ".join(v.get("hint", "") for v in violations if v.get("hint"))
         super().__init__(
-            f"[BLOCKED by LeanAgentGuard] tool='{tool}' violated [{ids}] (log #{seq}): {hints}"
+            f"[BLOCKED by Agents.lean] tool='{tool}' violated [{ids}] (log #{seq}): {hints}"
         )
 
 
@@ -149,6 +149,7 @@ class LeanAgentGuard:
         session: Optional[str] = None,
         agent: Optional[str] = None,
         wait_approval_secs: Optional[int] = None,
+        ts: Optional[int] = None,
         raise_on_block: bool = False,
     ) -> Dict[str, Any]:
         req: Dict[str, Any] = {
@@ -167,6 +168,8 @@ class LeanAgentGuard:
             req["toolUseId"] = tool_use_id
         if wsecs is not None:
             req["waitApprovalSecs"] = wsecs
+        if ts is not None:
+            req["ts"] = ts
         resp = self._send(req)
         if raise_on_block and not resp.get("allow", False):
             raise ProtocolBlockedError(
@@ -186,6 +189,7 @@ class LeanAgentGuard:
         tool_use_id: Optional[str] = None,
         session: Optional[str] = None,
         agent: Optional[str] = None,
+        ts: Optional[int] = None,
     ) -> Dict[str, Any]:
         req: Dict[str, Any] = {
             "cmd": "postCommit",
@@ -201,6 +205,8 @@ class LeanAgentGuard:
             req["agent"] = aid
         if tool_use_id:
             req["toolUseId"] = tool_use_id
+        if ts is not None:
+            req["ts"] = ts
         return self._send(req)
 
     def release_pending(
@@ -226,6 +232,7 @@ class LeanAgentGuard:
         *,
         session: Optional[str] = None,
         agent: Optional[str] = None,
+        ts: Optional[int] = None,
     ) -> Dict[str, Any]:
         req: Dict[str, Any] = {
             "cmd": "hostSignal",
@@ -238,6 +245,8 @@ class LeanAgentGuard:
             req["session"] = sid
         if aid:
             req["agent"] = aid
+        if ts is not None:
+            req["ts"] = ts
         return self._send(req)
 
     def status(self, *, session: Optional[str] = None) -> Dict[str, Any]:
@@ -317,3 +326,7 @@ class LeanAgentGuard:
             return wrapper  # type: ignore[return-value]
 
         return decorator
+
+
+# Canonical alias matching the Agents.lean project name (while preserving LeanAgentGuard)
+AgentsLean = LeanAgentGuard

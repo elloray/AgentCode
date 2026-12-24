@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# LeanAgentGuard Git Commit Proof Anchoring Hook Installer
+# Agents.lean Git Commit Proof Anchoring Hook Installer
 #
 # Installs an idempotent `prepare-commit-msg` hook into the target Git repository so that
-# whenever a LeanAgentGuard protocol session log exists for the workspace, every commit
+# whenever an Agents.lean protocol session log exists for the workspace, every commit
 # automatically runs full offline Lean 4 replay (`agent-guard-proxy anchor-git`) and
 # attaches cryptographic trailers:
-#   LeanAgentGuard-Chain-Head: <SHA-256>
-#   LeanAgentGuard-Policy-Hash: <SHA-256>
-#   LeanAgentGuard-Verified-Checks: ...
-#   LeanAgentGuard-Theorem: checkFast_eq_allowed
+#   Agents-Lean-Chain-Head: <SHA-256>
+#   Agents-Lean-Policy-Hash: <SHA-256>
+#   Agents-Lean-Verified-Checks: ...
+#   Agents-Lean-Theorem: checkFast_eq_allowed
 #
 # Usage:
 #   ./scripts/install-git-hook.sh [--repo <DIR>] [--session <ID>] [--proxy <BIN>] [--kernel <BIN>] [--strict]
@@ -45,8 +45,8 @@ esac
 mkdir -p "$HOOKS_DIR"
 
 HOOK_FILE="$HOOKS_DIR/prepare-commit-msg"
-START_MARK="# >>> LeanAgentGuard anchor-git hook >>>"
-END_MARK="# <<< LeanAgentGuard anchor-git hook <<<"
+START_MARK="# >>> Agents.lean anchor-git hook >>>"
+END_MARK="# <<< Agents.lean anchor-git hook <<<"
 
 if [[ -f "$HOOK_FILE" ]] && grep -qF "$START_MARK" "$HOOK_FILE"; then
   # Strip existing managed block cleanly so re-install is idempotent
@@ -72,7 +72,7 @@ AG_STRICT="\${AGENT_GUARD_STRICT_GIT_HOOK:-${STRICT}}"
 AG_REPO="\$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 
 if command -v "\$AG_PROXY" >/dev/null 2>&1 || [[ -x "\$AG_PROXY" ]]; then
-  if ! grep -q '^LeanAgentGuard-Chain-Head:' "\$AG_MSG_FILE" 2>/dev/null; then
+  if ! grep -qE '^(Agents-Lean|LeanAgentGuard)-Chain-Head:' "\$AG_MSG_FILE" 2>/dev/null; then
     AG_ARGS=(anchor-git --workspace "\$AG_REPO")
     [[ -n "\$AG_KERNEL" ]] && AG_ARGS+=(--kernel "\$AG_KERNEL")
     [[ -n "\$AG_SESSION" ]] && AG_ARGS+=(--session "\$AG_SESSION")
@@ -81,16 +81,16 @@ if command -v "\$AG_PROXY" >/dev/null 2>&1 || [[ -x "\$AG_PROXY" ]]; then
         printf '\n%s\n' "\$AG_TRAILERS" >> "\$AG_MSG_FILE"
       fi
     elif [[ "\$AG_STRICT" == "1" ]]; then
-      echo "[LeanAgentGuard] Strict commit anchoring failed (missing or tampered protocol log)." >&2
+      echo "[Agents.lean] Strict commit anchoring failed (missing or tampered protocol log)." >&2
       exit 1
     fi
   fi
 elif [[ "\$AG_STRICT" == "1" ]]; then
-  echo "[LeanAgentGuard] Strict commit anchoring failed: '\$AG_PROXY' not found." >&2
+  echo "[Agents.lean] Strict commit anchoring failed: '\$AG_PROXY' not found." >&2
   exit 1
 fi
 $END_MARK
 EOF
 
 chmod +x "$HOOK_FILE"
-echo "Installed LeanAgentGuard prepare-commit-msg hook -> $HOOK_FILE"
+echo "Installed Agents.lean prepare-commit-msg hook -> $HOOK_FILE"

@@ -26,7 +26,7 @@ pub fn run_simulate(
 
     let mut kernel = KernelClient::spawn(kernel_bin, &compiled.policy, plugins)?;
 
-    println!("=== LeanAgentGuard Policy Simulator ===");
+    println!("=== Agents.lean Policy Simulator ===");
     println!("Policy : {}", compiled.source_file);
     println!("Trace  : {} ({} steps)\n", trace_path.display(), steps.len());
 
@@ -163,7 +163,7 @@ pub fn run_repl(
     plugins: &[String],
 ) -> Result<(), String> {
     let mut kernel = KernelClient::spawn(kernel_bin, &compiled.policy, plugins)?;
-    println!("=== LeanAgentGuard Interactive Policy Sandbox (REPL) ===");
+    println!("=== Agents.lean Interactive Policy Sandbox (REPL) ===");
     println!("Policy   : {}", compiled.source_file);
     println!("Type 'help' for commands, 'quit' to exit.\n");
 
