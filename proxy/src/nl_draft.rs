@@ -2,6 +2,7 @@ use crate::agents_md::compile_agents_md_str;
 use crate::canonicalizer::extract_http_host;
 use crate::cli_ux::detect_workspace_protect_paths;
 use crate::kernel_client::KernelClient;
+use crate::protocol;
 use crate::safe_exec::validate_safe_command_prefix;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -1552,6 +1553,570 @@ pub fn run_draft_and_verify(
     Ok(())
 }
 
+/// Returns true when natural-language input references universal protocol / browser / WorkAgent /
+/// obligation / spend-budget / TTL concepts that map directly to ```` ```agent-protocol ````.
+pub fn should_auto_protocol(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    contains_any(
+        &low,
+        &[
+            "新开页面",
+            "新建页面",
+            "浏览器",
+            "标签页",
+            "关闭页面",
+            "关掉页面",
+            "结束前",
+            "停止前",
+            "草稿",
+            "发邮件",
+            "总消费",
+            "消费上限",
+            "花费上限",
+            "预算上限",
+            "有效期",
+            "new_page",
+            "close_page",
+            "own-page",
+            "close-own-pages",
+            "browser",
+            "create_draft",
+            "send_email",
+            "draft before send",
+            "spend limit",
+            "spend cap",
+            "obligate",
+            "before stop",
+            "before stopping",
+            "before finishing",
+            "agent-protocol",
+            "ttl",
+        ],
+    )
+}
+
+/// Deterministically compile CN/EN natural-language rules directly into a verified
+/// ```` ```agent-protocol ```` contract (Universal Formal Protocol for Coding, Browser & WorkAgents).
+pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
+    let clauses = split_clauses(text);
+    let mut presets: Vec<String> = Vec::new();
+    let mut custom_blocks: Vec<String> = Vec::new();
+    let mut explanations: Vec<DraftExplanation> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut wait_approval_secs: Option<u64> = None;
+
+    for clause in &clauses {
+        let low = clause.to_ascii_lowercase();
+        let tokens = extract_ascii_tokens(clause);
+
+        // 1. Browser: must open own page (`browser/own-page`)
+        if contains_any(
+            &low,
+            &[
+                "新开页面",
+                "新建页面",
+                "自己开的页面",
+                "浏览器新开",
+                "browser/own-page",
+                "own-page",
+                "new_page",
+                "open a new page",
+                "open new page",
+                "own browser page",
+            ],
+        ) {
+            push_unique(&mut presets, "browser/own-page".to_string());
+            explanations.push(DraftExplanation {
+                intent: clause.clone(),
+                rule: "presets: browser/own-page (new_page -> navigate/click/fill/type_text bound by pageId)".to_string(),
+                theorem: "browser_own_page_holds + checkFast_eq_allowed".to_string(),
+            });
+        }
+
+        // 2. Browser: must close own pages before stopping (`browser/close-own-pages`)
+        if contains_any(
+            &low,
+            &[
+                "关闭页面",
+                "关掉页面",
+                "关闭标签页",
+                "关掉标签页",
+                "清理页面",
+                "browser/close-own-pages",
+                "close-own-pages",
+                "close_page",
+                "close own page",
+                "close all page",
+                "close tabs before",
+            ],
+        ) {
+            push_unique(&mut presets, "browser/close-own-pages".to_string());
+            explanations.push(DraftExplanation {
+                intent: clause.clone(),
+                rule: "presets: browser/close-own-pages (obligate new_page -> fulfill close_page before $lifecycle:stop)".to_string(),
+                theorem: "obligate_bound_blocks_unfulfilled".to_string(),
+            });
+        }
+
+        // 3. Coding: read before edit (`coding/read-before-edit`)
+        if contains_any(
+            &low,
+            &[
+                "先读后写",
+                "先读再写",
+                "先看再改",
+                "改之前先读",
+                "禁止盲写",
+                "read before edit",
+                "read before write",
+                "read-before-edit",
+                "no blind write",
+            ],
+        ) {
+            push_unique(&mut presets, "coding/read-before-edit".to_string());
+            explanations.push(DraftExplanation {
+                intent: clause.clone(),
+                rule: "presets: coding/read-before-edit (Read(path) before Edit/MultiEdit/Write(path))".to_string(),
+                theorem: "read_before_edit_holds".to_string(),
+            });
+        }
+
+        // 4. Coding: test before stop (`coding/test-before-stop`)
+        if contains_any(
+            &low,
+            &[
+                "结束前测试",
+                "结束前必须测试",
+                "结束前跑测试",
+                "结束前必须跑测试",
+                "停止前测试",
+                "改完必须测试",
+                "coding/test-before-stop",
+                "test-before-stop",
+                "test before stop",
+                "tests before stop",
+                "test before finishing",
+                "run tests before finishing",
+            ],
+        ) {
+            push_unique(&mut presets, "coding/test-before-stop".to_string());
+            explanations.push(DraftExplanation {
+                intent: clause.clone(),
+                rule: "presets: coding/test-before-stop (obligate Edit/Write -> fulfill $host:test_pass before $lifecycle:stop)".to_string(),
+                theorem: "obligate_blocks_unfulfilled".to_string(),
+            });
+        }
+
+        // 5. Coding: test before push (`coding/test-before-push` or `coding/fresh-test-before-push`)
+        if contains_any(
+            &low,
+            &[
+                "先测后推",
+                "测试通过才能推",
+                "测试通过后才能推",
+                "推之前测试",
+                "test before push",
+                "tests before push",
+                "test-before-push",
+                "fresh-test-before-push",
+            ],
+        ) {
+            let want_fresh = contains_any(&low, &["新鲜", "有效期", "fresh", "ttl", "分钟", "秒", "min", "sec"]);
+            let pid = if want_fresh {
+                "coding/fresh-test-before-push"
+            } else {
+                "coding/test-before-push"
+            };
+            push_unique(&mut presets, pid.to_string());
+            explanations.push(DraftExplanation {
+                intent: clause.clone(),
+                rule: format!("presets: {pid}"),
+                theorem: "requireSince_blocks_without_evidence".to_string(),
+            });
+        }
+
+        // 6. Secret taint isolation (`net/secret-taint`)
+        if contains_any(
+            &low,
+            &[
+                "读密钥",
+                "读 .env",
+                "读.env",
+                "防泄露",
+                "密钥污染",
+                "secret-taint",
+                "secret taint",
+                "no exfiltration",
+                "block outbound after",
+            ],
+        ) {
+            push_unique(&mut presets, "net/secret-taint".to_string());
+            explanations.push(DraftExplanation {
+                intent: clause.clone(),
+                rule: "presets: net/secret-taint (after Read(.env/keys) forbid outbound egress)".to_string(),
+                theorem: "forbidAfter_blocks_while_tainted".to_string(),
+            });
+        }
+
+        // 7. WorkAgent: draft before send (`work/draft-before-send`)
+        if contains_any(
+            &low,
+            &[
+                "先草稿",
+                "先建草稿",
+                "先写草稿",
+                "发邮件",
+                "draft-before-send",
+                "draft before send",
+                "create_draft",
+                "send_email",
+            ],
+        ) {
+            push_unique(&mut presets, "work/draft-before-send".to_string());
+            explanations.push(DraftExplanation {
+                intent: clause.clone(),
+                rule: "presets: work/draft-before-send (create_draft -> send_email bound by draftId, consume_once)".to_string(),
+                theorem: "requireSince_blocks_without_evidence".to_string(),
+            });
+        }
+
+        // 8. WorkAgent: human approval / verifier gate (`work/verifier-gate`)
+        if contains_any(
+            &low,
+            &[
+                "人工审批",
+                "人工确认",
+                "需要审批",
+                "复核",
+                "verifier-gate",
+                "verifier gate",
+                "human approval",
+                "require approval",
+            ],
+        ) {
+            push_unique(&mut presets, "work/verifier-gate".to_string());
+            wait_approval_secs.get_or_insert(60);
+            explanations.push(DraftExplanation {
+                intent: clause.clone(),
+                rule: "presets: work/verifier-gate + wait_approval_secs: 60".to_string(),
+                theorem: "requireSince_blocks_without_evidence".to_string(),
+            });
+        }
+
+        // 9. WorkAgent: cumulative spend cap (`sum_of amount` or `work/spend-limit`)
+        if contains_any(
+            &low,
+            &[
+                "总消费",
+                "消费上限",
+                "花费上限",
+                "金额上限",
+                "预算上限",
+                "spend limit",
+                "spend cap",
+                "spend-limit",
+                "budget cap",
+                "max spend",
+            ],
+        ) {
+            if let Some(cap) = extract_first_positive_int(clause) {
+                let id = "session-spend-cap".to_string();
+                if seen_ids.insert(id.clone()) {
+                    custom_blocks.push(format!(
+                        "- id: {id}\n  limit: transfer_funds, charge, spend, purchase\n  max: {cap}\n  mode: sum_of amount\n  reset_by: $host:reset_budget\n  message: \"Cumulative session spend cannot exceed {cap}.\""
+                    ));
+                    explanations.push(DraftExplanation {
+                        intent: clause.clone(),
+                        rule: format!("limit[{id}]: sum_of amount <= {cap}"),
+                        theorem: "limit_sumOf_blocks_at_cap".to_string(),
+                    });
+                }
+            } else {
+                push_unique(&mut presets, "work/spend-limit".to_string());
+                explanations.push(DraftExplanation {
+                    intent: clause.clone(),
+                    rule: "presets: work/spend-limit (sum_of amount <= 10000)".to_string(),
+                    theorem: "limit_sumOf_blocks_at_cap".to_string(),
+                });
+            }
+        }
+
+        // 10. Anti-loop / consecutive same-file writes
+        if contains_any(
+            &low,
+            &[
+                "连续",
+                "同一文件",
+                "同一个文件",
+                "熔断",
+                "死循环",
+                "consecutive",
+                "same file",
+                "anti-loop",
+                "circuit breaker",
+            ],
+        ) {
+            if let Some(n) = extract_first_positive_int(clause) {
+                let id = "anti-edit-loop".to_string();
+                if seen_ids.insert(id.clone()) {
+                    custom_blocks.push(format!(
+                        "- id: {id}\n  limit: Edit, MultiEdit, Write\n  max: {n}\n  mode: consecutive_same path\n  reset_by: $host:reset_loop\n  message: \"Consecutive edits to the same file capped at {n}; review before continuing.\""
+                    ));
+                    explanations.push(DraftExplanation {
+                        intent: clause.clone(),
+                        rule: format!("limit[{id}]: consecutive_same path <= {n}"),
+                        theorem: "limit_blocks_at_cap".to_string(),
+                    });
+                }
+            } else {
+                push_unique(&mut presets, "coding/anti-loop".to_string());
+                explanations.push(DraftExplanation {
+                    intent: clause.clone(),
+                    rule: "presets: coding/anti-loop".to_string(),
+                    theorem: "limit_blocks_at_cap".to_string(),
+                });
+            }
+        }
+        // 11. Blast-radius: distinct files cap
+        else if contains_any(&low, &["个文件", "文件", "files", "blast radius", "blast-radius"])
+            && contains_any(&low, &["最多", "不超过", "上限", "max", "at most", "limit", "cap"])
+        {
+            if let Some(n) = extract_first_positive_int(clause) {
+                let id = "blast-radius-files".to_string();
+                if seen_ids.insert(id.clone()) {
+                    custom_blocks.push(format!(
+                        "- id: {id}\n  limit: Edit, MultiEdit, Write\n  max: {n}\n  mode: distinct_by path\n  message: \"At most {n} distinct files may be modified per session.\""
+                    ));
+                    explanations.push(DraftExplanation {
+                        intent: clause.clone(),
+                        rule: format!("limit[{id}]: distinct_by path <= {n}"),
+                        theorem: "limit_blocks_at_cap".to_string(),
+                    });
+                }
+            } else {
+                push_unique(&mut presets, "coding/blast-radius".to_string());
+                explanations.push(DraftExplanation {
+                    intent: clause.clone(),
+                    rule: "presets: coding/blast-radius".to_string(),
+                    theorem: "limit_blocks_at_cap".to_string(),
+                });
+            }
+        }
+
+        // 12. "Before editing <A> read <B>" / "改 <A> 前先看 <B>"
+        if contains_any(&low, &["前先看", "前先读", "前必须读", "before editing", "before modifying"]) {
+            let path_toks: Vec<String> = tokens
+                .iter()
+                .filter(|t| looks_like_path(t))
+                .map(|t| t.trim_end_matches('/').to_string())
+                .collect();
+            if path_toks.len() >= 2 {
+                let target_p = &path_toks[0];
+                let doc_p = &path_toks[1];
+                let id = format!("read-spec-before-{}", slugify(target_p));
+                if seen_ids.insert(id.clone()) {
+                    custom_blocks.push(format!(
+                        "- id: {id}\n  before: Edit, MultiEdit, Write\n  when: this.arg.path starts_with \"{target_p}\"\n  require: Read\n  where: earlier.arg.path == \"{doc_p}\"\n  message: \"Read '{doc_p}' before modifying '{target_p}'.\""
+                    ));
+                    explanations.push(DraftExplanation {
+                        intent: clause.clone(),
+                        rule: format!("requireSince[{id}]: Read('{doc_p}') before Edit('{target_p}')"),
+                        theorem: "requireSince_blocks_without_evidence".to_string(),
+                    });
+                }
+            }
+        }
+
+        // 13. Protected paths (`禁止改 X`, `never modify X`)
+        if contains_any(
+            &low,
+            &[
+                "禁止改",
+                "禁止修改",
+                "不要改",
+                "不能改",
+                "不可修改",
+                "never modify",
+                "never edit",
+                "do not modify",
+                "don't modify",
+                "protect",
+                "immutable",
+            ],
+        ) && !contains_any(&low, &["只允许改", "只能改", "最多改", "连续"])
+        {
+            for tok in &tokens {
+                if looks_like_path(tok) {
+                    let clean = tok.trim_end_matches('/').to_string();
+                    let id = format!("protect-{}", slugify(&clean));
+                    if !slugify(&clean).is_empty() && seen_ids.insert(id.clone()) {
+                        custom_blocks.push(format!(
+                            "- id: {id}\n  deny: Edit, MultiEdit, Write, Delete\n  when: this.arg.path starts_with \"{clean}\"\n  message: \"'{clean}' is immutable and protected by AGENTS.md.\""
+                        ));
+                        explanations.push(DraftExplanation {
+                            intent: clause.clone(),
+                            rule: format!("deny[{id}]: block edits under '{clean}'"),
+                            theorem: "deny_blocks_matching".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if presets.is_empty() && custom_blocks.is_empty() {
+        presets.push("coding/read-before-edit".to_string());
+        presets.push("coding/test-before-stop".to_string());
+        notes.push(
+            "No domain-specific protocol keywords matched; defaulted to coding/read-before-edit + coding/test-before-stop."
+                .to_string(),
+        );
+    }
+
+    let mut lines = Vec::new();
+    lines.push("```agent-protocol".to_string());
+    lines.push("context_anchor: true".to_string());
+    if let Some(w) = wait_approval_secs {
+        lines.push(format!("wait_approval_secs: {w}"));
+    }
+    if !presets.is_empty() {
+        lines.push(format!("presets: [{}]", presets.join(", ")));
+    }
+    for blk in &custom_blocks {
+        lines.push(String::new());
+        lines.push(blk.clone());
+    }
+    lines.push("```".to_string());
+    let guard_block = format!("{}\n", lines.join("\n"));
+
+    let _ = workspace;
+    let markdown = format!(
+        "# Project Agent Protocol (`AGENTS.md`)\n\n\
+> Auto-formalized by `agent-guard-proxy draft --protocol` and verified by the Lean 4 universal protocol kernel.\n\n\
+{guard_block}"
+    );
+
+    DraftResult {
+        guard_block,
+        markdown,
+        explanations,
+        notes,
+    }
+}
+
+/// Natural-language drafting + automatic Lean 4 static audit (`protocolAudit`) + live preview check
+/// for Universal Formal Protocol (```` ```agent-protocol ````) contracts!
+pub fn run_protocol_draft_and_verify(
+    input_text: &str,
+    workspace: &Path,
+    kernel_bin: &Path,
+    out_path: Option<&Path>,
+    append: bool,
+) -> Result<(), String> {
+    if input_text.trim().is_empty() {
+        return Err(
+            "empty natural-language input. Example:\n  \
+             agent-guard-proxy draft --protocol \"浏览器必须新开页面操作，结束前必须关闭页面；改代码先读后写，改完结束前必须跑测试\""
+                .to_string(),
+        );
+    }
+
+    let draft = draft_protocol_from_nl(input_text, workspace);
+
+    println!("=== agents.lean Natural-Language Protocol Auto-Formalizer (```agent-protocol```) ===");
+    println!("Workspace : {}\n", workspace.display());
+
+    println!("--- 1. Detected Intent -> Formal Protocol Rule -> Proven Lean 4 Theorem ---");
+    for (idx, item) in draft.explanations.iter().enumerate() {
+        println!("  {}. Intent  : {}", idx + 1, item.intent);
+        println!("     Rule    : {}", item.rule);
+        println!("     Theorem : {}", item.theorem);
+    }
+    for note in &draft.notes {
+        println!("  [NOTE] {note}");
+    }
+
+    println!("\n--- 2. Generated ```agent-protocol``` Contract ---\n{}", draft.guard_block);
+
+    // Stage 1: Fail-closed Rust protocol compiler verification
+    let spec = protocol::compile_protocol_md(&draft.markdown, workspace, Path::new("AGENTS.md"))
+        .map_err(|e| format!("self-check Stage 1 (agent-protocol parser) FAILED: {e}"))?
+        .ok_or_else(|| "self-check Stage 1 produced empty agent-protocol block".to_string())?;
+
+    // Stage 2: Compiled Lean 4 kernel static audit (`protocolAudit`) + expansion (`protocolInitFast`)!
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+    let audit = kernel.protocol_audit(&spec.presets, &spec.raw_rules)?;
+    let ok = audit["ok"].as_bool().unwrap_or(false);
+    let expanded_len = audit["rules"].as_array().map(|a| a.len()).unwrap_or(0);
+
+    println!("--- 3. Automatic Lean 4 Universal Protocol Self-Check ---");
+    println!(
+        "  [PASS] Stage 1: Fail-closed agent-protocol parser OK (presets={:?}, custom_rules={})",
+        spec.presets,
+        spec.raw_rules.len()
+    );
+    if let Some(findings) = audit["findings"].as_array() {
+        for f in findings {
+            println!(
+                "  [{}] ({}) {}: {}",
+                f["severity"].as_str().unwrap_or("?").to_uppercase(),
+                f["code"].as_str().unwrap_or("?"),
+                f["ruleId"].as_str().unwrap_or(""),
+                f["message"].as_str().unwrap_or("")
+            );
+        }
+    }
+    if !ok {
+        return Err(format!(
+            "self-check Stage 2 (Lean 4 protocolAudit) FAILED (refusing to write file): {}",
+            audit["error"].as_str().unwrap_or("see findings above")
+        ));
+    }
+    println!(
+        "  [PASS] Stage 2: Lean 4 protocolAudit verified ({expanded_len} expanded rule(s), policyHash={}, 0 errors)",
+        &spec.hash[..12.min(spec.hash.len())]
+    );
+    println!("  VERDICT: PASS (100% mathematically consistent & ready for O(1) FastState enforcement)");
+
+    if out_path.is_some() || append {
+        let target: PathBuf = match out_path {
+            Some(p) if p.is_absolute() => p.to_path_buf(),
+            Some(p) => workspace.join(p),
+            None => workspace.join("AGENTS.md"),
+        };
+        if target.exists() && !append {
+            println!(
+                "\n[SAFE] '{}' already exists (NOT overwritten). Pass '--append' or '--out <NEW_FILE>'.",
+                target.display()
+            );
+            return Ok(());
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating parent dir '{}': {e}", parent.display()))?;
+        }
+        if target.exists() && append {
+            let mut existing = std::fs::read_to_string(&target)
+                .map_err(|e| format!("failed reading '{}': {e}", target.display()))?;
+            if !existing.ends_with('\n') {
+                existing.push('\n');
+            }
+            existing.push('\n');
+            existing.push_str(&draft.guard_block);
+            std::fs::write(&target, existing)
+                .map_err(|e| format!("failed appending '{}': {e}", target.display()))?;
+            println!("\nAppended Lean-verified agent-protocol block to '{}'.", target.display());
+        } else {
+            std::fs::write(&target, &draft.markdown)
+                .map_err(|e| format!("failed writing '{}': {e}", target.display()))?;
+            println!("\nWrote Lean-verified AGENTS.md to '{}'.", target.display());
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1637,5 +2202,33 @@ mod tests {
             compile_agents_md_str(&draft.markdown, Path::new("/tmp"), None, true).unwrap();
         assert!(!compiled.policy.use_plugins.is_empty());
         assert_eq!(compiled.policy.max_steps, Some(60));
+    }
+
+    #[test]
+    fn test_protocol_nl_draft_browser_work_and_obligate() {
+        let prompt = "浏览器必须新开页面操作，结束前必须关闭页面；改代码先读后写，改 src/auth 前先看 docs/auth.md，\
+                      结束前必须跑测试，禁止改 migrations，发邮件先建草稿，总消费上限 5000，需要人工审批";
+        assert!(should_auto_protocol(prompt));
+        let draft = draft_protocol_from_nl(prompt, Path::new("/tmp"));
+        assert!(draft.guard_block.contains("```agent-protocol"));
+        assert!(draft.guard_block.contains("browser/own-page"));
+        assert!(draft.guard_block.contains("browser/close-own-pages"));
+        assert!(draft.guard_block.contains("coding/read-before-edit"));
+        assert!(draft.guard_block.contains("coding/test-before-stop"));
+        assert!(draft.guard_block.contains("work/draft-before-send"));
+        assert!(draft.guard_block.contains("work/verifier-gate"));
+        assert!(draft.guard_block.contains("mode: sum_of amount"));
+        assert!(draft.guard_block.contains("max: 5000"));
+        assert!(draft.guard_block.contains("id: read-spec-before-src-auth"));
+        assert!(draft.guard_block.contains("id: protect-migrations"));
+
+        // Must compile cleanly through fail-closed agent-protocol parser!
+        let spec = protocol::compile_protocol_md(&draft.markdown, Path::new("/tmp"), Path::new("AGENTS.md"))
+            .unwrap()
+            .unwrap();
+        assert!(spec.presets.contains(&"browser/own-page".to_string()));
+        assert!(spec.presets.contains(&"browser/close-own-pages".to_string()));
+        assert_eq!(spec.wait_approval_secs, 60);
+        assert_eq!(spec.raw_rules.len(), 3);
     }
 }

@@ -52,6 +52,7 @@ install_pair() {
   cp "$proxy_src" "$INSTALL_DIR/agent-guard-proxy"
   cp "$kernel_src" "$INSTALL_DIR/agent-guard-kernel"
   chmod +x "$INSTALL_DIR/agent-guard-proxy" "$INSTALL_DIR/agent-guard-kernel"
+  ln -sf "$INSTALL_DIR/agent-guard-proxy" "$INSTALL_DIR/agents-lean"
   if [[ "$(uname -s)" == "Darwin" ]]; then
     codesign --force --sign - "$INSTALL_DIR/agent-guard-kernel" >/dev/null 2>&1 || true
   fi
@@ -104,6 +105,7 @@ fi
 
 echo ""
 echo "Installed agents.lean into $INSTALL_DIR:"
+echo "  - $INSTALL_DIR/agents-lean (CLI alias -> agent-guard-proxy)"
 echo "  - $INSTALL_DIR/agent-guard-proxy"
 echo "  - $INSTALL_DIR/agent-guard-kernel"
 
@@ -118,6 +120,6 @@ esac
 
 echo ""
 echo "30-second Quick Start in any project:"
-echo "  agent-guard-proxy draft \"Do not modify migrations, read before write, max 10 files\" --out AGENTS.md"
-echo "  agent-guard-proxy setup-claude --write   # or: setup-codex / setup-cursor / setup-gemini --write"
-echo "  agent-guard-proxy doctor"
+echo "  agents-lean draft --protocol \"浏览器必须新开页面并在结束前关闭；改代码先读后写、结束前跑测试\" --out AGENTS.md"
+echo "  agents-lean setup-claude --write   # or: setup-codex / setup-cursor / setup-gemini --write"
+echo "  agents-lean doctor"

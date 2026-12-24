@@ -1,5 +1,6 @@
 use crate::agents_md::load_policy_for_workspace;
 use crate::kernel_client::KernelClient;
+use crate::protocol::{self, ProtocolSpec};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -18,109 +19,370 @@ pub struct PolicyDiffReport {
 }
 
 /// Compiles BOTH `base_md` and `head_md` through the Fail-Closed Rust parser AND the Lean 4
-/// kernel, then performs a monotonic security diff to detect any policy weakening in PRs/CI!
+/// kernel (supporting BOTH ```` ```agent-protocol ```` and legacy ```` ```agent-guard ````),
+/// then performs a monotonic security diff to detect any policy weakening in PRs/CI!
 pub fn run_policy_diff(
     workspace: &Path,
     kernel_bin: &Path,
     base_md: &Path,
     head_md: &Path,
 ) -> Result<PolicyDiffReport, String> {
-    let base_c = load_policy_for_workspace(workspace, Some(base_md))?;
-    let head_c = load_policy_for_workspace(workspace, Some(head_md))?;
+    let base_proto = protocol::load_spec(workspace, Some(base_md))?;
+    let head_proto = protocol::load_spec(workspace, Some(head_md))?;
+    let has_proto = base_proto.is_some() || head_proto.is_some();
+
+    let (base_c_opt, head_c_opt) = if has_proto {
+        (
+            load_policy_for_workspace(workspace, Some(base_md)).ok(),
+            load_policy_for_workspace(workspace, Some(head_md)).ok(),
+        )
+    } else {
+        (
+            Some(load_policy_for_workspace(workspace, Some(base_md))?),
+            Some(load_policy_for_workspace(workspace, Some(head_md))?),
+        )
+    };
 
     let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
-    let (base_ok, base_res, _, base_err) = kernel.compile_policy(&base_c.policy)?;
-    if !base_ok {
-        return Err(format!(
-            "base policy '{}' failed Lean 4 compilePolicy: {}",
-            base_md.display(),
-            base_err.unwrap_or_default()
-        ));
-    }
-    let (head_ok, head_res, _, head_err) = kernel.compile_policy(&head_c.policy)?;
-    if !head_ok {
-        return Err(format!(
-            "head policy '{}' failed Lean 4 compilePolicy: {}",
-            head_md.display(),
-            head_err.unwrap_or_default()
-        ));
+    let mut report = PolicyDiffReport {
+        regressions: Vec::new(),
+        hardenings: Vec::new(),
+    };
+
+    let has_legacy = base_c_opt.as_ref().map(|c| c.block_count > 0).unwrap_or(false)
+        || head_c_opt.as_ref().map(|c| c.block_count > 0).unwrap_or(false);
+
+    // 1. Universal Protocol (`agent-protocol`) monotonic semantic diff (via Lean 4 preset expansion!)
+    if has_proto {
+        let pdiff = diff_protocol_specs(&mut kernel, base_proto.as_ref(), head_proto.as_ref())?;
+        report.regressions.extend(pdiff.regressions);
+        report.hardenings.extend(pdiff.hardenings);
     }
 
-    let base_val = base_res.ok_or("missing resolved base policy JSON")?;
-    let head_val = head_res.ok_or("missing resolved head policy JSON")?;
+    // 2. Legacy `agent-guard` monotonic diff (run when legacy blocks exist, or neither has protocol)
+    if let (Some(base_c), Some(head_c)) = (base_c_opt, head_c_opt) {
+        if has_legacy || !has_proto {
+        let (base_ok, base_res, _, base_err) = kernel.compile_policy(&base_c.policy)?;
+        if !base_ok {
+            return Err(format!(
+                "base policy '{}' failed Lean 4 compilePolicy: {}",
+                base_md.display(),
+                base_err.unwrap_or_default()
+            ));
+        }
+        let (head_ok, head_res, _, head_err) = kernel.compile_policy(&head_c.policy)?;
+        if !head_ok {
+            return Err(format!(
+                "head policy '{}' failed Lean 4 compilePolicy: {}",
+                head_md.display(),
+                head_err.unwrap_or_default()
+            ));
+        }
 
-    let mut report = diff_resolved_policies(&base_val, &head_val);
+        let base_val = base_res.ok_or("missing resolved base policy JSON")?;
+        let head_val = head_res.ok_or("missing resolved head policy JSON")?;
 
-    // Flag weakening `mode: enforce` -> `mode: observe` as a critical regression!
-    if base_c.enforce_mode == "enforce" && head_c.enforce_mode == "observe" {
-        report.regressions.push(PolicyDiffItem {
-            severity: "REGRESSION",
-            category: "mode".to_string(),
-            detail: "weakened enforcement mode from 'enforce' -> 'observe' (runtime blocks disabled!)".to_string(),
-        });
-    } else if base_c.enforce_mode == "observe" && head_c.enforce_mode == "enforce" {
-        report.hardenings.push(PolicyDiffItem {
-            severity: "HARDENED",
-            category: "mode".to_string(),
-            detail: "hardened enforcement mode from 'observe' -> 'enforce'".to_string(),
-        });
-    }
+        let legacy_rep = diff_resolved_policies(&base_val, &head_val);
+        report.regressions.extend(legacy_rep.regressions);
+        report.hardenings.extend(legacy_rep.hardenings);
 
-    // Also diff Rust-layer TCB expansions (`safe_commands`, `test_commands`, non-readOnly `tool_capabilities`).
-    let base_tc_cmds: BTreeSet<&str> = base_c.test_commands.iter().map(String::as_str).collect();
-    let head_tc_cmds: BTreeSet<&str> = head_c.test_commands.iter().map(String::as_str).collect();
-    for added in head_tc_cmds.difference(&base_tc_cmds) {
-        report.regressions.push(PolicyDiffItem {
-            severity: "REGRESSION",
-            category: "test_commands".to_string(),
-            detail: format!("added PostToolUse verified test command '{added}'"),
-        });
-    }
-    for removed in base_tc_cmds.difference(&head_tc_cmds) {
-        report.hardenings.push(PolicyDiffItem {
-            severity: "HARDENED",
-            category: "test_commands".to_string(),
-            detail: format!("removed PostToolUse verified test command '{removed}'"),
-        });
-    }
-    let base_sc: BTreeSet<&str> = base_c.safe_commands.iter().map(String::as_str).collect();
-    let head_sc: BTreeSet<&str> = head_c.safe_commands.iter().map(String::as_str).collect();
-    for added in head_sc.difference(&base_sc) {
-        report.regressions.push(PolicyDiffItem {
-            severity: "REGRESSION",
-            category: "safe_commands".to_string(),
-            detail: format!("added Safe-Exec allowlist prefix '{added}' (expands shell surface)"),
-        });
-    }
-    for removed in base_sc.difference(&head_sc) {
-        report.hardenings.push(PolicyDiffItem {
-            severity: "HARDENED",
-            category: "safe_commands".to_string(),
-            detail: format!("removed Safe-Exec allowlist prefix '{removed}'"),
-        });
-    }
-
-    let base_tc: BTreeSet<(&str, &str)> = base_c
-        .tool_capabilities
-        .iter()
-        .map(|r| (r.pattern.as_str(), r.capability.as_str()))
-        .collect();
-    let head_tc: BTreeSet<(&str, &str)> = head_c
-        .tool_capabilities
-        .iter()
-        .map(|r| (r.pattern.as_str(), r.capability.as_str()))
-        .collect();
-    for (pat, cap) in head_tc.difference(&base_tc) {
-        if *cap != "readOnly" {
+        // Flag weakening `mode: enforce` -> `mode: observe` as a critical regression!
+        if base_c.enforce_mode == "enforce" && head_c.enforce_mode == "observe" {
             report.regressions.push(PolicyDiffItem {
                 severity: "REGRESSION",
-                category: "tool_capabilities".to_string(),
-                detail: format!("added non-readOnly MCP capability '{pat}: {cap}'"),
+                category: "mode".to_string(),
+                detail: "weakened enforcement mode from 'enforce' -> 'observe' (runtime blocks disabled!)".to_string(),
             });
+        } else if base_c.enforce_mode == "observe" && head_c.enforce_mode == "enforce" {
+            report.hardenings.push(PolicyDiffItem {
+                severity: "HARDENED",
+                category: "mode".to_string(),
+                detail: "hardened enforcement mode from 'observe' -> 'enforce'".to_string(),
+            });
+        }
+
+        // Also diff Rust-layer TCB expansions (`safe_commands`, `test_commands`, non-readOnly `tool_capabilities`).
+        let base_tc_cmds: BTreeSet<&str> = base_c.test_commands.iter().map(String::as_str).collect();
+        let head_tc_cmds: BTreeSet<&str> = head_c.test_commands.iter().map(String::as_str).collect();
+        for added in head_tc_cmds.difference(&base_tc_cmds) {
+            report.regressions.push(PolicyDiffItem {
+                severity: "REGRESSION",
+                category: "test_commands".to_string(),
+                detail: format!("added PostToolUse verified test command '{added}'"),
+            });
+        }
+        for removed in base_tc_cmds.difference(&head_tc_cmds) {
+            report.hardenings.push(PolicyDiffItem {
+                severity: "HARDENED",
+                category: "test_commands".to_string(),
+                detail: format!("removed PostToolUse verified test command '{removed}'"),
+            });
+        }
+        let base_sc: BTreeSet<&str> = base_c.safe_commands.iter().map(String::as_str).collect();
+        let head_sc: BTreeSet<&str> = head_c.safe_commands.iter().map(String::as_str).collect();
+        for added in head_sc.difference(&base_sc) {
+            report.regressions.push(PolicyDiffItem {
+                severity: "REGRESSION",
+                category: "safe_commands".to_string(),
+                detail: format!("added Safe-Exec allowlist prefix '{added}' (expands shell surface)"),
+            });
+        }
+        for removed in base_sc.difference(&head_sc) {
+            report.hardenings.push(PolicyDiffItem {
+                severity: "HARDENED",
+                category: "safe_commands".to_string(),
+                detail: format!("removed Safe-Exec allowlist prefix '{removed}'"),
+            });
+        }
+
+        let base_tc: BTreeSet<(&str, &str)> = base_c
+            .tool_capabilities
+            .iter()
+            .map(|r| (r.pattern.as_str(), r.capability.as_str()))
+            .collect();
+        let head_tc: BTreeSet<(&str, &str)> = head_c
+            .tool_capabilities
+            .iter()
+            .map(|r| (r.pattern.as_str(), r.capability.as_str()))
+            .collect();
+        for (pat, cap) in head_tc.difference(&base_tc) {
+            if *cap != "readOnly" {
+                report.regressions.push(PolicyDiffItem {
+                    severity: "REGRESSION",
+                    category: "tool_capabilities".to_string(),
+                    detail: format!("added non-readOnly MCP capability '{pat}: {cap}'"),
+                });
+            }
+        }
         }
     }
 
     Ok(report)
+}
+
+fn diff_protocol_specs(
+    kernel: &mut KernelClient,
+    base: Option<&ProtocolSpec>,
+    head: Option<&ProtocolSpec>,
+) -> Result<PolicyDiffReport, String> {
+    let mut regressions = Vec::new();
+    let mut hardenings = Vec::new();
+
+    match (base, head) {
+        (Some(b), None) => {
+            regressions.push(PolicyDiffItem {
+                severity: "REGRESSION",
+                category: "agent_protocol".to_string(),
+                detail: format!(
+                    "removed entire ```agent-protocol``` contract (had {} preset(s), {} custom rule(s))",
+                    b.presets.len(),
+                    b.raw_rules.len()
+                ),
+            });
+            return Ok(PolicyDiffReport { regressions, hardenings });
+        }
+        (None, Some(h)) => {
+            hardenings.push(PolicyDiffItem {
+                severity: "HARDENED",
+                category: "agent_protocol".to_string(),
+                detail: format!(
+                    "added ```agent-protocol``` contract ({} preset(s), {} custom rule(s))",
+                    h.presets.len(),
+                    h.raw_rules.len()
+                ),
+            });
+            return Ok(PolicyDiffReport { regressions, hardenings });
+        }
+        (None, None) => return Ok(PolicyDiffReport { regressions, hardenings }),
+        (Some(b), Some(h)) => {
+            if b.context_anchor && !h.context_anchor {
+                regressions.push(PolicyDiffItem {
+                    severity: "REGRESSION",
+                    category: "context_anchor".to_string(),
+                    detail: "disabled 'context_anchor' (true -> false)".to_string(),
+                });
+            } else if !b.context_anchor && h.context_anchor {
+                hardenings.push(PolicyDiffItem {
+                    severity: "HARDENED",
+                    category: "context_anchor".to_string(),
+                    detail: "enabled 'context_anchor' (false -> true)".to_string(),
+                });
+            }
+            if !b.allow_raw_shell && h.allow_raw_shell {
+                regressions.push(PolicyDiffItem {
+                    severity: "REGRESSION",
+                    category: "allow_raw_shell".to_string(),
+                    detail: "enabled 'allow_raw_shell: true' (disables Safe-Exec shell barrier!)".to_string(),
+                });
+            } else if b.allow_raw_shell && !h.allow_raw_shell {
+                hardenings.push(PolicyDiffItem {
+                    severity: "HARDENED",
+                    category: "allow_raw_shell".to_string(),
+                    detail: "disabled 'allow_raw_shell' (re-enabled Safe-Exec shell barrier)".to_string(),
+                });
+            }
+
+            let b_init = kernel.protocol_init_fast(&b.presets, &b.raw_rules)?;
+            let h_init = kernel.protocol_init_fast(&h.presets, &h.raw_rules)?;
+            let b_rules = b_init["rules"].as_array().cloned().unwrap_or_default();
+            let h_rules = h_init["rules"].as_array().cloned().unwrap_or_default();
+            let rdiff = diff_protocol_expanded_rules(&b_rules, &h_rules);
+            regressions.extend(rdiff.regressions);
+            hardenings.extend(rdiff.hardenings);
+        }
+    }
+
+    Ok(PolicyDiffReport { regressions, hardenings })
+}
+
+/// Semantic monotonic regression diff over Lean-expanded Universal Protocol rules.
+pub fn diff_protocol_expanded_rules(base_rules: &[Value], head_rules: &[Value]) -> PolicyDiffReport {
+    let mut regressions = Vec::new();
+    let mut hardenings = Vec::new();
+
+    let mut bmap: BTreeMap<String, &Value> = BTreeMap::new();
+    for r in base_rules {
+        if let Some(id) = r["id"].as_str() {
+            bmap.insert(id.to_string(), r);
+        }
+    }
+    let mut hmap: BTreeMap<String, &Value> = BTreeMap::new();
+    for r in head_rules {
+        if let Some(id) = r["id"].as_str() {
+            hmap.insert(id.to_string(), r);
+        }
+    }
+
+    for (id, br) in &bmap {
+        let bkind = br["kind"].as_str().unwrap_or("?");
+        let Some(hr) = hmap.get(id) else {
+            regressions.push(PolicyDiffItem {
+                severity: "REGRESSION",
+                category: "protocol_rule".to_string(),
+                detail: format!("removed formal protocol rule '{id}' [{bkind}]"),
+            });
+            continue;
+        };
+        let hkind = hr["kind"].as_str().unwrap_or("?");
+        if bkind != hkind {
+            regressions.push(PolicyDiffItem {
+                severity: "REGRESSION",
+                category: "protocol_rule".to_string(),
+                detail: format!("changed rule '{id}' kind from '{bkind}' -> '{hkind}'"),
+            });
+            continue;
+        }
+        match bkind {
+            "limit" => {
+                let bmax = br["maxCount"].as_u64().unwrap_or(0);
+                let hmax = hr["maxCount"].as_u64().unwrap_or(0);
+                if hmax > bmax {
+                    regressions.push(PolicyDiffItem {
+                        severity: "REGRESSION",
+                        category: "protocol_limit".to_string(),
+                        detail: format!("raised limit '{id}' maxCount from {bmax} -> {hmax}"),
+                    });
+                } else if hmax < bmax {
+                    hardenings.push(PolicyDiffItem {
+                        severity: "HARDENED",
+                        category: "protocol_limit".to_string(),
+                        detail: format!("tightened limit '{id}' maxCount from {bmax} -> {hmax}"),
+                    });
+                }
+            }
+            "requireSince" => {
+                let b_once = br["consumeOnce"].as_bool().unwrap_or(false);
+                let h_once = hr["consumeOnce"].as_bool().unwrap_or(false);
+                if b_once && !h_once {
+                    regressions.push(PolicyDiffItem {
+                        severity: "REGRESSION",
+                        category: "protocol_rule".to_string(),
+                        detail: format!("relaxed rule '{id}' consume_once from true -> false"),
+                    });
+                } else if !b_once && h_once {
+                    hardenings.push(PolicyDiffItem {
+                        severity: "HARDENED",
+                        category: "protocol_rule".to_string(),
+                        detail: format!("hardened rule '{id}' consume_once (false -> true)"),
+                    });
+                }
+                match (br["validForSecs"].as_u64(), hr["validForSecs"].as_u64()) {
+                    (Some(bttl), None) => regressions.push(PolicyDiffItem {
+                        severity: "REGRESSION",
+                        category: "protocol_ttl".to_string(),
+                        detail: format!("removed TTL valid_for_secs={bttl} from rule '{id}'"),
+                    }),
+                    (Some(bttl), Some(httl)) if httl > bttl => regressions.push(PolicyDiffItem {
+                        severity: "REGRESSION",
+                        category: "protocol_ttl".to_string(),
+                        detail: format!("loosened rule '{id}' valid_for_secs from {bttl}s -> {httl}s"),
+                    }),
+                    (None, Some(httl)) => hardenings.push(PolicyDiffItem {
+                        severity: "HARDENED",
+                        category: "protocol_ttl".to_string(),
+                        detail: format!("added freshness TTL valid_for_secs={httl}s to rule '{id}'"),
+                    }),
+                    (Some(bttl), Some(httl)) if httl < bttl => hardenings.push(PolicyDiffItem {
+                        severity: "HARDENED",
+                        category: "protocol_ttl".to_string(),
+                        detail: format!("tightened rule '{id}' valid_for_secs from {bttl}s -> {httl}s"),
+                    }),
+                    _ => {}
+                }
+                if !br["invalidatedBy"].is_null() && hr["invalidatedBy"].is_null() {
+                    regressions.push(PolicyDiffItem {
+                        severity: "REGRESSION",
+                        category: "protocol_rule".to_string(),
+                        detail: format!("removed invalidated_by guard from rule '{id}'"),
+                    });
+                } else if br["invalidatedBy"].is_null() && !hr["invalidatedBy"].is_null() {
+                    hardenings.push(PolicyDiffItem {
+                        severity: "HARDENED",
+                        category: "protocol_rule".to_string(),
+                        detail: format!("added invalidated_by guard to rule '{id}'"),
+                    });
+                }
+            }
+            "forbidAfter" => {
+                if br["clearedBy"].is_null() && !hr["clearedBy"].is_null() {
+                    regressions.push(PolicyDiffItem {
+                        severity: "REGRESSION",
+                        category: "protocol_rule".to_string(),
+                        detail: format!("added cleared_by escape hatch to forbidAfter rule '{id}'"),
+                    });
+                } else if !br["clearedBy"].is_null() && hr["clearedBy"].is_null() {
+                    hardenings.push(PolicyDiffItem {
+                        severity: "HARDENED",
+                        category: "protocol_rule".to_string(),
+                        detail: format!("removed cleared_by from forbidAfter rule '{id}' (permanent taint)"),
+                    });
+                }
+            }
+            "obligate" => {
+                if !br["bind"].is_null() && hr["bind"].is_null() {
+                    regressions.push(PolicyDiffItem {
+                        severity: "REGRESSION",
+                        category: "protocol_obligate".to_string(),
+                        detail: format!("weakened per-entity bound obligation '{id}' to unbound"),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (id, hr) in &hmap {
+        if !bmap.contains_key(id) {
+            let hkind = hr["kind"].as_str().unwrap_or("?");
+            hardenings.push(PolicyDiffItem {
+                severity: "HARDENED",
+                category: "protocol_rule".to_string(),
+                detail: format!("added formal protocol rule '{id}' [{hkind}]"),
+            });
+        }
+    }
+
+    PolicyDiffReport { regressions, hardenings }
 }
 
 pub fn diff_resolved_policies(base: &Value, head: &Value) -> PolicyDiffReport {
@@ -433,5 +695,26 @@ mod tests {
         let diff = diff_resolved_policies(&base, &head);
         assert_eq!(diff.regressions.len(), 8);
         assert_eq!(diff.hardenings.len(), 1); // tightened write loop 4 -> 3
+    }
+
+    #[test]
+    fn test_protocol_expanded_rules_diff_detects_regressions() {
+        let base = vec![
+            json!({"id": "browser/own-page", "kind": "requireSince", "consumeOnce": false, "validForSecs": null, "invalidatedBy": {"tools": ["close_page"]}}),
+            json!({"id": "work/spend-limit", "kind": "limit", "maxCount": 10000}),
+            json!({"id": "work/verifier-gate", "kind": "requireSince", "consumeOnce": true, "validForSecs": 300, "invalidatedBy": null}),
+            json!({"id": "browser/close-own-pages", "kind": "obligate", "bind": {"targetArg": "pageId"}}),
+        ];
+        let head = vec![
+            json!({"id": "browser/own-page", "kind": "requireSince", "consumeOnce": false, "validForSecs": null, "invalidatedBy": null}),
+            json!({"id": "work/spend-limit", "kind": "limit", "maxCount": 50000}),
+            json!({"id": "work/verifier-gate", "kind": "requireSince", "consumeOnce": false, "validForSecs": 900, "invalidatedBy": null}),
+            json!({"id": "coding/test-before-stop", "kind": "obligate", "bind": null}),
+        ];
+        let diff = diff_protocol_expanded_rules(&base, &head);
+        // Regressions: invalidatedBy removed (1), limit raised (1), consumeOnce false (1), TTL 300->900 (1), close-own-pages removed (1)
+        assert_eq!(diff.regressions.len(), 5);
+        // Hardening: coding/test-before-stop added (1)
+        assert_eq!(diff.hardenings.len(), 1);
     }
 }

@@ -44,10 +44,15 @@ agent-guard-proxy doctor
 
 | Profile | 适用场景 | 自动启用的保护 |
 | :--- | :--- | :--- |
-| `coding` *(默认)* | 日常 Coding Agent 开发 | 先读后写、改代码后必须通过测试才能 push `main`、读 `.env` 后断网、自动保护检测到的锁文件/迁移目录 |
+| `protocol` *(推荐通用)* | Coding + Stop-Gate 通用协议 | 生成 ```` ```agent-protocol ````：`coding/strict-pack` + `coding/test-before-stop` + `context_anchor: true` |
+| `browser` | 浏览器 Agent / Chrome DevTools MCP | 生成 ```` ```agent-protocol ````：`browser/own-page` + `browser/close-own-pages`（结束前关标签）+ 单页签隐私隔离 |
+| `work` | 办公 / 业务 WorkAgent | 生成 ```` ```agent-protocol ````：`work/draft-before-send` + `work/verifier-gate` + `work/spend-limit` + 60s 热审批 |
+| `coding` *(旧版默认)* | 日常 Coding Agent 开发（`agent-guard`） | 先读后写、改代码后必须通过测试才能 push `main`、读 `.env` 后断网、自动保护检测到的锁文件/迁移目录 |
 | `db-readonly` | 后端 / 数据分析项目 | 包含 `coding` 全部保护 + **数据库严格只读**（硬拒绝一切 `DROP`/`DELETE`/`UPDATE`/`INSERT`）+ 禁删 `.sql` |
 | `ops-strict` | 生产运维 / 高敏仓库 | 步数上限 30 + 数据库只读 + **每次写文件和 `git push` 都必须人工单次审批** |
 | `minimal` | 轻度防越界、不限制改写习惯 | 仅启用工作区沙箱隔离 + 读敏感文件后断网，不强制先读后写 |
+
+> **v1.7 新增**：安装后可直接使用更简洁的 **`agents-lean`** 别名；支持 **`obligate` Stop-Gate**（`setup-claude`/`setup-codex`/`setup-gemini` 自动挂载 `Stop`/`AfterAgent` 钩子）、**`proxy-http`**（Streamable HTTP / SSE 远程 MCP 反向代理）、**HMAC-SHA256 密码学签名**（`AGENT_GUARD_SIGNING_KEY` + `verify-protocol --require-sig`），且 `draft --protocol`、`policy-diff`、`watch`、`simulate` 已全部原生支持 ```` ```agent-protocol ````！
 
 ---
 

@@ -7,7 +7,7 @@ set -euo pipefail
 # plus docs, examples, and SHA-256 checksums for GitHub Releases distribution.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-v1.5.0}"
+VERSION="${1:-v1.7.0}"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 case "$ARCH" in
@@ -29,6 +29,7 @@ mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/docs" "$STAGE_DIR/examples" "$STAGE_DIR/sd
 cp "$ROOT_DIR/proxy/target/release/agent-guard-proxy" "$STAGE_DIR/bin/agent-guard-proxy"
 cp "$ROOT_DIR/kernel/.lake/build/bin/agent-guard-kernel" "$STAGE_DIR/bin/agent-guard-kernel"
 chmod +x "$STAGE_DIR/bin/agent-guard-proxy" "$STAGE_DIR/bin/agent-guard-kernel"
+ln -sf agent-guard-proxy "$STAGE_DIR/bin/agents-lean"
 
 if [[ "$OS" == "darwin" ]]; then
   codesign --force --sign - "$STAGE_DIR/bin/agent-guard-kernel"

@@ -228,6 +228,14 @@ inductive RuleKind where
       (resetBy  : Option Pattern := none)
   /-- 5. 无条件参数不变式护栏。 -/
   | deny (target : Pattern)
+  /-- 6. 终态义务 / 闭环门禁（Obligation / Liveness-at-Stop）：
+      一旦发生 `trigger`（可选按字段 `bind` 追踪每个打开的资源/实例），
+      在对应的 `fulfill` 发生前，禁止任何匹配 `gate`（如 `$lifecycle:stop`）的调用。 -/
+  | obligate
+      (trigger : Pattern)
+      (fulfill : Pattern)
+      (gate    : Pattern)
+      (bind    : Option Binding := none)
   deriving DecidableEq, Repr
 
 structure Rule where
@@ -486,6 +494,35 @@ def specLimitSum (target : Pattern) (argKey : String) (resetBy : Option Pattern)
     else specLimitSum target argKey resetBy older +
       (if matchesEvent target e then (callNumNat e.call argKey).getD 0 else 0)
 
+/-- 规范语义 5a：`obligate` 无绑定终态义务当前是否尚未履约（有待办）。 -/
+def specObligatePending (trigger fulfill : Pattern) : List Event → Bool
+  | [] => false
+  | e :: older =>
+    if matchesEvent fulfill e then false
+    else if matchesEvent trigger e then true
+    else specObligatePending trigger fulfill older
+
+/-- 规范语义 5b：`obligate` 字段绑定终态义务当前尚未履约的活跃资源列表（如未关闭的浏览器页签）。 -/
+def stepObligateBound (trigger fulfill : Pattern) (b : Binding) (prev : List Val) (e : Event) : List Val :=
+  let afterAdd :=
+    if matchesEvent trigger e then
+      match e.get b.earlierField with
+      | some w => insertUnique w prev
+      | none => prev
+    else prev
+  if !matchesEvent fulfill e then afterAdd
+  else
+    match b.invalidateField with
+    | none => []
+    | some f =>
+      match e.get f with
+      | some w => removeAll w afterAdd
+      | none => afterAdd
+
+def specObligateBoundPending (trigger fulfill : Pattern) (b : Binding) : List Event → List Val
+  | [] => []
+  | e :: older => stepObligateBound trigger fulfill b (specObligateBoundPending trigger fulfill b older) e
+
 /-- 单条规则的参考检查器（全量日志规范）。 -/
 def check (r : Rule) (hist : List Event) (c : Call) : Bool :=
   match r.kind with
@@ -557,6 +594,12 @@ def check (r : Rule) (hist : List Event) (c : Call) : Bool :=
         | none => false
   | .deny target =>
     !matchesCall target c
+  | .obligate trigger fulfill gate bindOpt =>
+    if !matchesCall gate c then true
+    else
+      match bindOpt with
+      | none => !specObligatePending trigger fulfill hist
+      | some b => (specObligateBoundPending trigger fulfill b hist).isEmpty
 
 /-- 单条规则的命题规范语义（与 `check` 等价）。 -/
 def Satisfies (r : Rule) (hist : List Event) (c : Call) : Prop :=
@@ -740,6 +783,29 @@ theorem deny_rule_blocks (id : String) (msg : Option String) (target : Pattern)
     check ⟨id, .deny target, msg⟩ hist c = false := by
   simp [check, hm]
 
+/-- 定理 P8（`obligate` 无绑定终态义务闭环定理，零 `sorry`）：
+    若历史上触发了义务事件 `trig`（且自身及后续事件均未履约 `fulfill`），
+    则任何终态门禁调用 `c`（如 `$lifecycle:stop`）数学上必被拦截！ -/
+theorem obligate_blocks_unfulfilled (id : String) (msg : Option String)
+    (trigger fulfill gate : Pattern)
+    (pre : List Event) (trig : Event) (post : List Event) (c : Call)
+    (htrig : matchesEvent trigger trig = true)
+    (hnotFulTrig : matchesEvent fulfill trig = false)
+    (hnoFul : ∀ x ∈ pre, matchesEvent fulfill x = false)
+    (hgate : matchesCall gate c = true) :
+    check ⟨id, .obligate trigger fulfill gate none, msg⟩ (pre ++ trig :: post) c = false := by
+  have hpend : specObligatePending trigger fulfill (pre ++ trig :: post) = true := by
+    induction pre with
+    | nil => simp [specObligatePending, hnotFulTrig, htrig]
+    | cons hd tl ih =>
+      simp only [List.cons_append, specObligatePending]
+      have hhd : matchesEvent fulfill hd = false := hnoFul hd List.mem_cons_self
+      simp only [hhd, Bool.false_eq_true, ↓reduceIte]
+      by_cases hmt : matchesEvent trigger hd = true
+      · simp [hmt]
+      · simp [hmt, ih (fun x hx => hnoFul x (List.mem_cons_of_mem _ hx))]
+  simp [check, hgate, hpend]
+
 /-- 定理 P5（`sumOf` 缺失/负数 fail-closed 定理）：对 `sumOf` 聚合预算规则，缺失数值参数或传入负数必被拦。 -/
 theorem sumOf_negative_or_missing_blocks (id : String) (msg : Option String)
     (target : Pattern) (maxCount : Nat) (k : String) (resetBy : Option Pattern)
@@ -881,6 +947,8 @@ def initRuleState (r : Rule) : RuleState :=
     | .consecutiveSame _ => .streak none 0
     | .sumOf _ => .count 0
   | .deny _ => .stateless
+  | .obligate _ _ _ none => .flag false
+  | .obligate _ _ _ (some _) => .valSet []
 
 /-- 当新事件 `e` 提交后，增量更新单条规则的 `RuleState`（O(1) / O(|active|)）。 -/
 def stepRuleState (r : Rule) (st : RuleState) (e : Event) : RuleState :=
@@ -1070,6 +1138,16 @@ def stepRuleState (r : Rule) (st : RuleState) (e : Event) : RuleState :=
       if isUnboundInvalid resetBy e then .count 0
       else .count (prev + (if matchesEvent target e then (callNumNat e.call k).getD 0 else 0))
   | .deny _ => .stateless
+  | .obligate trigger fulfill _ bindOpt =>
+    match bindOpt with
+    | none =>
+      let prev := match st with | .flag b => b | _ => false
+      if matchesEvent fulfill e then .flag false
+      else if matchesEvent trigger e then .flag true
+      else .flag prev
+    | some b =>
+      let prev := match st with | .valSet xs => xs | _ => []
+      .valSet (stepObligateBound trigger fulfill b prev e)
 
 /-- O(1) 单规则快速检查器。 -/
 def checkRuleFast (r : Rule) (st : RuleState) (c : Call) : Bool :=
@@ -1154,6 +1232,12 @@ def checkRuleFast (r : Rule) (st : RuleState) (c : Call) : Bool :=
         | none => false
   | .deny target =>
     !matchesCall target c
+  | .obligate _ _ gate bindOpt =>
+    if !matchesCall gate c then true
+    else
+      match bindOpt with
+      | none => match st with | .flag b => !b | _ => true
+      | some _ => match st with | .valSet xs => xs.isEmpty | _ => true
 
 /-- 在最新在前的日志上重放单规则增量状态。 -/
 def replayRuleState (r : Rule) : List Event → RuleState
@@ -1205,6 +1289,90 @@ private theorem contains_removeAll (v w : Val) (xs : List Val) :
       · subst hvx; simp [bne_iff_ne, hxw]
       · have hne2 : (v == x) = false := beq_false_of_ne hvx
         simp [hne2]
+
+private theorem stepObligateBound_contains_preserved (trigger fulfill : Pattern) (b : Binding)
+    (v : Val) (xs : List Val) (e : Event)
+    (hmem : xs.contains v = true)
+    (hnoFul : isBoundInvalid (some fulfill) b v e = false) :
+    (stepObligateBound trigger fulfill b xs e).contains v = true := by
+  unfold stepObligateBound
+  have hadd : (if matchesEvent trigger e = true then
+      match e.get b.earlierField with
+      | some w => insertUnique w xs
+      | none => xs
+    else xs).contains v = true := by
+    cases matchesEvent trigger e with
+    | false => exact hmem
+    | true =>
+      simp only [↓reduceIte]
+      cases hget : e.get b.earlierField with
+      | none => exact hmem
+      | some w => simp only [contains_insertUnique, hmem, Bool.or_true]
+  cases hmf : matchesEvent fulfill e with
+  | false => simp only [Bool.not_false, ↓reduceIte]; exact hadd
+  | true =>
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    cases hbf : b.invalidateField with
+    | none =>
+      simp [isBoundInvalid, hmf, hbf] at hnoFul
+    | some f =>
+      cases hef : e.get f with
+      | none => simp only [hef]; exact hadd
+      | some w =>
+        have hvw : v ≠ w := by
+          intro hEq
+          subst hEq
+          simp [isBoundInvalid, hmf, hbf, hef] at hnoFul
+        simp only [hef, contains_removeAll, bne_iff_ne.mpr hvw, hadd, Bool.and_self]
+
+private theorem contains_true_implies_not_isEmpty {xs : List Val} {v : Val}
+    (h : xs.contains v = true) : xs.isEmpty = false := by
+  cases xs with
+  | nil => simp at h
+  | cons _ _ => rfl
+
+/-- 定理 P9（`obligate` 字段绑定资源级终态义务闭环定理，零 `sorry`）：
+    若历史上打开/触发了携带实体值 `v`（如 `new_page -> pageId=11`）的义务，
+    且自身及后续事件均未对该实体 `v` 履约（如未 `close_page(pageId=11)`），
+    则终态门禁调用 `c`（如 `$lifecycle:stop`）数学上必被拦截！ -/
+theorem obligate_bound_blocks_unfulfilled (id : String) (msg : Option String)
+    (trigger fulfill gate : Pattern) (b : Binding) (v : Val)
+    (pre : List Event) (trig : Event) (post : List Event) (c : Call)
+    (htrig : matchesEvent trigger trig = true)
+    (hval : trig.get b.earlierField = some v)
+    (hnotFulTrig : isBoundInvalid (some fulfill) b v trig = false)
+    (hnoFul : ∀ x ∈ pre, isBoundInvalid (some fulfill) b v x = false)
+    (hgate : matchesCall gate c = true) :
+    check ⟨id, .obligate trigger fulfill gate (some b), msg⟩ (pre ++ trig :: post) c = false := by
+  have hmem : (specObligateBoundPending trigger fulfill b (pre ++ trig :: post)).contains v = true := by
+    induction pre with
+    | nil =>
+      simp only [List.nil_append, specObligateBoundPending]
+      unfold stepObligateBound
+      simp only [htrig, ↓reduceIte, hval]
+      have hadd : (insertUnique v (specObligateBoundPending trigger fulfill b post)).contains v = true := by
+        simp only [contains_insertUnique, beq_self_eq_true, Bool.true_or]
+      cases hmf : matchesEvent fulfill trig with
+      | false => simp only [Bool.not_false, ↓reduceIte]; exact hadd
+      | true =>
+        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+        cases hbf : b.invalidateField with
+        | none => simp [isBoundInvalid, hmf, hbf] at hnotFulTrig
+        | some f =>
+          cases hef : trig.get f with
+          | none => simp only [hef]; exact hadd
+          | some w =>
+            have hvw : v ≠ w := by
+              intro hEq
+              subst hEq
+              simp [isBoundInvalid, hmf, hbf, hef] at hnotFulTrig
+            simp only [hef, contains_removeAll, bne_iff_ne.mpr hvw, hadd, Bool.and_self]
+    | cons hd tl ih =>
+      simp only [List.cons_append, specObligateBoundPending]
+      exact stepObligateBound_contains_preserved trigger fulfill b v _ hd
+        (ih (fun x hx => hnoFul x (List.mem_cons_of_mem _ hx)))
+        (hnoFul hd List.mem_cons_self)
+  simp [check, hgate, contains_true_implies_not_isEmpty hmem]
 
 private theorem countEq_removeAll_self (v : Val) (xs : List Val) :
     countEq v (removeAll v xs) = 0 := by
@@ -1313,6 +1481,29 @@ theorem replay_checkRuleFast_eq_check (r : Rule) (hist : List Event) (c : Call) 
   cases kind with
   | deny target =>
     simp [checkRuleFast, check]
+  | obligate trigger fulfill gate bindOpt =>
+    cases bindOpt with
+    | none =>
+      have hst : replayRuleState ⟨id, .obligate trigger fulfill gate none, msg⟩ hist =
+          .flag (specObligatePending trigger fulfill hist) := by
+        induction hist with
+        | nil => rfl
+        | cons e older ih =>
+          simp only [replayRuleState, ih, stepRuleState, specObligatePending]
+          split
+          · rfl
+          · split <;> rfl
+      rw [hst]
+      simp [checkRuleFast, check]
+    | some b =>
+      have hst : replayRuleState ⟨id, .obligate trigger fulfill gate (some b), msg⟩ hist =
+          .valSet (specObligateBoundPending trigger fulfill b hist) := by
+        induction hist with
+        | nil => rfl
+        | cons e older ih =>
+          simp only [replayRuleState, ih, stepRuleState, specObligateBoundPending]
+      rw [hst]
+      simp [checkRuleFast, check]
   | forbidAfter trigger forbidden clearedBy bindOpt =>
     cases bindOpt with
     | none =>
@@ -2590,6 +2781,15 @@ def hintFast (r : Rule) (st : RuleState) (c : Call) : String :=
           s!"Aggregate budget rule requires a non-negative integer argument '{k}' (cap {maxCount}, spent {spent}).{resetNote}"
     | .deny _ =>
       s!"'{c.tool}' with these arguments is unconditionally denied by rule '{r.id}'."
+    | .obligate trigger fulfill _ bindOpt =>
+      let trigDesc := renderTools trigger.tools
+      let fulDesc := renderTools fulfill.tools
+      match bindOpt with
+      | none =>
+        s!"Unfulfilled obligation before '{c.tool}': '{trigDesc}' occurred, so you must complete '{fulDesc}' before finishing."
+      | some _ =>
+        let pending := match st with | .valSet xs => xs | _ => []
+        s!"Unfulfilled resource obligation before '{c.tool}': complete '{fulDesc}' for remaining active handle(s) {renderVals pending}."
   prefixMsg ++ body
 
 /-- 基于增量状态收集所有违约项 `(ruleId, hint)`。 -/
@@ -2651,6 +2851,10 @@ def summarizeFastState (rules : List Rule) (sts : FastState) : List String :=
       if n >= 2 then some s!"{r.id}: streak({v.render})={n}/{maxCount}" else none
     | .limit _ maxCount (.sumOf k) _, .count spent =>
       if spent > 0 then some s!"{r.id}: sum({k})={spent}/{maxCount}" else none
+    | .obligate _ _ _ none, .flag true =>
+      some s!"{r.id}: PENDING_OBLIGATION"
+    | .obligate _ _ _ (some _), .valSet xs =>
+      if xs.isEmpty then none else some s!"{r.id}: UNCLOSED={renderVals xs}"
     | _, _ => none
 
 /-! ## 7. 静态规则一致性审计 (`auditRules`) -/
@@ -2717,6 +2921,17 @@ def auditRules (rules : List Rule) : List AuditFinding :=
           | _ => []
         w1 ++ w2 ++ w3
       | .forbidAfter _ _ _ _ => []
+      | .obligate _ fulfill _ _ =>
+        let blockedFul := rules.any fun other =>
+          match other.kind with
+          | .deny dPat =>
+            dPat.pred == .tt && !fulfill.tools.isEmpty &&
+            fulfill.tools.all (fun ft => matchesTool dPat.tools ft)
+          | _ => false
+        if blockedFul then
+          [{ severity := "error", code := "deadlockedObligation", ruleId := r.id,
+             message := s!"Obligation rule '{r.id}' requires '{renderTools fulfill.tools}', which is unconditionally denied by another rule." }]
+        else []
     acc ++ fs
   ) []
   emptyIds ++ dupIds ++ perRule
@@ -2832,8 +3047,28 @@ private def singlePresetRules (name : String) : Except String (List Rule) :=
         (some { tools := ["$host:reset_budget"] })
       message := some "Cumulative spend across the session must not exceed 10000 (reset via $host:reset_budget)."
     }]
+  | "coding/test-before-stop" =>
+    .ok [{
+      id := "coding:test-before-stop"
+      kind := .obligate
+        { tools := ["Edit", "MultiEdit", "Write", "Delete"] }
+        { tools := ["$host:test_pass"] }
+        { tools := ["$lifecycle:stop"] }
+        none
+      message := some "Code was modified — run verified tests before ending your turn."
+    }]
+  | "browser/close-own-pages" =>
+    .ok [{
+      id := "browser:close-own-pages"
+      kind := .obligate
+        { tools := ["new_page"] }
+        { tools := ["close_page"] }
+        { tools := ["$lifecycle:stop"] }
+        (some { earlierField := .out "pageId", targetArg := "pageId", invalidateField := some (.arg "pageId") })
+      message := some "Close every browser tab you opened via new_page before ending the task."
+    }]
   | other =>
-    .error s!"Unknown protocol preset '{other}'. Available: coding/read-before-edit, coding/test-before-push, coding/fresh-test-before-push, coding/anti-loop, coding/blast-radius, coding/strict-pack, net/secret-taint, browser/own-page, work/draft-before-send, work/verifier-gate, work/spend-limit"
+    .error s!"Unknown protocol preset '{other}'. Available: coding/read-before-edit, coding/test-before-push, coding/fresh-test-before-push, coding/test-before-stop, coding/anti-loop, coding/blast-radius, coding/strict-pack, net/secret-taint, browser/own-page, browser/close-own-pages, work/draft-before-send, work/verifier-gate, work/spend-limit"
 
 def presetRules (name : String) : Except String (List Rule) :=
   match name with
@@ -2950,5 +3185,25 @@ private def tHist2 : List Event := [mkEv "$host:clear_tab" [("pageId", .num 7)],
 #guard allowed [testBoundTaintRule] tHist2 (mkCall "screenshot" [("pageId", .num 7)]) == true
 #guard checkFast [testBoundTaintRule] (replayFast [testBoundTaintRule] tHist1) (mkCall "screenshot" [("pageId", .num 7)]) == false
 #guard checkFast [testBoundTaintRule] (replayFast [testBoundTaintRule] tHist1) (mkCall "screenshot" [("pageId", .num 8)]) == true
+
+-- 6) Obligation / Stop-Gate: unclosed browser tabs & untested edits block `$lifecycle:stop`!
+private def testStopCloseRule : Rule :=
+  { id := "close-own-pages",
+    kind := .obligate
+      { tools := ["new_page"] }
+      { tools := ["close_page"] }
+      { tools := ["$lifecycle:stop"] }
+      (some { earlierField := .out "pageId", targetArg := "pageId", invalidateField := some (.arg "pageId") }) }
+
+private def oHistOpen : List Event := [mkEv "new_page" [] true [("pageId", .num 11)], mkEv "new_page" [] true [("pageId", .num 10)]]
+private def oHistOneClosed : List Event := mkEv "close_page" [("pageId", .num 10)] :: oHistOpen
+private def oHistAllClosed : List Event := mkEv "close_page" [("pageId", .num 11)] :: oHistOneClosed
+
+#guard allowed [testStopCloseRule] [] (mkCall "$lifecycle:stop" []) == true
+#guard allowed [testStopCloseRule] oHistOpen (mkCall "$lifecycle:stop" []) == false
+#guard allowed [testStopCloseRule] oHistOneClosed (mkCall "$lifecycle:stop" []) == false
+#guard allowed [testStopCloseRule] oHistAllClosed (mkCall "$lifecycle:stop" []) == true
+#guard checkFast [testStopCloseRule] (replayFast [testStopCloseRule] oHistOneClosed) (mkCall "$lifecycle:stop" []) == false
+#guard checkFast [testStopCloseRule] (replayFast [testStopCloseRule] oHistAllClosed) (mkCall "$lifecycle:stop" []) == true
 
 end AgentGuard.Protocol

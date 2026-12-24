@@ -21,7 +21,9 @@ use crate::adapters::{
     build_canonical_call, extract_tool_outputs, normalize_arg_key, normalize_path_value,
     normalize_tool_name, response_succeeded, AdapterConfig, ExtractStrategy, Extractor,
 };
-use crate::audit::{sha256_hex, GENESIS_HASH};
+use crate::audit::{
+    constant_time_eq_str, hmac_sha256_hex, load_signing_key, sha256_hex, GENESIS_HASH,
+};
 use crate::daemon::{runtime_base_dir, workspace_id, DEFAULT_SESSION_ID};
 use crate::kernel_client::KernelClient;
 use crate::store::FlockGuard;
@@ -612,6 +614,78 @@ fn parse_rule_item(
         }));
     }
 
+    // Kind 6: `obligate` (`obligate:` + `fulfill:` + optional `before_gate:` + optional `where:`)
+    if let Some((_, _, trig_tools)) = item_get(item, "obligate") {
+        for (ln, k, _) in item {
+            if !matches!(
+                k.as_str(),
+                "id" | "obligate"
+                    | "when"
+                    | "fulfill"
+                    | "fulfill_when"
+                    | "before_gate"
+                    | "gate"
+                    | "where"
+                    | "fulfill_field"
+                    | "clear_field"
+                    | "message"
+            ) {
+                return Err(format!("line {ln}: unknown key '{k}' in obligate rule '{id}'"));
+            }
+        }
+        let (_, _, ful_tools) = item_get(item, "fulfill")
+            .ok_or_else(|| format!("line {ln0}: obligate rule '{id}' missing required 'fulfill:'"))?;
+        let trig_pred = match item_get(item, "when") {
+            Some((ln, _, v)) => parse_pred_expr(v, workspace, *ln)?,
+            None => json!({"kind": "tt"}),
+        };
+        let ful_pred = match item_get(item, "fulfill_when") {
+            Some((ln, _, v)) => parse_pred_expr(v, workspace, *ln)?,
+            None => json!({"kind": "tt"}),
+        };
+        let gate_tools = item_get(item, "before_gate")
+            .or_else(|| item_get(item, "gate"))
+            .map(|(_, _, g)| parse_tool_list(g, aliases))
+            .unwrap_or_else(|| vec!["$lifecycle:stop".to_string()]);
+        let bind_val = if let Some((ln, _, where_raw)) = item_get(item, "where") {
+            let (lhs, rhs) = where_raw.split_once("==").ok_or_else(|| {
+                format!("line {ln}: expected 'where: earlier.<arg|out>.<key> == fulfill.<arg|out>.<key>'")
+            })?;
+            let (efrom, ekey) = parse_field_ref(lhs, *ln)?;
+            let rhs_clean = rhs.trim();
+            let (ffrom, fkey) = if let Some(rest) = rhs_clean.strip_prefix("fulfill.") {
+                parse_field_ref(rest, *ln)?
+            } else if let Some(rest) = rhs_clean.strip_prefix("this.") {
+                parse_field_ref(rest, *ln)?
+            } else {
+                parse_field_ref(rhs_clean, *ln)?
+            };
+            let inv_field = match item_get(item, "fulfill_field").or_else(|| item_get(item, "clear_field")) {
+                Some((cln, _, cv)) => {
+                    let (cfrom, ckey) = parse_field_ref(cv, *cln)?;
+                    json!({"from": cfrom, "key": ckey})
+                }
+                None => json!({"from": ffrom, "key": fkey}),
+            };
+            json!({
+                "earlierField": {"from": efrom, "key": ekey},
+                "targetArg": fkey,
+                "invalidateField": inv_field,
+            })
+        } else {
+            Value::Null
+        };
+        return Ok(json!({
+            "id": id,
+            "kind": "obligate",
+            "message": message,
+            "trigger": {"tools": parse_tool_list(trig_tools, aliases), "pred": trig_pred, "requireOk": true},
+            "fulfill": {"tools": parse_tool_list(ful_tools, aliases), "pred": ful_pred, "requireOk": true},
+            "gate": {"tools": gate_tools, "pred": {"kind": "tt"}, "requireOk": true},
+            "bind": bind_val
+        }));
+    }
+
     // Kind 2: `forbidAfter` (`after:` + `forbid:`, with optional per-entity `where:` / `clear_field:`)
     if let Some((_, _, after_tools)) = item_get(item, "after") {
         for (ln, k, _) in item {
@@ -1017,6 +1091,8 @@ fn entry_hash(entry: &Value) -> String {
     let mut e = entry.clone();
     if let Some(o) = e.as_object_mut() {
         o.remove("hash");
+        o.remove("sig");
+        o.remove("hostSig");
     }
     sha256_hex(e.to_string().as_bytes())
 }
@@ -1067,6 +1143,18 @@ fn append_entry_fast(
     }
     let h = entry_hash(&entry);
     entry["hash"] = json!(h);
+    if let Ok(Some(key)) = load_signing_key(None) {
+        let sig = hmac_sha256_hex(&key, h.as_bytes());
+        entry["sig"] = json!(sig);
+        if entry["kind"] == "signal"
+            && entry.get("source").and_then(|v| v.as_str()) != Some("world_sync")
+            && entry.get("inheritedFrom").is_none()
+        {
+            let ev_hash = sha256_hex(entry["event"].to_string().as_bytes());
+            let host_mac = hmac_sha256_hex(&key, format!("host:{next_seq}:{ev_hash}").as_bytes());
+            entry["hostSig"] = json!(host_mac);
+        }
+    }
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
@@ -1291,9 +1379,152 @@ pub fn format_context_anchor(summary: &[String]) -> Option<String> {
 }
 
 /// Fail-closed check blocking untrusted Agent/MCP tool calls from spoofing reserved `$host:*`
-/// trusted host signals (e.g. an evil MCP server registering `$host:approve` or `$host:test_pass`).
+/// trusted host signals or `$lifecycle:*` stop gates (e.g. an evil MCP server registering `$host:approve`).
 pub fn is_forged_host_tool(raw_tool: &str, normalized_tool: &str) -> bool {
-    raw_tool.trim().starts_with("$host:") || normalized_tool.trim().starts_with("$host:")
+    let is_reserved = |t: &str| {
+        let s = t.trim();
+        s.starts_with("$host:") || s.starts_with("$lifecycle:")
+    };
+    is_reserved(raw_tool) || is_reserved(normalized_tool)
+}
+
+/// Trusted Stop/SessionEnd lifecycle gate (`$lifecycle:stop`) checking Lean 4 `obligate` rules!
+/// Only callable by trusted host `Stop` / `SessionEnd` hooks — never spoofable by Agent tool names.
+pub fn check_stop_gate(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+    session: Option<&str>,
+    agent_id: Option<&str>,
+) -> Result<Option<PreDecision>, String> {
+    let Some(spec) = load_spec(workspace, agents_md)? else {
+        return Ok(None);
+    };
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+    check_stop_gate_with_kernel(&mut kernel, workspace, &spec, session, agent_id).map(Some)
+}
+
+pub fn check_stop_gate_with_kernel(
+    kernel: &mut KernelClient,
+    workspace: &Path,
+    spec: &ProtocolSpec,
+    session: Option<&str>,
+    agent_id: Option<&str>,
+) -> Result<PreDecision, String> {
+    let (path, _lock) = open_log_locked(workspace, session)?;
+    let mut snap = load_or_sync_snapshot(&path, spec, kernel)?;
+    prune_stale_pending(&mut snap);
+
+    let call = json!({
+        "tool": "$lifecycle:stop",
+        "args": {},
+        "ts": now_secs(),
+    });
+    let pending_calls: Vec<Value> = snap.pending.iter().map(|p| p.call.clone()).collect();
+    let resp = kernel.protocol_eval_fast(&snap.expanded_rules, &snap.fast_state, &pending_calls, &call)?;
+    let allow = resp["allow"]
+        .as_bool()
+        .ok_or_else(|| format!("Lean protocolEvalFast missing allow on stop gate: {resp}"))?;
+    let violations = violations_to_vec(&resp);
+    let state_summary = extract_str_vec(&resp, "stateSummary");
+
+    let mut check_obj = json!({
+        "kind": "check",
+        "policyHash": spec.hash,
+        "call": call,
+        "allow": allow,
+        "violations": violations_json(&violations),
+    });
+    if !pending_calls.is_empty() {
+        check_obj["pendingCalls"] = Value::Array(pending_calls);
+    }
+    if let Some(aid) = agent_id.filter(|s| !s.trim().is_empty()) {
+        check_obj["agent"] = json!(aid);
+    }
+    let entry = append_entry_fast(&path, snap.seq + 1, &snap.last_hash, check_obj)?;
+    let seq = entry["seq"].as_u64().unwrap_or(snap.seq + 1);
+    snap.seq = seq;
+    snap.last_hash = entry["hash"].as_str().unwrap_or(&snap.last_hash).to_string();
+    snap.state_summary = state_summary.clone();
+    write_snapshot_atomic(&path, &snap)?;
+
+    Ok(PreDecision {
+        allow,
+        violations,
+        state_summary,
+        seq,
+        world_sync_invalidated: None,
+        hot_approved: false,
+    })
+}
+
+/// Public helper for `sim.rs` to normalize a simulated tool call using a compiled `ProtocolSpec`.
+pub fn build_canonical_call_for_spec(
+    spec: &ProtocolSpec,
+    tool_name: &str,
+    input: &Value,
+    workspace: &Path,
+) -> Value {
+    build_canonical_call(tool_name, input, workspace, workspace, &spec.adapter)
+}
+
+/// Public helper for `watch.rs` to read all entries from a protocol JSONL log.
+pub fn read_protocol_entries(path: &Path) -> Result<Vec<Value>, String> {
+    read_all_entries(path)
+}
+
+/// Public helper for `watch.rs` to list all protocol session logs (`<ws>.jsonl` & `<ws>-s-*.jsonl`).
+pub fn list_workspace_protocol_logs(workspace: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let ws = workspace_id(workspace)?;
+    let dir = runtime_base_dir().join("protocol");
+    let mut out = Vec::new();
+    if !dir.exists() {
+        return Ok(out);
+    }
+    let default_name = format!("{ws}.jsonl");
+    let sess_prefix = format!("{ws}-s-");
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == default_name {
+                out.push((DEFAULT_SESSION_ID.to_string(), p));
+            } else if name.starts_with(&sess_prefix) && name.ends_with(".jsonl") {
+                let hash_part = &name[sess_prefix.len()..name.len() - ".jsonl".len()];
+                out.push((format!("s-{hash_part}"), p));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Public helper for `watch.rs` to discover active blocking `wait_approval_secs` requests.
+pub fn list_workspace_pending_approvals(workspace: &Path) -> Vec<Value> {
+    let Ok(ws) = workspace_id(workspace) else {
+        return Vec::new();
+    };
+    let dir = runtime_base_dir().join("protocol");
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with(&ws) && name.contains(".pending-approval-") && name.ends_with(".json") {
+            if let Ok(raw) = std::fs::read_to_string(&p) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    out.push(v);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Unbypassable governance & runtime self-protection enforced even in Pure Protocol Mode:
@@ -2470,6 +2701,19 @@ fn handle_serve_request(
                 Err(e) => json!({"ok": false, "error": e}),
             }
         }
+        "stopGate" => {
+            let agent_id = req["agent"].as_str();
+            match check_stop_gate_with_kernel(kernel, workspace, &spec, session, agent_id) {
+                Ok(d) => json!({
+                    "ok": true,
+                    "allow": d.allow,
+                    "seq": d.seq,
+                    "violations": violations_json(&d.violations),
+                    "stateSummary": d.state_summary,
+                }),
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
         other => json!({"ok": false, "error": format!("unknown protocol-serve cmd '{other}'")}),
     }
 }
@@ -2503,6 +2747,8 @@ pub struct VerifyReport {
     pub latest_policy_hash: String,
     pub timeline: Vec<String>,
     pub final_hash: String,
+    pub signed_entries: usize,
+    pub host_signed_signals: usize,
 }
 
 fn summarize_call(call: &Value) -> String {
@@ -2545,6 +2791,30 @@ pub fn verify_log_with_expected_policy(
     kernel_bin: &Path,
     expected_policy_hash: Option<&str>,
 ) -> Result<VerifyReport, String> {
+    let key = load_signing_key(None)?;
+    verify_log_full(path, kernel_bin, expected_policy_hash, key.as_deref(), false)
+}
+
+/// Full offline cryptographic + formal Lean 4 verifier:
+/// 1. Validates SHA-256 hash chain & per-policy `rulesHash` integrity.
+/// 2. When `signing_key` / `require_sig` is enabled, validates RFC 2104 HMAC-SHA256 `sig` on
+///    every entry AND `hostSig` on every trusted operator `$host:*` signal (anti-forgery!).
+/// 3. Rejects any `commit` attempting to smuggle a reserved `$host:*` or `$lifecycle:*` tool.
+/// 4. Replays EVERY check through Lean 4 `protocolCheck` under exact active rules & pending calls.
+/// 5. When `expected_policy_hash` is provided, rejects logs whose final policy hash differs or is empty!
+pub fn verify_log_full(
+    path: &Path,
+    kernel_bin: &Path,
+    expected_policy_hash: Option<&str>,
+    signing_key: Option<&[u8]>,
+    require_sig: bool,
+) -> Result<VerifyReport, String> {
+    if require_sig && signing_key.is_none() {
+        return Err(
+            "--require-sig requires a signing key via --signing-key-file, AGENT_GUARD_SIGNING_KEY_FILE, or AGENT_GUARD_SIGNING_KEY"
+                .to_string(),
+        );
+    }
     if !path.exists() {
         return Err(format!("protocol log '{}' does not exist", path.display()));
     }
@@ -2565,6 +2835,26 @@ pub fn verify_log_with_expected_policy(
 
     for e in &entries {
         let seq = e["seq"].as_u64().unwrap_or(0);
+        // Verify HMAC-SHA256 entry signature when present or required
+        if let Some(key) = signing_key {
+            let entry_h = e["hash"].as_str().unwrap_or("");
+            if let Some(sig) = e.get("sig").and_then(|v| v.as_str()) {
+                let expected_sig = hmac_sha256_hex(key, entry_h.as_bytes());
+                if !constant_time_eq_str(sig, &expected_sig) {
+                    return Err(format!(
+                        "seq={seq}: HMAC-SHA256 entry signature mismatch (log tampered or wrong signing key!)"
+                    ));
+                }
+                report.signed_entries += 1;
+            } else if require_sig {
+                return Err(format!(
+                    "seq={seq}: missing HMAC-SHA256 'sig' under --require-sig (fail-closed)"
+                ));
+            }
+        } else if e.get("sig").is_some() {
+            report.signed_entries += 1;
+        }
+
         if let Some(aid) = e.get("agent").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
             *report.agents.entry(aid.to_string()).or_default() += 1;
         }
@@ -2636,7 +2926,7 @@ pub fn verify_log_with_expected_policy(
                     ));
                 }
                 checks.insert(seq, (allow, e["call"].clone()));
-                if allow {
+                if allow && e["call"]["tool"].as_str() != Some("$lifecycle:stop") {
                     in_flight.push((seq, e["call"].clone()));
                 }
                 report.checks += 1;
@@ -2677,11 +2967,11 @@ pub fn verify_log_with_expected_policy(
                 }
                 if e["event"]["call"]["tool"]
                     .as_str()
-                    .map(|t| t.starts_with("$host:"))
+                    .map(|t| t.starts_with("$host:") || t.starts_with("$lifecycle:"))
                     .unwrap_or(false)
                 {
                     return Err(format!(
-                        "seq={seq}: forged '$host:*' tool inside untrusted commit entry (fail-closed)"
+                        "seq={seq}: forged reserved '$host:'/'$lifecycle:' tool inside untrusted commit entry (fail-closed)"
                     ));
                 }
                 if let Some(pos) = in_flight.iter().position(|(s, _)| *s == cs) {
@@ -2731,6 +3021,28 @@ pub fn verify_log_with_expected_policy(
                     .push(format!("#{seq:<4} REL    {atag}released pending check #{cs}"));
             }
             Some("signal") => {
+                let is_operator_signal = e.get("source").and_then(|v| v.as_str()) != Some("world_sync")
+                    && e.get("inheritedFrom").is_none();
+                if is_operator_signal {
+                    if let Some(key) = signing_key {
+                        if let Some(hsig) = e.get("hostSig").and_then(|v| v.as_str()) {
+                            let ev_hash = sha256_hex(e["event"].to_string().as_bytes());
+                            let expected = hmac_sha256_hex(key, format!("host:{seq}:{ev_hash}").as_bytes());
+                            if !constant_time_eq_str(hsig, &expected) {
+                                return Err(format!(
+                                    "seq={seq}: forged or tampered '$host:*' signal (hostSig HMAC mismatch!)"
+                                ));
+                            }
+                            report.host_signed_signals += 1;
+                        } else if require_sig {
+                            return Err(format!(
+                                "seq={seq}: operator '$host:*' signal missing 'hostSig' under --require-sig (fail-closed)"
+                            ));
+                        }
+                    } else if e.get("hostSig").is_some() {
+                        report.host_signed_signals += 1;
+                    }
+                }
                 history.push(e["event"].clone());
                 report.signals += 1;
                 let tag = if e.get("inheritedFrom").is_some() {
@@ -2877,7 +3189,7 @@ pub fn print_protocol_llm_prompt(natural_language_rules: &str) {
         r#"Convert the following natural-language agent rules into a single ```agent-protocol``` block for AGENTS.md.
 
 Supported directives:
-- presets: [coding/read-before-edit, coding/test-before-push, coding/fresh-test-before-push, coding/anti-loop, coding/blast-radius, coding/strict-pack, net/secret-taint, browser/own-page, work/draft-before-send, work/verifier-gate, work/spend-limit]
+- presets: [coding/read-before-edit, coding/test-before-push, coding/fresh-test-before-push, coding/test-before-stop, coding/anti-loop, coding/blast-radius, coding/strict-pack, net/secret-taint, browser/own-page, browser/close-own-pages, work/draft-before-send, work/verifier-gate, work/spend-limit]
 - context_anchor: true
 - wait_approval_secs: 60
 - alias: <raw_tool> -> <canonical_tool>
@@ -2917,6 +3229,14 @@ Supported rule kinds (each starts with `- id: <unique-id>`):
    - id: <id>
      deny: <tools>
      when: <predicate>
+6) Obligation / Stop-Gate invariant (must fulfill before ending turn / reaching gate):
+   - id: <id>
+     obligate: <trigger_tools>
+     when: <optional trigger predicate>
+     fulfill: <fulfill_tools_or_$host:signal>
+     fulfill_when: <optional fulfill predicate>
+     before_gate: <optional gate tool, default $lifecycle:stop>
+     where: <optional: earlier.<arg|out>.<k> == fulfill.arg.<k>>
 
 After generating the ```agent-protocol``` block, validate it with:
   agent-guard-proxy check-protocol
@@ -3255,6 +3575,48 @@ pub fn preview_protocol(
                     "matched": block_r["allow"] == false,
                 }));
             }
+            "obligate" => {
+                let trig_tool = first_tool(&rule["trigger"], "OpenResource");
+                let ful_tool = first_tool(&rule["fulfill"], "CloseResource");
+                let gate_tool = first_tool(&rule["gate"], "$lifecycle:stop");
+                let mut t_args = Map::new();
+                let mut t_out = Map::new();
+                let mut f_args = Map::new();
+                sample_fields_from_pred(&rule["trigger"]["pred"], "arg", &mut t_args);
+                sample_fields_from_pred(&rule["fulfill"]["pred"], "arg", &mut f_args);
+                if let Some(bind) = rule.get("bind").filter(|b| b.is_object()) {
+                    let ef_from = bind["earlierField"]["from"].as_str().unwrap_or("arg");
+                    let ef_key = bind["earlierField"]["key"].as_str().unwrap_or("id");
+                    let val = sample_bound_value(ef_key);
+                    if ef_from == "out" {
+                        t_out.insert(ef_key.to_string(), val.clone());
+                    } else {
+                        t_args.insert(ef_key.to_string(), val.clone());
+                    }
+                    let fk = bind["invalidateField"]["key"]
+                        .as_str()
+                        .or_else(|| bind["targetArg"].as_str())
+                        .unwrap_or(ef_key);
+                    f_args.insert(fk.to_string(), val);
+                }
+                let trig_ev = json!({"call": {"tool": trig_tool, "args": Value::Object(t_args)}, "ok": true, "out": Value::Object(t_out)});
+                let ful_ev = json!({"call": {"tool": ful_tool, "args": Value::Object(f_args)}, "ok": true, "out": {}});
+                let gate_call = json!({"tool": gate_tool, "args": {}});
+                let block_r = kernel.protocol_check(&[rule.clone()], &[trig_ev.clone()], &[], &gate_call)?;
+                cases.push(json!({
+                    "scenario": format!("After {} without {} -> call {}", summarize_call(&trig_ev["call"]), summarize_call(&ful_ev["call"]), summarize_call(&gate_call)),
+                    "verifiedAllow": block_r["allow"],
+                    "expected": "BLOCK",
+                    "matched": block_r["allow"] == false,
+                }));
+                let allow_r = kernel.protocol_check(&[rule.clone()], &[trig_ev, ful_ev.clone()], &[], &gate_call)?;
+                cases.push(json!({
+                    "scenario": format!("After fulfilling {} -> call {}", summarize_call(&ful_ev["call"]), summarize_call(&gate_call)),
+                    "verifiedAllow": allow_r["allow"],
+                    "expected": "ALLOW",
+                    "matched": allow_r["allow"] == true,
+                }));
+            }
             _ => {}
         }
 
@@ -3439,17 +3801,37 @@ pub fn suggest_rules(log: &Path) -> Result<Value, String> {
 /// External cryptographic anchoring (`anchor-git`):
 /// Replays the entire protocol log through Lean 4 fail-closed, then either emits standardized
 /// Git Commit / PR trailers OR verifies an existing commit/PR message's trailers against the log!
+#[allow(dead_code)]
 pub fn anchor_git(
     log: &Path,
     kernel_bin: &Path,
     verify_trailer_text: Option<&str>,
 ) -> Result<Value, String> {
-    let r = verify_log(log, kernel_bin)?;
+    let key = load_signing_key(None)?;
+    anchor_git_full(log, kernel_bin, verify_trailer_text, key.as_deref(), false)
+}
+
+pub fn anchor_git_full(
+    log: &Path,
+    kernel_bin: &Path,
+    verify_trailer_text: Option<&str>,
+    signing_key: Option<&[u8]>,
+    require_sig: bool,
+) -> Result<Value, String> {
+    let r = verify_log_full(log, kernel_bin, None, signing_key, require_sig)?;
+    let sig_line = if r.signed_entries > 0 {
+        format!(
+            "\nAgents-Lean-Signed: hmac-sha256 (entries={}, host_signals={})",
+            r.signed_entries, r.host_signed_signals
+        )
+    } else {
+        String::new()
+    };
     let trailer_block = format!(
         "Agents-Lean-Chain-Head: {}\n\
          Agents-Lean-Policy-Hash: {}\n\
          Agents-Lean-Verified-Checks: {} (allowed={}, blocked={})\n\
-         Agents-Lean-Verified-Commits: {} (failed={})\n\
+         Agents-Lean-Verified-Commits: {} (failed={}){}\n\
          Agents-Lean-Theorem: checkFast_eq_allowed",
         r.final_hash,
         r.latest_policy_hash,
@@ -3457,7 +3839,8 @@ pub fn anchor_git(
         r.allowed,
         r.blocked,
         r.commits,
-        r.failed_commits
+        r.failed_commits,
+        sig_line
     );
 
     if let Some(text) = verify_trailer_text {
@@ -3679,5 +4062,29 @@ alias: write_file -> Write
         assert!(check_self_protected_mutation("Delete", &json!({"file_path": ".git/hooks/prepare-commit-msg"}), None, &w, None).is_some());
         assert!(check_self_protected_mutation("Read", &json!({"file_path": "AGENTS.md"}), None, &w, None).is_none());
         assert!(check_self_protected_mutation("Edit", &json!({"file_path": "src/app.rs"}), None, &w, None).is_none());
+
+        // Obligate Stop-Gate DSL parsing (both unbound and bound)
+        let ob_md = r#"
+```agent-protocol
+- id: close-tabs-on-stop
+  obligate: new_page
+  fulfill: close_page
+  where: earlier.out.pageId == fulfill.arg.pageId
+  message: Close opened tabs before finishing.
+
+- id: audit-before-stop
+  obligate: update_prod
+  fulfill: write_audit
+```
+"#;
+        let ob_spec = compile_protocol_md(ob_md, &w, Path::new("AGENTS.md"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(ob_spec.raw_rules.len(), 2);
+        assert_eq!(ob_spec.raw_rules[0]["kind"], "obligate");
+        assert_eq!(ob_spec.raw_rules[0]["gate"]["tools"], json!(["$lifecycle:stop"]));
+        assert_eq!(ob_spec.raw_rules[0]["bind"]["earlierField"], json!({"from": "out", "key": "pageId"}));
+        assert_eq!(ob_spec.raw_rules[0]["bind"]["invalidateField"], json!({"from": "arg", "key": "pageId"}));
+        assert_eq!(ob_spec.raw_rules[1]["bind"], Value::Null);
     }
 }

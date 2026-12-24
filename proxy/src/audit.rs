@@ -429,8 +429,8 @@ pub fn read_audit_entries(audit_path: &Path) -> Result<Vec<AuditEntry>, String> 
     Ok(entries)
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 implementation (zero external crate dependencies).
-pub fn sha256_hex(data: &[u8]) -> String {
+/// Pure-Rust FIPS 180-4 SHA-256 returning raw 32-byte digest (zero external crate dependencies).
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -507,11 +507,92 @@ pub fn sha256_hex(data: &[u8]) -> String {
         h[7] = h[7].wrapping_add(hh);
     }
 
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let bytes = sha256_bytes(data);
     let mut hex = String::with_capacity(64);
-    for word in h {
-        hex.push_str(&format!("{word:08x}"));
+    for b in bytes {
+        hex.push_str(&format!("{b:02x}"));
     }
     hex
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 hex MAC for cryptographic audit & `$host:*` anti-forgery.
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    let mut block_key = [0u8; 64];
+    if key.len() > 64 {
+        let h = sha256_bytes(key);
+        block_key[..32].copy_from_slice(&h);
+    } else {
+        block_key[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= block_key[i];
+        opad[i] ^= block_key[i];
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(data);
+    let inner_hash = sha256_bytes(&inner);
+
+    let mut outer = Vec::with_capacity(64 + 32);
+    outer.extend_from_slice(&opad);
+    outer.extend_from_slice(&inner_hash);
+    sha256_hex(&outer)
+}
+
+/// Constant-time ASCII hex comparison to prevent timing side channels during MAC verification.
+pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Resolves an optional out-of-band HMAC-SHA256 signing key from `--signing-key-file`,
+/// `AGENT_GUARD_SIGNING_KEY_FILE`, or `AGENT_GUARD_SIGNING_KEY` (trimmed non-empty bytes).
+pub fn load_signing_key(explicit_file: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
+    if let Some(p) = explicit_file {
+        let raw = std::fs::read_to_string(p)
+            .map_err(|e| format!("failed reading signing key file '{}': {e}", p.display()))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!("signing key file '{}' is empty", p.display()));
+        }
+        return Ok(Some(trimmed.as_bytes().to_vec()));
+    }
+    if let Ok(path_str) = std::env::var("AGENT_GUARD_SIGNING_KEY_FILE") {
+        let trimmed_p = path_str.trim();
+        if !trimmed_p.is_empty() {
+            let raw = std::fs::read_to_string(trimmed_p)
+                .map_err(|e| format!("failed reading AGENT_GUARD_SIGNING_KEY_FILE '{trimmed_p}': {e}"))?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(format!("AGENT_GUARD_SIGNING_KEY_FILE '{trimmed_p}' is empty"));
+            }
+            return Ok(Some(trimmed.as_bytes().to_vec()));
+        }
+    }
+    if let Ok(env_k) = std::env::var("AGENT_GUARD_SIGNING_KEY") {
+        let trimmed = env_k.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.as_bytes().to_vec()));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -527,6 +608,27 @@ mod tests {
         assert_eq!(
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn test_hmac_sha256_rfc4231_vectors() {
+        // RFC 4231 Test Case 1: key = 0x0b * 20, data = "Hi There"
+        let k1 = [0x0bu8; 20];
+        assert_eq!(
+            hmac_sha256_hex(&k1, b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // RFC 4231 Test Case 6: key > 64 bytes (0xaa * 131)
+        let k6 = [0xaau8; 131];
+        assert_eq!(
+            hmac_sha256_hex(&k6, b"Test Using Larger Than Block-Size Key - Hash Key First"),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
     }
 }

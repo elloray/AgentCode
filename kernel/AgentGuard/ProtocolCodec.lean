@@ -283,6 +283,16 @@ def ruleToJson (r : Rule) : Json :=
       ("message", msgJson),
       ("target", patternToJson target)
     ]
+  | .obligate trigger fulfill gate bindOpt =>
+    Json.mkObj [
+      ("id", .str r.id),
+      ("kind", .str "obligate"),
+      ("message", msgJson),
+      ("trigger", patternToJson trigger),
+      ("fulfill", patternToJson fulfill),
+      ("gate", patternToJson gate),
+      ("bind", match bindOpt with | some b => bindingToJson b | none => .null)
+    ]
 
 def parseRule (j : Json) : Except String Rule := do
   let id ← (← j.getObjVal? "id").getStr?
@@ -322,6 +332,12 @@ def parseRule (j : Json) : Except String Rule := do
   | "deny" =>
     let target ← parsePattern (← j.getObjVal? "target")
     pure { id, kind := .deny target, message }
+  | "obligate" =>
+    let trigger ← parsePattern (← j.getObjVal? "trigger")
+    let fulfill ← parsePattern (← j.getObjVal? "fulfill")
+    let gate ← parsePattern (← j.getObjVal? "gate")
+    let bindOpt ← parseOptBinding j "bind"
+    pure { id, kind := .obligate trigger fulfill gate bindOpt, message }
   | other => throw s!"unknown protocol rule kind '{other}'"
 
 /-- 展开 `presets` + `rules`（先预设后自定义，保持确定顺序）。 -/
@@ -568,11 +584,13 @@ def handleProtocolPresets : Json :=
     ("coding/read-before-edit", "Require successful Read(path) before Edit/MultiEdit/Write(path)."),
     ("coding/test-before-push", "Require $host:test_pass since last code edit before git_push."),
     ("coding/fresh-test-before-push", "Require $host:test_pass after latest edit AND within 600s TTL before git_push."),
+    ("coding/test-before-stop", "Stop-Gate obligation: if code was modified, require verified $host:test_pass before ending the turn ($lifecycle:stop)."),
     ("coding/anti-loop", "Trip circuit breaker after 5 consecutive edits to the same file (reset via $host:reset_loop)."),
     ("coding/blast-radius", "Cap distinct modified files to 15 per session."),
     ("coding/strict-pack", "Complete coding bundle: read-before-edit (with external file-change invalidation) + test-before-push + anti-loop + blast-radius + secret-taint."),
     ("net/secret-taint", "Block outbound network fetches after reading secret files (cleared via $host:declassify)."),
     ("browser/own-page", "Browser agent may only interact with active pages it opened via new_page (invalidated on close_page)."),
+    ("browser/close-own-pages", "Stop-Gate obligation: require close_page for every tab opened via new_page before ending the task ($lifecycle:stop)."),
     ("work/draft-before-send", "Require create_draft before send_email/send_message (each draft sent at most once)."),
     ("work/verifier-gate", "A-class deterministic gate locking B-class verifier: require verify_quality(verdict='pass') after edits before deploy/publish/release."),
     ("work/spend-limit", "Aggregate numeric spend cap (sum_of amount <= 10000) with concurrent non-overcommit reservation.")

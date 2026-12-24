@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563eb.svg" alt="License: MIT" height="20" /></a>
   <a href="kernel/lean-toolchain"><img src="https://img.shields.io/badge/Lean%204-v4.37.1-7c3aed.svg" alt="Lean 4 v4.37.1" height="20" /></a>
   <a href="proxy/Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.85%2B-ea580c.svg" alt="Rust" height="20" /></a>
-  <a href="scripts/verify-proofs.sh"><img src="https://img.shields.io/badge/Lean%204%20%E8%AF%81%E6%98%8E-156%20%E6%9D%A1%E5%AE%9A%E7%90%86%20%7C%200%20sorry-16a34a.svg" alt="156 条定理" height="20" /></a>
+  <a href="scripts/verify-proofs.sh"><img src="https://img.shields.io/badge/Lean%204%20%E8%AF%81%E6%98%8E-160%20%E6%9D%A1%E5%AE%9A%E7%90%86%20%7C%200%20sorry-16a34a.svg" alt="160 条定理" height="20" /></a>
   <a href="benchmarks/RESULTS.zh-CN.md"><img src="https://img.shields.io/badge/%E7%A6%BB%E7%BA%BF%E6%A8%A1%E6%8B%9F%E6%BC%8F%E6%94%BE%E7%8E%87-0.0%25%20(208%2F208%20%E6%8B%A6%E6%88%AA)-0891b2.svg" alt="模拟基准 0% 漏放率" height="20" /></a>
   <a href="scripts/fuzz_differential.py"><img src="https://img.shields.io/badge/%E5%B7%AE%E5%88%86%E6%A8%A1%E7%B3%8A%E6%B5%8B%E8%AF%95-10%2C000%20%E6%AC%A1%20%7C%200%20%E5%B7%AE%E5%BC%82-0d9488.svg" alt="10,000 次 0 差异" height="20" /></a>
 </p>
@@ -29,25 +29,22 @@
 
 **agents.lean** 把规则搬出 Prompt，放进卡在工具调用前的 **Lean 4 形式化运行时引擎**（支持 Claude Code / Codex CLI / Cursor / Gemini CLI、MCP 代理、Shell 沙箱与 Python / TypeScript SDK）：
 
-- **领域无关的 5 原语通用规则代数**（[`Protocol.lean`](kernel/AgentGuard/Protocol.lean)）：一套数学内核即可表达**任意领域**的 Agent 规范——`requireSince`（带字段绑定、事件失效、单次消耗 `consume_once` 与 **`valid_for_secs` TTL 时效**的前置条件）、`forbidAfter`（全局与**按字段实体级绑定的污点隔离**）、`workflow`（有限状态机阶段流转）、`limit`（总量 / 去重 / 连续防死循环 / **`sum_of` 数值聚合累计预算**）、`deny`（无状态硬禁止）。
-- **经数学证明的 O(1) 状态机 + 全分支并发预占（Reservation）**：运行期通过 `FastState` 做 O(1) 判定（由定理 `checkFast_eq_allowed` 证明与全量历史回放 100% 恒等），并对所有并发在途调用做悲观预占（覆盖无绑定/带绑定/带 TTL 的 `consume_once`、总量、`distinctBy` 爆炸半径、`consecutiveSame` 抗循环与 `sum_of` 聚合预算全部 8 条并发定理），从数学上杜绝并行双花、配额超卖与预算超支；同时内置治理自保护（阻止篡改 `AGENTS.md`/Hook 配置/状态目录）、`$host:*` 信号防伪造与纯协议模式 Safe-Exec Shell 守卫。
+- **领域无关的 6 原语通用规则代数**（[`Protocol.lean`](kernel/AgentGuard/Protocol.lean)）：一套数学内核即可表达**任意领域**的 Agent 规范——`requireSince`（带字段绑定、事件失效、单次消耗 `consume_once` 与 **`valid_for_secs` TTL 时效**的前置条件）、`forbidAfter`（全局与**按字段实体级绑定的污点隔离**）、`workflow`（有限状态机阶段流转）、`limit`（总量 / 去重 / 连续防死循环 / **`sum_of` 数值聚合累计预算**）、`deny`（无状态硬禁止），以及 **`obligate`（Obligation / Stop-Gate 义务收尾门禁**——例如“改完代码结束前必须跑测试”、“新开的浏览器标签页结束前必须全部关闭”，直接对接 Claude Code / Codex `Stop` 与 Gemini `AfterAgent` Hook，未履约前数学禁止结束会话！）。
+- **经数学证明的 O(1) 状态机 + 全分支并发预占 + Streamable HTTP/SSE 远程 MCP 反向代理**：运行期通过 `FastState` 做 O(1) 判定（由定理 `checkFast_eq_allowed` 证明与全量历史回放 100% 恒等），对并发在途调用做悲观预占（覆盖全部 8 条并发定理），并同时支持 **stdio MCP（`proxy`）** 与**零依赖 Streamable HTTP / SSE 远程 MCP 反向代理（`proxy-http`）**（可直接守护远程浏览器、GitHub/Linear/Slack/Notion SaaS MCP 服务，自动注入 `guard_status` / `guard_checklist` 并拦截在本地出口之前）。
+- **防篡改密码学签名 + 外部 Git 锚定**：支持 RFC 2104 **HMAC-SHA256** 自动签发日志 `sig` 与可信人工 `$host:*` 信号 `hostSig`（通过 `AGENT_GUARD_SIGNING_KEY` 或 `--signing-key-file`），支持 `verify-protocol --require-sig` 离线强验真、防伪造 `$host:*`/`$lifecycle:*`、导出 HTML/Markdown 合规证书（`protocol-report`），并锚定到 Git Commit / PR Trailer（`anchor-git`）。
 - **Lean 4 状态驱动的 OS 级沙箱闭环（`--os-sandbox`）**（[`os_sandbox.rs`](proxy/src/os_sandbox.rs)）：直接把实时 Lean 4 状态（阶段、目录锁、保护路径、敏感污点）编译为 **macOS Seatbelt（`/usr/bin/sandbox-exec`）** 或 **Linux Landlock LSM**（含受保护路径目录减法排除与严格 fail-closed 断网）内核态隔离策略，子进程哪怕调用原生 Python/C 系统调用也绕不过 Lean 判决。
-- **对抗上下文压缩 + 对齐物理世界（World-Sync）**：
-  - **确定性工作记忆锚点（`context_anchor: true`）**：每次 `PostToolUse` 自动把 Lean 4 `FastState` 摘要注入模型上下文，上下文再怎么压缩也不丢规则状态。
-  - **MCP 虚拟只读内省工具（`guard_status` / `guard_checklist`）**：代理任意 MCP Server 时自动向模型暴露只读内省工具，让模型行动前能主动查清单规划，而不是靠猜撞墙。
-  - **World-Sync 文件指纹探针**：在 `Edit`/`Write` 前校验文件磁盘 SHA-256；一旦发现外部进程改动了文件，自动写入 `$host:file_changed` 失效信号并由 Lean 4 强制要求重新 `Read`。
-- **意图即规约 + 外部密码学锚定**：
-  - 写完规则跑 `preview-protocol`，自动构造反例与正例**现场跑通 Lean 4 内核**输出 `[WILL BLOCK]` / `[WILL ALLOW]`；也可从已有运行日志跑 `suggest-rules` 自动反推规则。
-  - 每次校验、真实提交（失败不算证据）、宿主信号与 `--agent <ID>` 归因都写入 SHA-256 哈希链日志，支持离线 Lean 4 100% 重放（`verify-protocol`）、一键导出 HTML/Markdown 合规证书（`protocol-report`），并可自动锚定到 Git Commit / PR Trailer（`anchor-git` + `scripts/install-git-hook.sh`）。
+- **全流程工具链统一对齐 `agent-protocol` + 对抗压缩 + World-Sync**：
+  - `draft --protocol`（支持中英文自然语言自动识别浏览器/办公/义务规则生成并经 Lean 4 自检）、`policy-diff`（CI 阻断 `agent-protocol` 规则弱化回归）、`watch`（实时监听 `protocol/*.jsonl` 与等待中的热审批并支持单键 `y` 放行）、`simulate`（直接对 `agent-protocol` 跑 JSON 场景离线推演）、`preview-protocol`（现场跑通 Lean 4 输出反例）与 `suggest-rules`（日志反推规则）。
+  - **确定性工作记忆锚点（`context_anchor: true`）** + **World-Sync 文件 SHA-256 外部变更探针** + **MCP 虚拟只读内省（`guard_status` / `guard_checklist`）**。
 - **完全保留 v1.4 Coding 安全微内核**：原有 ```` ```agent-guard ```` 的 20 个可组合安全插件（沙箱、路径保护、Safe-Exec、跨 Bash/MCP 密钥断网、子 Agent 权限衰减）100% 兼容。
 
 | 维度 | 纯 Prompt `AGENTS.md` | 正则 / 单步脚本校验 | **agents.lean** |
 | :--- | :--- | :--- | :--- |
 | 长对话 / 上下文压缩后是否失效 | 压缩后大幅遗忘 | 只能看单步，无状态 | **0.0% 漏放率 + `context_anchor` 确定性记忆锚点** |
-| 是否只限写代码（Browser / WorkAgent？） | 仅软约束 | 写死单场景正则 | **领域无关 5 原语通用 Lean 4 规则代数** |
-| 能否防并行双花与外部文件漂移 | 不能 | 不能 | **Lean 并发预占证明 + World-Sync SHA-256 探针** |
-| 能否离线验真与 Git 锚定 | 不能 | 仅日志无数学回放 | **SHA-256 链 + 100% Lean 4 重放 + Git Trailer** |
-| 运行开销 | 每轮消耗提示词空间 | 视实现而定 | **0 后台常驻进程、0 MB 空闲内存、总计 5.5 MB** |
+| 是否能强制“结束前必须收尾/履约”？ | 靠模型自觉 | 不能 | **`obligate` Stop-Gate 定理 + `Stop` Hook 硬门禁** |
+| 是否覆盖 Coding / Browser / 远程 SaaS MCP？ | 仅软约束 | 写死单场景正则 | **6 原语通用代数 + Hooks + stdio & HTTP/SSE MCP 代理** |
+| 能否离线防篡改验真与 Git 锚定 | 不能 | 仅日志无数学回放 | **SHA-256 链 + HMAC-SHA256 签名 + Lean 4 重放 + Git Trailer** |
+| 运行开销 | 每轮消耗提示词空间 | 视实现而定 | **0 后台常驻进程、0 MB 空闲内存、总计 ~5.5 MB** |
 
 ---
 
@@ -89,42 +86,49 @@ git clone https://github.com/elloray/agents.lean.git && cd agents.lean
 可直接参考中英文开箱示例（[`examples/AGENTS.protocol.zh-CN.md`](examples/AGENTS.protocol.zh-CN.md) / [`examples/AGENTS.protocol.md`](examples/AGENTS.protocol.md)）：
 
 ```sh
-agent-guard-proxy init --profile protocol # 或 --profile browser / work，一键生成 agent-protocol 模板
-agent-guard-proxy protocol-presets        # 查看全部 11 个官方通用预设
-agent-guard-proxy check-protocol          # Lean 4 静态审计（查死锁 / 重复 ID / 无效状态）
-agent-guard-proxy preview-protocol        # 现场跑通 Lean 4，输出每条规则的 [WILL BLOCK] / [WILL ALLOW] 反例！
+# 安装后支持更简洁的 `agents-lean` 命令别名（等价于 `agent-guard-proxy`）
+agents-lean draft --protocol "浏览器必须新开页面并在结束前关闭；改代码先读后写、结束前必须跑测试" --out AGENTS.md
+agents-lean init --profile protocol # 或 --profile browser / work，一键生成 agent-protocol 模板
+agents-lean protocol-presets        # 查看全部 13 个官方通用预设（含 Stop-Gate 义务预设）
+agents-lean check-protocol          # Lean 4 静态审计（查死锁 / 重复 ID / 无效状态）
+agents-lean preview-protocol        # 现场跑通 Lean 4，输出每条规则的 [WILL BLOCK] / [WILL ALLOW] 反例！
 ```
 
-### 3. 一键接入任意 Agent
+### 3. 一键接入任意 Agent（含 `Stop` 义务门禁与远程 HTTP/SSE MCP）
 
 ```sh
 # Coding Agent（Claude Code / Codex CLI / Cursor / Gemini CLI / 任意命令行 Agent）
 # 团队共享仓库可追加 `--portable`，写入便携 PATH 命令而不写死本机绝对路径
-agent-guard-proxy setup-claude --write    # 接入 Claude Code PreToolUse + PostToolUse（自动上下文锚定 + 跑通测试解锁）
-agent-guard-proxy setup-codex --write     # 接入 OpenAI Codex CLI .codex/hooks.json + config.toml（支持 Bash / apply_patch / MCP；Codex 内执行 /hooks 信任）
-agent-guard-proxy setup-cursor --write    # 接入 Cursor 原生 Hooks + MCP
-agent-guard-proxy setup-gemini --write    # 接入 Gemini CLI BeforeTool / AfterTool
-agent-guard-proxy doctor                  # 一键体检（同时检查 agent-protocol 与 agent-guard 规则 + Hook 状态）
-agent-guard-proxy exec --os-sandbox -- cargo test  # OS 内核态沙箱守卫（macOS Seatbelt / Linux Landlock）
-agent-guard-proxy sandbox-profile                  # 查看从实时 Lean 4 状态推导出的内核态沙箱配置
+agents-lean setup-claude --write    # 接入 Claude Code PreToolUse + PostToolUse + Stop（义务收尾门禁）
+agents-lean setup-codex --write     # 接入 OpenAI Codex CLI .codex/hooks.json（Pre/Post/Stop）+ config.toml；Codex 内执行 /hooks 信任
+agents-lean setup-cursor --write    # 接入 Cursor 原生 Hooks + MCP
+agents-lean setup-gemini --write    # 接入 Gemini CLI BeforeTool / AfterTool / AfterAgent（Stop-Gate）
+agents-lean doctor                  # 一键体检（同时检查 agent-protocol 与 agent-guard 规则 + Hook 状态）
+agents-lean exec --os-sandbox -- cargo test  # OS 内核态沙箱守卫（macOS Seatbelt / Linux Landlock）
 
-# 任意浏览器 / WorkAgent MCP Server（自动注入 guard_status & guard_checklist 虚拟工具）
-agent-guard-proxy proxy --workspace . --session work-1 --agent browser-bot \
+# 本地 stdio MCP Server（自动注入 guard_status & guard_checklist 虚拟工具）
+agents-lean proxy --workspace . --session work-1 --agent browser-bot \
   -- npx -y chrome-devtools-mcp@latest
+
+# 远程 Streamable HTTP / SSE MCP 反向代理（零依赖守护远程浏览器/SaaS MCP 服务！）
+agents-lean proxy-http --listen 127.0.0.1:8787 \
+  --upstream https://mcp.example.com/mcp --header "Authorization: Bearer $MCP_TOKEN"
 ```
 
 ---
 
 ## 通用协议语法（```` ```agent-protocol ````）
 
-在 `AGENTS.md` 中自由组合 **11 个官方预设**与 **5 种通用原语**：
+在 `AGENTS.md` 中自由组合 **13 个官方预设**与 **6 种通用原语**：
 
 ```markdown
 ```agent-protocol
 presets:
   - coding/strict-pack            # 改前先读(含 World-Sync 外部变更失效) + 推前先测 + 防死循环 + 爆炸半径 + 秘钥断网
+  - coding/test-before-stop       # 义务门禁：改过代码后未通过测试，禁止结束回合（$lifecycle:stop）
   - coding/fresh-test-before-push # 改后重测且 600 秒 TTL 内有效才允许 git_push
   - browser/own-page              # 只能操作自己 new_page 新开的活跃页面（close_page 后自动失效）
+  - browser/close-own-pages       # 义务门禁：所有由本会话新开的 pageId 在结束前必须逐一 close_page
   - work/draft-before-send        # 发送邮件/消息前必须先建草稿，每份草稿最多发送一次
   - work/verifier-gate            # 改代码后必须通过 verify_quality(verdict="pass") 才允许 deploy/publish/release
   - work/spend-limit              # 累计花费上限（sum_of amount <= 10000，负数/缺参一律 fail-closed）
@@ -166,7 +170,14 @@ wait_approval_secs: 60        # 遇人工审批规则时原地等待最多 60 �
   deny: transfer_funds
   when: this.arg.amount > 10000
 
-# 6) 自定义工具返回值提取器（支持 json_path / line_marker / after_prefix / key_value）
+# 6) 义务 / 收尾门禁（触发后必须在 $lifecycle:stop 结束前履约，支持按字段绑定每个资源！）
+- id: close-opened-pages
+  obligate: new_page
+  fulfill: close_page
+  where: earlier.out.pageId == fulfill.arg.pageId
+  message: 结束任务前必须关闭所有由本会话打开的浏览器页面。
+
+# 7) 自定义工具返回值提取器（支持 json_path / line_marker / after_prefix / key_value）
 - extract: open_ticket
   out: ticketId
   after_prefix: "Ticket: "
@@ -217,16 +228,19 @@ guard.close();
 ## 控场、Git 锚定与离线审计
 
 ```sh
-# 1. 查看实时状态、发送可信宿主信号、实时放行等待中的热审批
-agent-guard-proxy protocol-status --session s1
-agent-guard-proxy protocol-signal --session s1 --agent operator approve
-agent-guard-proxy protocol-signal --session s1 phase phase=execute
-agent-guard-proxy protocol-spawn --parent s1 --child sub-1   # 子会话自动继承父会话污点与约束
+# 1. 实时驾驶舱（同时监控 protocol 日志与等待中的热审批，按 y 一键放行、t 发送 test_pass）
+agents-lean watch --session s1
+agents-lean protocol-status --session s1
+agents-lean protocol-signal --session s1 --agent operator approve
+agents-lean protocol-spawn --parent s1 --child sub-1         # 子会话自动继承父会话污点与约束
 
-# 2. 离线 Lean 4 全量回放、HTML 合规证书与日志反推规则
-agent-guard-proxy verify-protocol --session s1
-agent-guard-proxy protocol-report --session s1 --format html --out compliance-cert.html
-agent-guard-proxy suggest-rules --session s1
+# 2. HMAC-SHA256 签名防篡改 + 离线 Lean 4 全量回放 + CI 策略回归门禁 + 场景模拟
+export AGENT_GUARD_SIGNING_KEY="$(openssl rand -hex 32)"     # 或传 --signing-key-file <PATH>
+agents-lean verify-protocol --session s1 --require-sig       # 校验哈希链 + HMAC 签名 + 100% Lean 4 重放
+agents-lean policy-diff --base old.md --head AGENTS.md       # CI 阻断 agent-protocol / agent-guard 规则弱化
+agents-lean simulate --trace scenario.json                   # 直接对 agent-protocol 跑离线场景与 Stop-Gate 断言
+agents-lean protocol-report --session s1 --format html --out compliance-cert.html
+agents-lean suggest-rules --session s1
 
 # 3. 把 Lean 4 校验链头自动写入 Git Commit / PR Trailer 并支持 CI 强验证
 ./scripts/install-git-hook.sh --repo . --session s1          # 安装 prepare-commit-msg 钩子
@@ -255,7 +269,7 @@ flowchart LR
     Agent["Claude / Codex / Cursor / Gemini / MCP / Python & TS SDK"] -->|"POSIX flock + Pre-Check"| Proxy["Rust 护栏代理 (2.5 MB)<br/>适配器 · World-Sync · 并发预占 · 实时热审批"]
     Operator["人工 / CI 宿主信号<br/>(approve / test_pass / phase / file_changed)"] -.->|"可信 $host:* 信号"| Proxy
     Rules["AGENTS.md<br/>(agent-protocol + agent-guard)"] -->|"热加载"| Proxy
-    Proxy -->|"O(1) FastState + PendingCalls"| Kernel["Lean 4 证明内核 (3.0 MB)<br/>156 条定理 · 0 sorryAx"]
+    Proxy -->|"O(1) FastState + PendingCalls"| Kernel["Lean 4 证明内核 (3.0 MB)<br/>160 条定理 · 0 sorryAx"]
     Kernel -->|"放行 / 拦截 + 状态感知修复提示"| Proxy
     Proxy -->|"Post-Commit + 工作记忆锚点"| Log["SHA-256 防篡改日志<br/>离线 Lean 重放 · HTML 证书 · Git Trailer"]
 ```
@@ -266,7 +280,7 @@ flowchart LR
   - `checkFast_eq_allowed` — O(1) 增量状态机 `FastState` 与全量历史语义 `allowed` 100% 恒等。
   - `explainFast_nil_iff`、`explainFast_replay_iff_allowed` — 零违例当且仅当放行。
   - `run_sound`、`sinceFlag_implies_ok_witness`、`sinceBoundFlag_implies_ok_witness` — 失败调用（`ok = false`）永不充当前置证据。
-  - `forbidAfter_blocks_after_trigger`、`forbidAfter_bound_blocks_after_trigger`、`deny_rule_blocks`。
+  - `forbidAfter_blocks_after_trigger`、`forbidAfter_bound_blocks_after_trigger`、`deny_rule_blocks`、`obligate_blocks_unfulfilled`、`obligate_bound_blocks_unfulfilled`（第 6 原语义务收尾门禁定理）。
 - **并发预占、数值聚合预算与 TTL 时效证明**（[`Protocol.lean`](kernel/AgentGuard/Protocol.lean)）：
   - `checkFastWithPending_nil`、`explainFastWithPending_nil_iff`。
   - `reserve_consumeOnce_blocks_when_exhausted`、`reserve_consumeOnce_bound_blocks_when_exhausted`、`reserve_consumeOnce_ttl_blocks_when_exhausted`、`reserve_consumeOnce_bound_ttl_blocks_when_exhausted` — 全分支并发调用无法双花单次消耗凭证。
@@ -281,7 +295,7 @@ flowchart LR
 ```text
 agents.lean/
 ├── AGENTS.md                   # 本仓库自身执行的硬规则契约
-├── kernel/                     # Lean 4 通用协议引擎 + 微内核（156 条定理，0 sorry）
+├── kernel/                     # Lean 4 通用协议引擎 + 微内核（160 条定理，0 sorry）
 ├── proxy/                      # 零常驻 Rust 代理（协议引擎、OS 沙箱、适配层、Hook、MCP、CLI）
 ├── sdk/
 │   ├── python/                 # 零依赖 Python SDK（pyproject.toml + 单元测试）

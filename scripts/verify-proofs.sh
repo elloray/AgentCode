@@ -31,6 +31,8 @@ import AgentGuard
 #print axioms AgentGuard.Protocol.forbidAfter_blocks_after_trigger
 #print axioms AgentGuard.Protocol.forbidAfter_bound_blocks_after_trigger
 #print axioms AgentGuard.Protocol.deny_rule_blocks
+#print axioms AgentGuard.Protocol.obligate_blocks_unfulfilled
+#print axioms AgentGuard.Protocol.obligate_bound_blocks_unfulfilled
 #print axioms AgentGuard.Protocol.sumOf_negative_or_missing_blocks
 #print axioms AgentGuard.Protocol.sinceLatestTs_implies_fresh_ok_witness
 #print axioms AgentGuard.Protocol.ttl_expired_blocks

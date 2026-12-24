@@ -45,10 +45,15 @@ That's it — zero manual JSON editing and zero rule syntax to memorize!
 
 | Profile | Best For | Protections Included |
 | :--- | :--- | :--- |
-| `coding` *(default)* | Everyday Coding Agents | Read-before-write, test-before-push on `main`, permanent network isolation after reading `.env`, auto-detected lockfiles/migrations/CI protected |
+| `protocol` *(Recommended)* | Universal Coding + Stop-Gate | Generates ```` ```agent-protocol ````: `coding/strict-pack` + `coding/test-before-stop` + `context_anchor: true` |
+| `browser` | Browser / Chrome DevTools MCP Agents | Generates ```` ```agent-protocol ````: `browser/own-page` + `browser/close-own-pages` (Stop-Gate) + per-tab PII isolation |
+| `work` | Business / Office WorkAgents | Generates ```` ```agent-protocol ````: `work/draft-before-send` + `work/verifier-gate` + `work/spend-limit` + 60s hot approval |
+| `coding` *(legacy default)* | Everyday Coding Agents (`agent-guard`) | Read-before-write, test-before-push on `main`, permanent network isolation after reading `.env`, auto-detected lockfiles/migrations/CI protected |
 | `db-readonly` | Backend & analytics repos | Everything in `coding` + **strict read-only SQL** (all mutations/DDL hard-denied) + block deleting `.sql` files |
 | `ops-strict` | Production & high-risk ops | Step cap `30` + read-only SQL + **human single-use approval required for every file write and git push** |
 | `minimal` | Lightweight boundary only | Workspace sandbox + secret-read anti-exfiltration only (no read-before-write requirement) |
+
+> **v1.7 Highlights**: Use the concise **`agents-lean`** CLI alias after install; enjoy **`obligate` Stop-Gates** (auto-wired into Claude Code `Stop`, Codex `Stop`, and Gemini `AfterAgent` hooks), **`proxy-http`** (zero-dependency Streamable HTTP / SSE remote MCP reverse proxy), **RFC 2104 HMAC-SHA256 signing** (`AGENT_GUARD_SIGNING_KEY` + `verify-protocol --require-sig`), and unified `agent-protocol` support across `draft --protocol`, `policy-diff`, `watch`, and `simulate`.
 
 ---
 

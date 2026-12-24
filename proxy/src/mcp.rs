@@ -72,6 +72,10 @@ pub struct ProtocolMcpContext {
     pub wait_approval_secs: Option<u64>,
 }
 
+pub fn virtual_guard_tool_defs_pub() -> Vec<Value> {
+    virtual_guard_tool_defs()
+}
+
 fn virtual_guard_tool_defs() -> Vec<Value> {
     vec![
         json!({
@@ -521,6 +525,18 @@ pub fn format_deny_from_eval(id: &Value, tool_name: &str, eval: &EvalResponse) -
             "Review policy constraints.",
         )
     }
+}
+
+pub fn build_mcp_deny_response_pub(
+    id: &Value,
+    tool_name: &str,
+    code: &str,
+    theorem: &str,
+    message: &str,
+    needed_approval: Option<&str>,
+    repair_hint: &str,
+) -> Value {
+    build_mcp_deny_response(id, tool_name, code, theorem, message, needed_approval, repair_hint)
 }
 
 fn build_mcp_deny_response(

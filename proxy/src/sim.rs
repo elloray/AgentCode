@@ -1,10 +1,173 @@
 use crate::agents_md::CompiledAgentsPolicy;
 use crate::canonicalizer::{canonicalize_mcp_tool_call_full, canonicalize_path};
 use crate::kernel_client::KernelClient;
+use crate::protocol::{self, ProtocolSpec};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::time::Instant;
+
+/// Runs a JSON trace scenario file directly against a fresh warm Lean 4 Universal Protocol
+/// kernel compiled from ```` ```agent-protocol ````!
+///
+/// Supported step objects in the JSON array:
+/// - Tool step: `{"label": "...", "tool": "navigate_page", "args": {"pageId": 7}, "out": {"pageId": 7}, "ok": true, "ts": 1000, "expect": "allow"|"deny", "expectRule": "browser/own-page"}`
+/// - Host signal step: `{"signal": "test_pass", "args": {}, "ts": 1000}` (or `{"host": "test_pass", ...}`)
+/// - Stop-Gate step: `{"stop_gate": true, "expect": "deny"|"allow", "expectRule": "browser/close-own-pages"}`
+pub fn run_protocol_simulate(
+    trace_path: &Path,
+    workspace: &Path,
+    kernel_bin: &Path,
+    spec: &ProtocolSpec,
+) -> Result<(), String> {
+    let raw = std::fs::read_to_string(trace_path)
+        .map_err(|e| format!("failed reading trace file '{}': {e}", trace_path.display()))?;
+    let steps: Vec<Value> = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid JSON array in '{}': {e}", trace_path.display()))?;
+
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+    let init = kernel.protocol_init_fast(&spec.presets, &spec.raw_rules)?;
+    let rules = init["rules"]
+        .as_array()
+        .cloned()
+        .ok_or("Lean protocolInitFast missing expanded rules")?;
+    let mut fast_state = init["fastState"].clone();
+
+    println!("=== agents.lean Universal Protocol Simulator (```agent-protocol```) ===");
+    println!("Policy : {} ({} expanded rule(s))", spec.source.display(), rules.len());
+    println!("Trace  : {} ({} steps)\n", trace_path.display(), steps.len());
+
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut sim_ts: u64 = 1_700_000_000;
+
+    for (idx, step) in steps.iter().enumerate() {
+        let step_no = idx + 1;
+        let ts = step.get("ts").and_then(|v| v.as_u64()).unwrap_or_else(|| {
+            sim_ts += 1;
+            sim_ts
+        });
+
+        // 1. Host signal step
+        if let Some(sig) = step
+            .get("signal")
+            .or_else(|| step.get("host"))
+            .and_then(|v| v.as_str())
+        {
+            let tool_name = if sig.starts_with("$host:") {
+                sig.to_string()
+            } else {
+                format!("$host:{sig}")
+            };
+            let args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+            let mut flat_args = serde_json::Map::new();
+            crate::adapters::flatten_scalars(&args, "", 0, &mut flat_args);
+            let event = json!({
+                "call": {"tool": tool_name, "args": Value::Object(flat_args), "ts": ts},
+                "ok": true,
+                "out": {},
+                "ts": ts,
+            });
+            let cresp = kernel.protocol_commit_fast(&rules, &fast_state, &event)?;
+            fast_state = cresp["fastState"].clone();
+            println!("[HOST ] #{step_no} signal({tool_name}) committed");
+            passed += 1;
+            continue;
+        }
+
+        // 2. Stop-Gate (`$lifecycle:stop`) or regular Tool call step
+        let is_stop = step.get("stop_gate").and_then(|v| v.as_bool()).unwrap_or(false);
+        let (label, call) = if is_stop {
+            let lbl = step
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("$lifecycle:stop (Stop-Gate)");
+            (
+                lbl.to_string(),
+                json!({"tool": "$lifecycle:stop", "args": {}, "ts": ts}),
+            )
+        } else {
+            let tool = step
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("step #{step_no}: missing 'tool', 'signal', or 'stop_gate'"))?;
+            let args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+            let mut c = protocol::build_canonical_call_for_spec(spec, tool, &args, workspace);
+            c["ts"] = json!(ts);
+            let lbl = step
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or(tool)
+                .to_string();
+            (lbl, c)
+        };
+
+        let t0 = Instant::now();
+        let eval = kernel.protocol_eval_fast(&rules, &fast_state, &[], &call)?;
+        let us = t0.elapsed().as_micros();
+
+        let allow = eval["allow"].as_bool().unwrap_or(false);
+        let decision = if allow { "allow" } else { "deny" };
+        let viol_ids: Vec<String> = eval["violations"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| {
+                        v["id"]
+                            .as_str()
+                            .or_else(|| v["ruleId"].as_str())
+                            .map(String::from)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let expect = step.get("expect").and_then(|v| v.as_str());
+        let expect_rule = step.get("expectRule").and_then(|v| v.as_str());
+        let dec_ok = expect.map(|e| e == decision).unwrap_or(true);
+        let rule_ok = expect_rule
+            .map(|er| viol_ids.iter().any(|v| v == er))
+            .unwrap_or(true);
+
+        if dec_ok && rule_ok {
+            passed += 1;
+            println!(
+                "[{:>5}] #{step_no} {label} ({us} us){}",
+                decision.to_uppercase(),
+                if viol_ids.is_empty() {
+                    String::new()
+                } else {
+                    format!(" -> violates [{}]", viol_ids.join(", "))
+                }
+            );
+        } else {
+            failed += 1;
+            println!(
+                "[FAIL ] #{step_no} {label}: expected decision={expect:?} rule={expect_rule:?}, got decision='{decision}' violations={viol_ids:?}"
+            );
+        }
+
+        // If allowed and not a read-only stop_gate, commit the simulated outcome to Lean FastState!
+        if allow && !is_stop {
+            let ok = step.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+            let out = step.get("out").cloned().unwrap_or_else(|| json!({}));
+            let event = json!({
+                "call": call,
+                "ok": ok,
+                "out": out,
+                "ts": ts,
+            });
+            let cresp = kernel.protocol_commit_fast(&rules, &fast_state, &event)?;
+            fast_state = cresp["fastState"].clone();
+        }
+    }
+
+    println!("\nProtocol simulation summary: {passed} passed, {failed} failed.");
+    if failed > 0 {
+        return Err(format!("protocol simulation failed ({failed} assertion mismatch(es))"));
+    }
+    Ok(())
+}
 
 /// Runs a JSON trace scenario file against a fresh warm Lean 4 kernel compiled from `AGENTS.md`.
 ///

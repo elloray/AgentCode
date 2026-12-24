@@ -693,15 +693,17 @@ pub fn print_claude_setup(workspace: &Path, kernel_bin: &Path, portable: bool) -
     let ws_str = workspace.display().to_string();
     let kernel_str = kernel_bin.display().to_string();
 
-    let (pre_cmd, post_cmd) = if portable {
+    let (pre_cmd, post_cmd, stop_cmd) = if portable {
         (
             "agent-guard-proxy hook".to_string(),
             "agent-guard-proxy post-hook".to_string(),
+            "agent-guard-proxy stop-hook".to_string(),
         )
     } else {
         (
             format!("{exe_str} hook --workspace {ws_str} --kernel {kernel_str}"),
             format!("{exe_str} post-hook --workspace {ws_str} --kernel {kernel_str}"),
+            format!("{exe_str} stop-hook --workspace {ws_str} --kernel {kernel_str}"),
         )
     };
 
@@ -728,11 +730,21 @@ pub fn print_claude_setup(workspace: &Path, kernel_bin: &Path, portable: bool) -
                         }
                     ]
                 }
+            ],
+            "Stop": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": stop_cmd
+                        }
+                    ]
+                }
             ]
         }
     });
 
-    println!("=== 1. Claude Code PreToolUse + PostToolUse Hooks (.claude/settings.json) ===");
+    println!("=== 1. Claude Code PreToolUse + PostToolUse + Stop Hooks (.claude/settings.json) ===");
     println!(
         "{}\n",
         serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?
@@ -1273,6 +1285,34 @@ pub fn run_gemini_hook(
         .or_else(|| payload.get("event"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    if matches!(gemini_event, "AfterAgent" | "SessionEnd" | "Stop") {
+        match crate::protocol::check_stop_gate(
+            &workspace,
+            &kernel_bin,
+            agents_md,
+            session_id.as_deref(),
+            explicit_agent,
+        ) {
+            Ok(Some(dec)) if !dec.allow && !is_observe => {
+                let ids: Vec<&str> = dec.violations.iter().map(|(id, _)| id.as_str()).collect();
+                let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+                let reason = format!(
+                    "[BLOCKED by agents.lean Stop-Gate | theorem=obligate_blocks_unfulfilled]\nUnfulfilled obligation(s) [{}] prevent ending turn (log #{}):\n{}",
+                    ids.join(", "),
+                    dec.seq,
+                    hints.join("\n")
+                );
+                return emit_gemini_deny(&reason, exit_code_on_deny);
+            }
+            Err(e) if !is_observe => {
+                return emit_gemini_deny(&format!("[BLOCKED by agents.lean Stop-Gate] {e}"), exit_code_on_deny);
+            }
+            _ => {
+                println!("{}", json!({"decision": "allow"}));
+                return 0;
+            }
+        }
+    }
     if gemini_event == "AfterTool" {
         let mut notes: Vec<String> = Vec::new();
         let resp = payload
@@ -1630,7 +1670,111 @@ fn is_codex_shell_tool(tool_name: &str) -> bool {
     )
 }
 
-/// Runs as an OpenAI Codex CLI native `PreToolUse` / `PostToolUse` hook (`.codex/hooks.json`).
+/// Runs as a Claude Code / Codex `Stop` (or `SessionEnd`) Obligation Gate hook (`$lifecycle:stop`).
+///
+/// Evaluates Lean 4 `obligate` rules (`theorem obligate_blocks_unfulfilled` / `obligate_bound_blocks_unfulfilled`).
+/// If any obligation triggered during the session remains unfulfilled (e.g., edited code without
+/// running tests, or opened browser pages not yet closed), emits `{"decision": "block", "reason": "..."}`
+/// so the harness forces the agent to fulfill its obligation before terminating!
+#[allow(clippy::too_many_arguments)]
+pub fn run_stop_hook(
+    explicit_workspace: Option<&Path>,
+    explicit_kernel: Option<&Path>,
+    agents_md: Option<&Path>,
+    explicit_session: Option<&str>,
+    explicit_agent: Option<&str>,
+    observe_override: bool,
+    exit_code_on_deny: bool,
+) -> i32 {
+    let mut raw_stdin = String::new();
+    let _ = std::io::stdin().read_to_string(&mut raw_stdin);
+    let payload: Value = serde_json::from_str(raw_stdin.trim()).unwrap_or_else(|_| json!({}));
+
+    let session_id: Option<String> = explicit_session
+        .map(|s| s.to_string())
+        .or_else(|| {
+            payload
+                .get("session_id")
+                .or_else(|| payload.get("conversation_id"))
+                .or_else(|| payload.get("thread_id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let hook_cwd: Option<PathBuf> = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let workspace: PathBuf = match explicit_workspace {
+        Some(w) => w.to_path_buf(),
+        None => hook_cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+    };
+
+    let Ok(kernel_bin) = resolve_kernel_binary(explicit_kernel, &workspace) else {
+        println!("{{}}");
+        return 0;
+    };
+
+    match crate::protocol::check_stop_gate(
+        &workspace,
+        &kernel_bin,
+        agents_md,
+        session_id.as_deref(),
+        explicit_agent,
+    ) {
+        Ok(Some(dec)) if !dec.allow => {
+            let ids: Vec<&str> = dec.violations.iter().map(|(id, _)| id.as_str()).collect();
+            let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+            let reason = format!(
+                "[BLOCKED by agents.lean Stop-Gate | theorem=obligate_blocks_unfulfilled]\n\
+                 Unfulfilled obligation(s) [{}] prevent ending this turn (log #{}).\n\
+                 Complete before stopping:\n{}",
+                ids.join(", "),
+                dec.seq,
+                hints.join("\n")
+            );
+            if observe_override {
+                eprintln!("[agents.lean OBSERVE MODE - STOP GATE WOULD BLOCK] {reason}");
+                println!("{{}}");
+                0
+            } else {
+                println!("{}", json!({"decision": "block", "reason": reason}));
+                if exit_code_on_deny {
+                    eprintln!("{reason}");
+                    2
+                } else {
+                    0
+                }
+            }
+        }
+        Ok(_) => {
+            println!("{{}}");
+            0
+        }
+        Err(e) if !observe_override => {
+            let reason = format!("[BLOCKED by agents.lean Stop-Gate | fail-closed] {e}");
+            println!("{}", json!({"decision": "block", "reason": reason}));
+            if exit_code_on_deny {
+                eprintln!("{reason}");
+                2
+            } else {
+                0
+            }
+        }
+        Err(_) => {
+            println!("{{}}");
+            0
+        }
+    }
+}
+
+/// Runs as an OpenAI Codex CLI native `PreToolUse` / `PostToolUse` / `Stop` hook (`.codex/hooks.json`).
 ///
 /// Supports:
 /// - Both `PreToolUse` and `PostToolUse` events via `hook_event_name` (Zero-Daemon flock store).
@@ -1750,6 +1894,55 @@ pub fn run_codex_hook(
         .map(|c| c.safe_commands.clone())
         .unwrap_or_default();
     let base_dir = hook_cwd.as_deref().unwrap_or(workspace.as_path());
+
+    // === Stop: Lean 4 Obligation Stop-Gate (`$lifecycle:stop`) ===
+    if event_name == "Stop" {
+        if let Ok(kb) = resolve_kernel_binary(explicit_kernel, &workspace) {
+            match crate::protocol::check_stop_gate(
+                &workspace,
+                &kb,
+                agents_md,
+                session_id.as_deref(),
+                explicit_agent,
+            ) {
+                Ok(Some(dec)) if !dec.allow => {
+                    let ids: Vec<&str> = dec.violations.iter().map(|(id, _)| id.as_str()).collect();
+                    let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+                    let reason = format!(
+                        "[BLOCKED by agents.lean Stop-Gate | theorem=obligate_blocks_unfulfilled]\n\
+                         Unfulfilled obligation(s) [{}] prevent ending this Codex turn (log #{}).\n\
+                         Complete before stopping:\n{}",
+                        ids.join(", "),
+                        dec.seq,
+                        hints.join("\n")
+                    );
+                    if observe_override {
+                        eprintln!("[agents.lean OBSERVE MODE - STOP GATE WOULD BLOCK] {reason}");
+                        println!("{{}}");
+                        return 0;
+                    }
+                    println!("{}", json!({"decision": "block", "reason": reason}));
+                    if exit_code_on_deny {
+                        eprintln!("{reason}");
+                        return 2;
+                    }
+                    return 0;
+                }
+                Err(e) if !observe_override => {
+                    let reason = format!("[BLOCKED by agents.lean Stop-Gate | fail-closed] {e}");
+                    println!("{}", json!({"decision": "block", "reason": reason}));
+                    if exit_code_on_deny {
+                        eprintln!("{reason}");
+                        return 2;
+                    }
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+        println!("{{}}");
+        return 0;
+    }
 
     // === PostToolUse: Commit real execution outcome + emit context_anchor / test-pass unlock ===
     if event_name == "PostToolUse" {

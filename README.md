@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563eb.svg" alt="License: MIT" height="20" /></a>
   <a href="kernel/lean-toolchain"><img src="https://img.shields.io/badge/Lean%204-v4.37.1-7c3aed.svg" alt="Lean 4 v4.37.1" height="20" /></a>
   <a href="proxy/Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.85%2B-ea580c.svg" alt="Rust" height="20" /></a>
-  <a href="scripts/verify-proofs.sh"><img src="https://img.shields.io/badge/Lean%204%20Proofs-156%20Theorems%20%7C%200%20sorry-16a34a.svg" alt="156 Theorems, 0 sorry" height="20" /></a>
+  <a href="scripts/verify-proofs.sh"><img src="https://img.shields.io/badge/Lean%204%20Proofs-160%20Theorems%20%7C%200%20sorry-16a34a.svg" alt="160 Theorems, 0 sorry" height="20" /></a>
   <a href="benchmarks/RESULTS.md"><img src="https://img.shields.io/badge/Simulated%20Leak%20Rate-0.0%25%20(208%2F208%20blocked)-0891b2.svg" alt="0% Simulated Leak Rate" height="20" /></a>
   <a href="scripts/fuzz_differential.py"><img src="https://img.shields.io/badge/Diff%20Fuzz-10%2C000%20checks%20%7C%200%20mismatches-0d9488.svg" alt="10,000 Diff Fuzz 0 mismatches" height="20" /></a>
 </p>
@@ -29,25 +29,22 @@ System prompts and plain `AGENTS.md` files are soft suggestions. After 20–50 t
 
 **agents.lean** moves deterministic rules **out of the prompt and into a compiled Lean 4 runtime engine** sitting on the tool boundary (Claude Code / Codex CLI / Cursor / Gemini CLI hooks, bidirectional MCP proxy, CLI wrapper, or Python / TypeScript SDK):
 
-- **100% Domain-Independent Universal Protocol Algebra** ([`Protocol.lean`](kernel/AgentGuard/Protocol.lean)): Express rules for **any** agent with 5 orthogonal, formally verified primitives — `requireSince` (prerequisites with field binding, invalidation, `consume_once`, & **`valid_for_secs` TTL freshness**), `forbidAfter` (global & **per-entity bound taint isolation**), `workflow` (finite-state phases), `limit` (total / distinct / anti-loop / **`sum_of` aggregate numeric budgets**), and `deny` (stateless invariants).
-- **Mathematically Proven O(1) Execution + Complete Concurrent Reservations**: Every pre-check runs in O(1) via Lean `FastState` (proven 100% equivalent to full-history replay by theorem `checkFast_eq_allowed`) and accounts for in-flight parallel tool calls across **every reservation branch** (unbound/bound/TTL `consume_once`, `total`, `distinctBy`, `consecutiveSame`, and `sum_of` budgets) with built-in governance self-protection (`AGENTS.md` / hooks / runtime dir), `$host:*` anti-spoofing, and Safe-Exec shell protection even in Pure Protocol Mode.
+- **100% Domain-Independent 6-Primitive Universal Protocol Algebra** ([`Protocol.lean`](kernel/AgentGuard/Protocol.lean)): Express rules for **any** agent with 6 orthogonal, formally verified primitives — `requireSince` (prerequisites with field binding, invalidation, `consume_once`, & **`valid_for_secs` TTL freshness**), `forbidAfter` (global & **per-entity bound taint isolation**), `workflow` (finite-state phases), `limit` (total / distinct / anti-loop / **`sum_of` aggregate numeric budgets**), `deny` (stateless invariants), and **`obligate` (Obligation / Stop-Gate** — e.g. "must run tests after editing code" or "must close every opened browser tab" before ending the turn via Claude Code / Codex `Stop` and Gemini `AfterAgent` hooks!).
+- **Mathematically Proven O(1) Execution + Complete Concurrent Reservations + Streamable HTTP/SSE Remote MCP Proxy**: Every pre-check runs in O(1) via Lean `FastState` (`checkFast_eq_allowed`), covers all 8 concurrent reservation theorems, and guards BOTH local stdio MCP (`proxy`) and remote HTTP/HTTPS/SSE MCP servers (`proxy-http`, zero new dependencies, auto-injecting `guard_status` / `guard_checklist`).
+- **Cryptographic Tamper-Proof Signing (RFC 2104 HMAC-SHA256) & Git Anchoring**: Automatically signs every log entry (`sig`) and trusted operator `$host:*` signal (`hostSig`) via `AGENT_GUARD_SIGNING_KEY` / `--signing-key-file`, verified offline by `verify-protocol --require-sig` and anchored into Git commit/PR trailers (`anchor-git`).
 - **Lean-Driven OS-Level Sandbox Enforcement (`--os-sandbox`)** ([`os_sandbox.rs`](proxy/src/os_sandbox.rs)): Compiles live Lean 4 state (`phase`, `lockedScopes`, `protectedPaths`, `secretTainted`) directly into **macOS Seatbelt (`/usr/bin/sandbox-exec`)** or **Linux Landlock LSM** (with protected-path directory subtraction and strict fail-closed network isolation) so child processes launched via `exec --os-sandbox` cannot bypass Lean decisions even through raw Python/C syscalls.
-- **Anti-Compaction & World-Sync Grounding**:
-  - **Deterministic Working-Memory Anchor (`context_anchor: true`)**: Injects compact Lean 4 state summaries back into `PostToolUse` context so rules survive context compaction.
-  - **Virtual MCP Introspection (`guard_status` & `guard_checklist`)**: Transparently exposed on every proxied MCP server so LLMs can inspect their own live Lean 4 checklist before planning.
-  - **World-Sync File Fingerprint Probe**: Detects external file edits on disk between `Read` and `Edit` via SHA-256 and automatically emits `$host:file_changed` to force a fresh read.
-- **Intent ≡ Spec & External Cryptographic Anchoring**:
-  - Preview every rule live against the Lean 4 kernel with `preview-protocol` (`[WILL BLOCK]` / `[WILL ALLOW]`) and mine empirical rules from past traces with `suggest-rules`.
-  - Every check, commit, host signal, and `--agent <ID>` attribution is recorded in a SHA-256 hash-chained log, replayable offline by Lean 4 (`verify-protocol`), exportable as HTML/Markdown Compliance Certificates (`protocol-report`), and anchorable into Git commit/PR trailers (`anchor-git` + `scripts/install-git-hook.sh`).
+- **Unified `agent-protocol` Developer Workflows + Anti-Compaction + World-Sync**:
+  - `draft --protocol` (CN/EN auto-formalizer for browser/work/obligation contracts), `policy-diff` (CI regression gate for `agent-protocol` & `agent-guard`), `watch` (live cockpit tailing protocol logs & hot-unblocking paused approvals with `y`), `simulate` (JSON trace + Stop-Gate dry-run simulator), `preview-protocol` (live Lean 4 counterexamples), and `suggest-rules`.
+  - **Deterministic Working-Memory Anchor (`context_anchor: true`)** + **World-Sync File SHA-256 Probe** + **Virtual MCP Introspection (`guard_status` / `guard_checklist`)**.
 - **Full Coding Security Microkernel Preserved**: Continues to support all 20 composable `agent-guard` OS/Safe-Exec plugins (workspace sandbox, protected paths, secret taint across Bash/HTTP/MCP, phase gates, scope locks, subagent attenuation).
 
 | | Prompt-Only `AGENTS.md` | Regex / Single-Step Filters | **agents.lean** |
 | :--- | :--- | :--- | :--- |
 | Survives context compaction? | Decays sharply after compaction | Single-step only | **0.0% leak rate + deterministic `context_anchor`** |
-| Works beyond Coding (Browser / WorkAgent)? | Soft suggestion | Hard-coded regexes | **Domain-independent 5-primitive Lean 4 algebra** |
-| Stops concurrent double-spend & stale disk edits? | No | No | **Proven Lean reservations + World-Sync SHA-256 probe** |
-| Offline provable audit & Git anchoring? | No | Logs without proof | **SHA-256 chain + 100% Lean 4 replay + Git trailers** |
-| Runtime footprint | Costs prompt tokens every turn | Varies | **0 background daemons, 0 MB idle RAM, 5.5 MB total** |
+| Enforces end-of-turn cleanup / obligations? | Best-effort prompt | No | **`obligate` Stop-Gate theorems + native `Stop` hooks** |
+| Covers Coding, Browser & Remote SaaS MCP? | Soft suggestion | Hard-coded regexes | **6-primitive algebra + Hooks + stdio & HTTP/SSE MCP proxy** |
+| Cryptographic offline audit & Git anchoring? | No | Logs without proof | **SHA-256 chain + HMAC-SHA256 sig + Lean 4 replay + Git trailers** |
+| Runtime footprint | Costs prompt tokens every turn | Varies | **0 background daemons, 0 MB idle RAM, ~5.5 MB total** |
 
 ---
 
@@ -89,41 +86,48 @@ git clone https://github.com/elloray/agents.lean.git && cd agents.lean
 Start from ready-made bilingual templates ([`examples/AGENTS.protocol.md`](examples/AGENTS.protocol.md) / [`examples/AGENTS.protocol.zh-CN.md`](examples/AGENTS.protocol.zh-CN.md)), or preview rules immediately:
 
 ```sh
-agent-guard-proxy init --profile protocol # Or --profile browser / work to scaffold agent-protocol
-agent-guard-proxy protocol-presets        # List all 11 universal presets
-agent-guard-proxy check-protocol          # Lean 4 static audit (catches deadlocks/duplicates)
-agent-guard-proxy preview-protocol        # Run live Lean 4 [WILL BLOCK] / [WILL ALLOW] examples!
+# After install, use the concise `agents-lean` alias (symlink to `agent-guard-proxy`)
+agents-lean draft --protocol "Open own browser page and close tabs before stopping; read before edit and test before stop" --out AGENTS.md
+agents-lean init --profile protocol # Or --profile browser / work to scaffold agent-protocol
+agents-lean protocol-presets        # List all 13 universal presets (including Stop-Gate obligations)
+agents-lean check-protocol          # Lean 4 static audit (catches deadlocks/duplicates)
+agents-lean preview-protocol        # Run live Lean 4 [WILL BLOCK] / [WILL ALLOW] examples!
 ```
 
-### 3. Connect Any Agent Runtime
+### 3. Connect Any Agent Runtime (with `Stop` Hooks & Remote HTTP/SSE MCP)
 
 ```sh
 # Coding IDE / CLI Agents (add `--portable` to emit team-shareable PATH-based Git configs!)
-agent-guard-proxy setup-claude --write    # Claude Code PreToolUse + PostToolUse (auto-anchor + test unlock)
-agent-guard-proxy setup-codex --write     # OpenAI Codex CLI .codex/hooks.json + config.toml (Bash / apply_patch / MCP; run /hooks to trust)
-agent-guard-proxy setup-cursor --write    # Cursor native hooks (.cursor/hooks.json) + MCP
-agent-guard-proxy setup-gemini --write    # Gemini CLI BeforeTool / AfterTool hooks
-agent-guard-proxy doctor                  # Unified health check (audits agent-protocol + agent-guard + active hooks)
-agent-guard-proxy exec --os-sandbox -- cargo test  # OS-sandboxed wrapper (macOS Seatbelt / Linux Landlock)
-agent-guard-proxy sandbox-profile                  # Inspect live Seatbelt/Landlock policy derived from Lean 4 state
+agents-lean setup-claude --write    # Claude Code PreToolUse + PostToolUse + Stop (Obligation Stop-Gate!)
+agents-lean setup-codex --write     # OpenAI Codex CLI .codex/hooks.json (Pre/Post/Stop) + config.toml (run /hooks to trust)
+agents-lean setup-cursor --write    # Cursor native hooks (.cursor/hooks.json) + MCP
+agents-lean setup-gemini --write    # Gemini CLI BeforeTool / AfterTool / AfterAgent (Stop-Gate!)
+agents-lean doctor                  # Unified health check (audits agent-protocol + agent-guard + active hooks)
+agents-lean exec --os-sandbox -- cargo test  # OS-sandboxed wrapper (macOS Seatbelt / Linux Landlock)
 
-# Any Browser or WorkAgent MCP Server (auto-injects guard_status & guard_checklist!)
-agent-guard-proxy proxy --workspace . --session work-1 --agent browser-bot \
+# Local stdio MCP Server (auto-injects guard_status & guard_checklist!)
+agents-lean proxy --workspace . --session work-1 --agent browser-bot \
   -- npx -y chrome-devtools-mcp@latest
+
+# Remote Streamable HTTP / SSE MCP Reverse Proxy (zero dependencies, guards remote SaaS/Browser MCP!)
+agents-lean proxy-http --listen 127.0.0.1:8787 \
+  --upstream https://mcp.example.com/mcp --header "Authorization: Bearer $MCP_TOKEN"
 ```
 
 ---
 
 ## Universal Protocol DSL (```` ```agent-protocol ````)
 
-Compose any combination of **11 official presets** and **5 universal rule primitives** inside `AGENTS.md`:
+Compose any combination of **13 official presets** and **6 universal rule primitives** inside `AGENTS.md`:
 
 ```markdown
 ```agent-protocol
 presets:
   - coding/strict-pack            # read-before-edit (World-Sync) + test-before-push + anti-loop + blast-radius + secret-taint
+  - coding/test-before-stop       # Stop-Gate obligation: cannot finish turn after edits until tests pass ($lifecycle:stop)
   - coding/fresh-test-before-push # Require $host:test_pass after latest edit AND within 600s TTL
   - browser/own-page              # Only interact with active pages opened by new_page (invalidated on close_page)
+  - browser/close-own-pages       # Stop-Gate obligation: every opened pageId must be closed via close_page before stopping
   - work/draft-before-send        # Require create_draft before send_email/send_message (each draft sent at most once)
   - work/verifier-gate            # Require verify_quality(verdict="pass") after latest edit before deploy/publish/release
   - work/spend-limit              # Aggregate cumulative spend cap (sum_of amount <= 10000, fail-closed on negative/missing)
@@ -165,7 +169,14 @@ wait_approval_secs: 60        # Pause up to 60s for live human `$host:approve` i
   deny: transfer_funds
   when: this.arg.amount > 10000
 
-# 6) Output extractor for custom MCP / tool text responses
+# 6) Obligation / Stop-Gate (blocks $lifecycle:stop until every triggered obligation is fulfilled!)
+- id: close-opened-pages
+  obligate: new_page
+  fulfill: close_page
+  where: earlier.out.pageId == fulfill.arg.pageId
+  message: Close every browser page opened during this session before stopping.
+
+# 7) Output extractor for custom MCP / tool text responses
 - extract: open_ticket
   out: ticketId
   after_prefix: "Ticket: "
@@ -216,16 +227,19 @@ guard.close();
 ## Live Controls, Git Anchoring & Audit
 
 ```sh
-# 1. Inspect live Lean 4 state, send trusted host signals & approve live waiting calls
-agent-guard-proxy protocol-status --session s1
-agent-guard-proxy protocol-signal --session s1 --agent operator approve
-agent-guard-proxy protocol-signal --session s1 phase phase=execute
-agent-guard-proxy protocol-spawn --parent s1 --child sub-1   # Child inherits parent taint/state
+# 1. Live cockpit (tails protocol logs + pending wait_approval_secs; press `y` to hot-unblock, `t` for test_pass)
+agents-lean watch --session s1
+agents-lean protocol-status --session s1
+agents-lean protocol-signal --session s1 --agent operator approve
+agents-lean protocol-spawn --parent s1 --child sub-1         # Child inherits parent taint/state
 
-# 2. Offline Lean 4 replay, HTML Compliance Certificate & empirical rule discovery
-agent-guard-proxy verify-protocol --session s1
-agent-guard-proxy protocol-report --session s1 --format html --out compliance-cert.html
-agent-guard-proxy suggest-rules --session s1
+# 2. HMAC-SHA256 tamper-proof signing + offline Lean 4 replay + CI regression gate + simulator
+export AGENT_GUARD_SIGNING_KEY="$(openssl rand -hex 32)"     # or pass --signing-key-file <PATH>
+agents-lean verify-protocol --session s1 --require-sig       # Verifies hash chain + HMAC sigs + 100% Lean 4 replay
+agents-lean policy-diff --base old.md --head AGENTS.md       # CI gate blocking agent-protocol / agent-guard regressions
+agents-lean simulate --trace scenario.json                   # Offline scenario + Stop-Gate dry-run simulator
+agents-lean protocol-report --session s1 --format html --out compliance-cert.html
+agents-lean suggest-rules --session s1
 
 # 3. Anchor Lean-verified trace hashes into Git commits & verify in CI
 ./scripts/install-git-hook.sh --repo . --session s1          # Auto-appends agents.lean trailers on commit
@@ -254,7 +268,7 @@ flowchart LR
     Agent["Claude / Codex / Cursor / Gemini / MCP / Python & TS SDKs"] -->|"POSIX flock + Pre-Check"| Proxy["Rust Guard Proxy (2.5 MB)<br/>Adapters · World-Sync · Reservations · Hot-Approval"]
     Operator["Human / CI Host Signals<br/>(approve / test_pass / phase / file_changed)"] -.->|"Trusted $host:* Signal"| Proxy
     Rules["AGENTS.md<br/>(agent-protocol + agent-guard)"] -->|"Live Reload"| Proxy
-    Proxy -->|"O(1) FastState + PendingCalls"| Kernel["Lean 4 Verified Kernel (3.0 MB)<br/>156 Theorems · 0 sorryAx"]
+    Proxy -->|"O(1) FastState + PendingCalls"| Kernel["Lean 4 Verified Kernel (3.0 MB)<br/>160 Theorems · 0 sorryAx"]
     Kernel -->|"Allow / Block + State-Aware Hint"| Proxy
     Proxy -->|"Post-Commit + Context Anchor"| Log["SHA-256 Hash-Chained Log<br/>Offline Lean Replay · HTML Cert · Git Trailers"]
 ```
@@ -265,7 +279,7 @@ flowchart LR
   - `checkFast_eq_allowed` — O(1) incremental `FastState` produces the exact same decision as full-history specification `allowed`.
   - `explainFast_nil_iff`, `explainFast_replay_iff_allowed` — zero violations iff allowed.
   - `run_sound`, `sinceFlag_implies_ok_witness`, `sinceBoundFlag_implies_ok_witness` — failed executions (`ok = false`) can never satisfy prerequisites.
-  - `forbidAfter_blocks_after_trigger`, `forbidAfter_bound_blocks_after_trigger`, `deny_rule_blocks`.
+  - `forbidAfter_blocks_after_trigger`, `forbidAfter_bound_blocks_after_trigger`, `deny_rule_blocks`, `obligate_blocks_unfulfilled`, `obligate_bound_blocks_unfulfilled` (6th primitive Stop-Gate obligation proofs).
 - **Concurrent Reservation, Aggregate Budget & TTL Freshness** ([`Protocol.lean`](kernel/AgentGuard/Protocol.lean)):
   - `checkFastWithPending_nil`, `explainFastWithPending_nil_iff`.
   - `reserve_consumeOnce_blocks_when_exhausted`, `reserve_consumeOnce_bound_blocks_when_exhausted`, `reserve_consumeOnce_ttl_blocks_when_exhausted`, `reserve_consumeOnce_bound_ttl_blocks_when_exhausted` — concurrent calls cannot double-spend any unbound, bound, or TTL `consume_once` prerequisite.
@@ -280,7 +294,7 @@ flowchart LR
 ```text
 agents.lean/
 ├── AGENTS.md                   # Dogfooding contract enforced on this repository
-├── kernel/                     # Lean 4 universal protocol algebra + microkernel (156 theorems, 0 sorry)
+├── kernel/                     # Lean 4 universal protocol algebra + microkernel (160 theorems, 0 sorry)
 ├── proxy/                      # Zero-daemon Rust proxy (protocol engine, OS sandbox, adapters, hooks, MCP, CLI)
 ├── sdk/
 │   ├── python/                 # Zero-dependency Python SDK (pyproject.toml + tests)

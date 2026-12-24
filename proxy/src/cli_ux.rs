@@ -91,6 +91,7 @@ rules:
 ```agent-protocol\n\
 presets:\n\
   - coding/strict-pack\n\
+  - coding/test-before-stop\n\
 \n\
 context_anchor: true\n\
 ```\n"
@@ -107,6 +108,7 @@ context_anchor: true\n\
 ```agent-protocol\n\
 presets:\n\
   - browser/own-page\n\
+  - browser/close-own-pages\n\
 \n\
 context_anchor: true\n\
 \n\
@@ -386,6 +388,44 @@ pub fn merge_claude_settings_json(
         post_arr[idx] = post_entry;
     } else {
         post_arr.push(post_entry);
+    }
+
+    // Stop hook: enforces Lean 4 `obligate` Stop-Gate (`$lifecycle:stop`) before ending a turn.
+    let stop_cmd = if hook_command.ends_with(" hook") {
+        format!("{} stop-hook", hook_command.trim_end_matches(" hook"))
+    } else {
+        hook_command.replacen(" hook ", " stop-hook ", 1)
+    };
+    let stop_entry = json!({
+        "hooks": [
+            {
+                "type": "command",
+                "command": stop_cmd
+            }
+        ]
+    });
+    let stop_val = hooks_obj.entry("Stop").or_insert_with(|| json!([]));
+    let stop_arr = stop_val
+        .as_array_mut()
+        .ok_or("'hooks.Stop' in .claude/settings.json is not a JSON array")?;
+    let existing_stop_idx = stop_arr.iter().position(|entry| {
+        entry
+            .get("hooks")
+            .and_then(|h| h.as_array())
+            .map(|arr| {
+                arr.iter().any(|item| {
+                    item.get("command")
+                        .and_then(|c| c.as_str())
+                        .map(|s| s.contains("agent-guard-proxy stop-hook"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    });
+    if let Some(idx) = existing_stop_idx {
+        stop_arr[idx] = stop_entry;
+    } else {
+        stop_arr.push(stop_entry);
     }
 
     Ok(root)
@@ -669,7 +709,7 @@ pub fn merge_gemini_settings_json(
     let hooks_obj = hooks_val
         .as_object_mut()
         .ok_or("'hooks' in .gemini/settings.json is not a JSON object")?;
-    for event in ["BeforeTool", "AfterTool"] {
+    for event in ["BeforeTool", "AfterTool", "AfterAgent"] {
         let arr = hooks_obj
             .entry(event)
             .or_insert_with(|| json!([]))
@@ -830,6 +870,39 @@ pub fn merge_codex_hooks_json(
         } else {
             arr.push(entry);
         }
+    }
+
+    // Stop hook: enforces Lean 4 `obligate` Stop-Gate (`$lifecycle:stop`) before Codex ends turn.
+    let stop_arr = hooks_obj
+        .entry("Stop")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or("'hooks.Stop' in .codex/hooks.json is not a JSON array")?;
+    let stop_entry = json!({
+        "hooks": [
+            {
+                "type": "command",
+                "command": codex_hook_cmd
+            }
+        ]
+    });
+    let stop_idx = stop_arr.iter().position(|item| {
+        item.get("hooks")
+            .and_then(|h| h.as_array())
+            .map(|harr| {
+                harr.iter().any(|x| {
+                    x.get("command")
+                        .and_then(|c| c.as_str())
+                        .map(|s| s.contains("agent-guard-proxy codex-hook"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    });
+    if let Some(i) = stop_idx {
+        stop_arr[i] = stop_entry;
+    } else {
+        stop_arr.push(stop_entry);
     }
 
     Ok(root)
@@ -1335,6 +1408,9 @@ mod tests {
         let post_arr = merged["hooks"]["PostToolUse"].as_array().unwrap();
         assert_eq!(post_arr.len(), 1);
         assert!(post_arr[0]["hooks"][0]["command"].as_str().unwrap().contains("post-hook"));
+        let stop_arr = merged["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop_arr.len(), 1);
+        assert!(stop_arr[0]["hooks"][0]["command"].as_str().unwrap().contains("stop-hook"));
 
         // Merging a second time updates both PreToolUse & PostToolUse in-place instead of duplicating!
         let merged2 = merge_claude_settings_json(Some(merged), "/bin/agent-guard-proxy hook --workspace /repo2").unwrap();
@@ -1408,6 +1484,7 @@ mod tests {
         .unwrap();
         assert_eq!(h1["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
         assert_eq!(h1["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(h1["hooks"]["Stop"].as_array().unwrap().len(), 1);
         assert_eq!(h1["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
 
         // Re-merging updates in-place instead of duplicating
