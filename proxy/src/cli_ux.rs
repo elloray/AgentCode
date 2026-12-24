@@ -66,7 +66,6 @@ context_anchor: true\n\
 ```agent-protocol\n\
 presets:\n\
   - browser/strict-active-tab\n\
-  - browser/close-own-pages\n\
 \n\
 context_anchor: true\n\
 \n\
@@ -465,6 +464,7 @@ pub fn merge_cursor_hooks_json(
         "afterMCPExecution",
         "afterShellExecution",
         "afterFileEdit",
+        "stop",
     ] {
         let arr = hooks_obj
             .entry(event)
@@ -1061,11 +1061,19 @@ pub fn run_doctor(
         (Ok(Some(_)), Err(_)) => println!("[WARN] 2. AGENTS.md parsed, skipped Lean 4 audit (kernel missing)."),
     }
 
-    // 3. Discovered real agent tools + mismatch check against AGENTS.md rules
+    // 3. Discovered real agent tools + configured MCP servers + mismatch check
     let catalog = crate::tool_discovery::load_catalog(workspace);
+    let configured_mcps = crate::tool_discovery::discover_workspace_mcp_configs(workspace);
+    let unwrapped_stdio = configured_mcps
+        .iter()
+        .filter(|s| {
+            !s.already_wrapped
+                && matches!(s.transport, crate::tool_discovery::McpTransport::Stdio(_))
+        })
+        .count();
     if catalog.tools.is_empty() {
         println!(
-            "[INFO] 3. No MCP tools cached yet. Run 'agents-lean inspect-tools -- <MCP_CMD>' or connect via 'proxy' / 'proxy-http'."
+            "[INFO] 3. No MCP tools cached yet. Run 'agents-lean inspect-tools' to auto-scan project MCP configs."
         );
     } else {
         println!(
@@ -1080,6 +1088,11 @@ pub fn run_doctor(
                 println!("[WARN]    {w}");
             }
         }
+    }
+    if unwrapped_stdio > 0 {
+        println!(
+            "[WARN] 3b. Found {unwrapped_stdio} unwrapped stdio MCP server(s) in project config — run 'agents-lean wrap-mcp --write' to guard them automatically."
+        );
     }
 
     // 4. Active IDE / CLI hooks
@@ -1152,8 +1165,8 @@ pub fn print_syntax_cheatsheet() {
 1) ZERO-FRICTION START (Coding / Browser / WorkAgent)
    agents-lean init [--profile coding|browser|work|minimal]
                                              # Generates pure ```agent-protocol``` AGENTS.md
-   agents-lean inspect-tools -- <MCP_CMD>    # Reads your agent's REAL tool names & argument schemas
-   agents-lean inspect-tools --url <HTTP_URL>
+   agents-lean inspect-tools                 # Auto-scans .mcp.json / .cursor/mcp.json / .codex/config.toml / .gemini/settings.json
+   agents-lean wrap-mcp --write              # Idempotently wraps project stdio MCP servers with `agents-lean proxy`
    agents-lean draft "调用 deploy_k8s 前必须先调用 helm_diff，禁止调用 slack_*"
                                              # Offline NL -> ```agent-protocol``` + Lean 4 audit
    agents-lean draft --llm [--provider ollama|gemini|anthropic|openai] "<RULES>" --out AGENTS.md
@@ -1163,7 +1176,10 @@ pub fn print_syntax_cheatsheet() {
    agents-lean doctor                        # 5-point workspace health check
 
 2) SIX PROVEN LEAN 4 PRIMITIVES (inside ```agent-protocol ... ```)
-   presets: [coding/strict-pack, coding/test-before-stop]   # Run `agents-lean presets` for all presets
+   presets: [coding/strict-pack, coding/test-before-stop]   # Run `agents-lean presets` for all 15 presets
+   mode: enforce | observe                   # `observe` logs would-be blocks without halting Day-1 onboarding
+   safe_commands: ["make lint", "uv run mypy"]
+   test_commands: ["make test", "uv run pytest"]            # Exit 0 auto-unlocks `$host:test_pass`
    context_anchor: true                      # Injects Lean 4 ground-truth state to defeat compaction
    wait_approval_secs: 60                    # Live hot-approval wait window for human checkpoints
    alias: custom_edit -> Edit                # Optional tool-name alias (globs like `slack_*` work natively!)

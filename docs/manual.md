@@ -51,7 +51,7 @@ That's it — zero manual JSON editing and zero rule syntax to memorize!
 | `work` | Business / Office WorkAgents | `work/draft-before-send` + `work/verifier-gate` + `work/spend-limit` + 60s hot approval |
 | `minimal` | Lightweight baseline | `coding/read-before-edit` + `net/secret-taint` |
 
-> **v1.9 Highlights**: Host-verified new-file creation in `coding/read-before-edit` (zero deadlock, anti-spoofing, cross-agent file tool canonicalization); real agent tool auto-discovery (`inspect-tools` + passive `tools/list` capture + typo warnings); unified `agent-protocol` CLI (`check` / `status` / `verify` / `report` / `reset` / `signal`); and `draft --llm` closed-loop Lean 4 error-feedback self-repair.
+> **v2.0 Highlights**: `coding/workspace-sandbox` bundled into `coding/strict-pack` (blocks all outside-workspace & unresolvable file writes/deletes even after reading); native `mode: observe`, `safe_commands:`, and `test_commands:` in pure `agent-protocol` with zero legacy `FenceStore`/`global.md` overhead; zero-arg `agents-lean inspect-tools` auto-scans project MCP configs and `agents-lean wrap-mcp --write` idempotently guards stdio MCP servers; full Cursor `stop` + `afterFileEdit` loop across all 4 clients.
 
 ---
 

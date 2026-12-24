@@ -599,13 +599,14 @@ def handleProtocolCheck (req : Json) : Json :=
 
 def handleProtocolPresets : Json :=
   let names := [
-    ("coding/read-before-edit", "Require successful Read(path) before Edit/MultiEdit/Write(path)."),
+    ("coding/workspace-sandbox", "Confine Edit/MultiEdit/Write/Delete/NotebookEdit strictly inside the project workspace (fail-closed on outside or unresolvable paths)."),
+    ("coding/read-before-edit", "Require successful Read(path) before Edit/MultiEdit/Write(path) on existing files (new-file Write allowed)."),
     ("coding/test-before-push", "Require $host:test_pass since last code edit before git_push."),
     ("coding/fresh-test-before-push", "Require $host:test_pass after latest edit AND within 600s TTL before git_push."),
     ("coding/test-before-stop", "Stop-Gate obligation: if code was modified, require verified $host:test_pass before ending the turn ($lifecycle:stop)."),
     ("coding/anti-loop", "Trip circuit breaker after 5 consecutive edits to the same file (reset via $host:reset_loop)."),
     ("coding/blast-radius", "Cap distinct modified files to 15 per session."),
-    ("coding/strict-pack", "Complete coding bundle: read-before-edit (with external file-change invalidation) + test-before-push + anti-loop + blast-radius + secret-taint."),
+    ("coding/strict-pack", "Complete coding bundle: workspace-sandbox + read-before-edit (World-Sync) + test-before-push + anti-loop + blast-radius + secret-taint."),
     ("net/secret-taint", "Block outbound network fetches after reading secret files (cleared via $host:declassify)."),
     ("browser/own-page", "Browser agent may only interact with active pages it opened via new_page (invalidated on close_page)."),
     ("browser/close-own-pages", "Stop-Gate obligation: require close_page for every tab opened via new_page before ending the task ($lifecycle:stop)."),

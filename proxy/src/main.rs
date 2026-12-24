@@ -40,6 +40,7 @@ fn usage() -> &'static str {
   Setup, Tool Discovery & Natural-Language Compiler:
     agents-lean init          [--workspace <DIR>] [--profile <coding|browser|work|minimal>] [--out <FILE>] [--append]
     agents-lean inspect-tools [--workspace <DIR>] [--url <HTTP(S)_URL>] [--header <K:V>] [-- <STDIO_MCP_CMD...>]
+    agents-lean wrap-mcp      [--workspace <DIR>] [--write] [--portable]
     agents-lean draft         [--workspace <DIR>] [--llm] [--provider <ollama|openai|gemini|anthropic>] [--model <M>] [--from-file <FILE>] [--out <FILE>] [--append] [\"<RULES_TEXT>\"]
     agents-lean check         [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
     agents-lean presets       [--kernel <BIN>]
@@ -237,6 +238,7 @@ fn main() {
         "draft" => cmd_draft(&args[1..]),
         "init" => cmd_init(&args[1..]),
         "inspect-tools" => cmd_inspect_tools(&args[1..]),
+        "wrap-mcp" => cmd_wrap_mcp(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "verify" => cmd_verify_protocol(&args[1..]),
         "signal" => cmd_protocol_signal(&args[1..]),
@@ -850,17 +852,33 @@ fn cmd_inspect_tools(args: &[String]) -> Result<(), String> {
         );
         tools
     } else {
+        let (sources, _fresh, errors) =
+            tool_discovery::inspect_all_workspace_mcp_configs(&flags.workspace);
+        if !sources.is_empty() {
+            println!(
+                "=== agents.lean Auto-Scanned Workspace MCP Configs ({}) ===",
+                flags.workspace.display()
+            );
+            for s in &sources {
+                println!("  [SCAN] {s}");
+            }
+        } else {
+            println!(
+                "=== agents.lean Cached Real Agent Tools ({}) ===",
+                flags.workspace.display()
+            );
+        }
+        for e in &errors {
+            eprintln!("  [WARN] {e}");
+        }
         let cat = tool_discovery::load_catalog(&flags.workspace);
-        println!(
-            "=== agents.lean Cached Real Agent Tools ({}) ===",
-            flags.workspace.display()
-        );
         cat.tools.into_values().collect()
     };
 
     if discovered.is_empty() {
         println!("No tools discovered/cached yet.");
         println!("Usage:");
+        println!("  agents-lean inspect-tools                  # Auto-scans .mcp.json / .cursor/mcp.json / .codex/config.toml / .gemini/settings.json");
         println!("  agents-lean inspect-tools -- <STDIO_MCP_CMD...>");
         println!("  agents-lean inspect-tools --url <HTTP_MCP_URL>");
         return Ok(());
@@ -897,6 +915,42 @@ fn cmd_inspect_tools(args: &[String]) -> Result<(), String> {
                 println!("  - {w}");
             }
         }
+    }
+    Ok(())
+}
+
+/// Automatically wraps unwrapped stdio MCP servers in `.mcp.json`, `.cursor/mcp.json`,
+/// `.gemini/settings.json`, and `.codex/config.toml` with `agents-lean proxy -- ...`.
+fn cmd_wrap_mcp(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+    let rep = tool_discovery::wrap_workspace_mcp_configs(
+        &flags.workspace,
+        &kernel_bin,
+        flags.portable,
+        flags.write,
+    )?;
+    println!("=== agents.lean Workspace MCP Auto-Wrapper ===");
+    println!("Workspace : {}", flags.workspace.display());
+    println!("Mode      : {}\n", if flags.write { "WRITE" } else { "DRY-RUN (pass --write to apply)" });
+    for s in &rep.wrapped {
+        println!("  [WRAP   ] {s}");
+    }
+    for s in &rep.already_wrapped {
+        println!("  [GUARDED] {s} (already wrapped)");
+    }
+    for s in &rep.skipped_http {
+        println!("  [INFO   ] {s}");
+    }
+    if rep.wrapped.is_empty() && rep.already_wrapped.is_empty() && rep.skipped_http.is_empty() {
+        println!("No project MCP config files (.mcp.json, .cursor/mcp.json, .codex/config.toml, .gemini/settings.json) found.");
+    } else if flags.write && !rep.modified_files.is_empty() {
+        println!(
+            "\nUpdated {} MCP config file(s). Run 'agents-lean inspect-tools' to verify discovered tools.",
+            rep.modified_files.len()
+        );
+    } else if !flags.write && !rep.wrapped.is_empty() {
+        println!("\nRun with '--write' (add '--portable' for team repos) to apply these wrappers.");
     }
     Ok(())
 }
@@ -1869,31 +1923,69 @@ fn cmd_exec(args: &[String]) -> i32 {
         .collect::<Vec<_>>()
         .join(" ");
 
-    let mut store = match open_store(&flags) {
-        Ok(s) => s.with_observe(flags.observe),
+    let kb_opt = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace).ok();
+    let proto_spec = match protocol::load_spec(&flags.workspace, flags.agents_md.as_deref()) {
+        Ok(s) => s,
         Err(e) => {
-            eprintln!("[BLOCKED by Agents.lean | fail-closed] {e}");
+            eprintln!("[BLOCKED by agents.lean | fail-closed] {e}");
             return 126;
         }
     };
-    let is_observe = store.is_observe_mode();
+    let has_legacy = protocol::workspace_has_legacy_guard_block(&flags.workspace, flags.agents_md.as_deref());
+    let pure_protocol = proto_spec.is_some() && !has_legacy;
+
+    let mut legacy_store: Option<FenceStore> = if pure_protocol {
+        None
+    } else {
+        match open_store(&flags) {
+            Ok(s) => Some(s.with_observe(flags.observe)),
+            Err(e) => {
+                eprintln!("[BLOCKED by agents.lean | fail-closed] {e}");
+                return 126;
+            }
+        }
+    };
+    let is_observe = flags.observe
+        || proto_spec.as_ref().map(|s| s.observe_mode).unwrap_or(false)
+        || legacy_store.as_ref().map(|s| s.is_observe_mode()).unwrap_or(false);
 
     let exec_input = json!({ "command": joined_cmd });
     let exec_id = format!("exec-{}", std::process::id());
-    let kb_opt = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace).ok();
-    let has_legacy = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())
-        .map(|c| c.block_count > 0)
-        .unwrap_or(true);
     let mut proto_active = false;
+    let mut commit_tool = "Bash".to_string();
+    let mut commit_input = exec_input.clone();
 
-    if let Some(ref kb) = kb_opt {
+    if let (Some(kb), Some(spec)) = (&kb_opt, &proto_spec) {
+        let safe_cmds = spec.effective_safe_commands();
+        let enforce_shell = pure_protocol && !spec.allow_raw_shell;
+        let (pt, pi) = match hook::classify_shell_for_protocol(
+            &joined_cmd,
+            &flags.workspace,
+            &flags.workspace,
+            &safe_cmds,
+            enforce_shell,
+        ) {
+            Ok(pair) => pair,
+            Err(reason) if !is_observe => {
+                eprintln!(
+                    "[BLOCKED by agents.lean | theorem=fail_closed_shell_guard | code=safeExecBlocked]\nReason: {reason}\nRepair Hint: Add clean command prefix to 'safe_commands:' or 'test_commands:' in ```agent-protocol."
+                );
+                return 126;
+            }
+            Err(reason) => {
+                eprintln!("[agents.lean OBSERVE MODE - WOULD BLOCK] {reason}");
+                ("Bash".to_string(), exec_input.clone())
+            }
+        };
+        commit_tool = pt.clone();
+        commit_input = pi.clone();
         match protocol::pre_check_ex(
             &flags.workspace,
             kb,
             flags.agents_md.as_deref(),
             flags.session.as_deref(),
-            "Bash",
-            &exec_input,
+            &pt,
+            &pi,
             protocol::CallContext {
                 tool_use_id: Some(&exec_id),
                 cwd: None,
@@ -1908,7 +2000,7 @@ fn cmd_exec(args: &[String]) -> i32 {
                     let ids: Vec<&str> = dec.violations.iter().map(|(i, _)| i.as_str()).collect();
                     let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
                     eprintln!(
-                        "[BLOCKED by Agents.lean | theorem=checkFast_eq_allowed | code=protocolRuleViolated]\nReason: Protocol rule(s) [{}] not satisfied.\nRepair Hint: {}",
+                        "[BLOCKED by agents.lean | theorem=checkFast_eq_allowed | code=protocolRuleViolated]\nReason: Protocol rule(s) [{}] not satisfied.\nRepair Hint: {}",
                         ids.join(", "),
                         hints.join("\n")
                     );
@@ -1917,20 +2009,20 @@ fn cmd_exec(args: &[String]) -> i32 {
             }
             Ok(None) => {}
             Err(e) if !is_observe => {
-                eprintln!("[BLOCKED by Agents.lean | fail-closed] {e}");
+                eprintln!("[BLOCKED by agents.lean | fail-closed] {e}");
                 return 126;
             }
             Err(_) => {}
         }
     }
 
-    if !(proto_active && !has_legacy) {
+    if let Some(ref mut store) = legacy_store {
         match store.eval_tool("exec", "Bash", &exec_input) {
             Ok(eval) if eval.decision == "allow" => {}
             Ok(eval) if is_observe => {
                 if let Some(ref v) = eval.violation {
                     eprintln!(
-                        "[Agents.lean OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
+                        "[agents.lean OBSERVE MODE - WOULD BLOCK | theorem={} | code={}] {}",
                         v.theorem, v.code, v.message
                     );
                 }
@@ -1938,32 +2030,35 @@ fn cmd_exec(args: &[String]) -> i32 {
             Ok(eval) => {
                 if let Some(v) = &eval.violation {
                     eprintln!(
-                        "[BLOCKED by Agents.lean | theorem={} | code={}]\nReason: {}\nRepair Hint: {}",
+                        "[BLOCKED by agents.lean | theorem={} | code={}]\nReason: {}\nRepair Hint: {}",
                         v.theorem, v.code, v.message, v.repair_hint
                     );
                     if let Some(ref tag) = v.needed_approval {
-                        eprintln!("Approve once: agent-guard-proxy approve {tag}");
+                        eprintln!("Approve once: agents-lean approve {tag}");
                     }
                 } else {
-                    eprintln!("[BLOCKED by Agents.lean] Command denied.");
+                    eprintln!("[BLOCKED by agents.lean] Command denied.");
                 }
                 return 126;
             }
             Err(e) => {
-                eprintln!("[BLOCKED by Agents.lean | fail-closed] {e}");
+                eprintln!("[BLOCKED by agents.lean | fail-closed] {e}");
                 return 126;
             }
         }
     }
 
     let status = if flags.os_sandbox {
-        let compiled_for_sb = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())
-            .ok();
+        let compiled_for_sb = if pure_protocol {
+            None
+        } else {
+            load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref()).ok()
+        };
         let protected_paths = compiled_for_sb
             .as_ref()
             .map(|c| c.policy.protected_paths.as_slice())
             .unwrap_or(&[]);
-        let fence_st = store.status().ok();
+        let fence_st = legacy_store.as_mut().and_then(|s| s.status().ok());
         let proto_st = kb_opt.as_ref().and_then(|kb| {
             protocol::status_summary(
                 &flags.workspace,
@@ -1980,7 +2075,7 @@ fn cmd_exec(args: &[String]) -> i32 {
             protected_paths,
         );
         eprintln!(
-            "[Agents.lean OS-Sandbox] backend={} | {} | denied_writes={} | network={}",
+            "[agents.lean OS-Sandbox] backend={} | {} | denied_writes={} | network={}",
             os_sandbox::backend_name(),
             sb_pol.reason_summary,
             sb_pol.denied_write_paths.len(),
@@ -1989,7 +2084,7 @@ fn cmd_exec(args: &[String]) -> i32 {
         match os_sandbox::run_command_sandboxed(&flags.upstream, &flags.workspace, &sb_pol) {
             Ok(st) => st,
             Err(e) => {
-                eprintln!("[BLOCKED by Agents.lean OS-Sandbox | fail-closed] {e}");
+                eprintln!("[BLOCKED by agents.lean OS-Sandbox | fail-closed] {e}");
                 return 126;
             }
         }
@@ -2015,8 +2110,8 @@ fn cmd_exec(args: &[String]) -> i32 {
                 kb,
                 flags.agents_md.as_deref(),
                 flags.session.as_deref(),
-                "Bash",
-                &exec_input,
+                &commit_tool,
+                &commit_input,
                 Some(&json!({"exit_code": code})),
                 protocol::CallContext {
                     tool_use_id: Some(&exec_id),
@@ -2030,20 +2125,44 @@ fn cmd_exec(args: &[String]) -> i32 {
     }
 
     if status.success() {
-        if let Ok(Some((matched, _))) = store.record_test_pass_if_verified_cmd(&joined_cmd, None) {
-            if let Some(ref kb) = kb_opt {
-                let _ = protocol::record_host_signal(
-                    &flags.workspace,
-                    kb,
-                    flags.agents_md.as_deref(),
-                    flags.session.as_deref(),
-                    "test_pass",
-                    json!({"command": matched}),
+        if let (Some(kb), Some(spec)) = (&kb_opt, &proto_spec) {
+            if pure_protocol {
+                if let Some(matched) =
+                    protocol::match_verified_protocol_test_command(spec, &joined_cmd, &flags.workspace)
+                {
+                    let _ = protocol::record_host_signal(
+                        &flags.workspace,
+                        kb,
+                        flags.agents_md.as_deref(),
+                        flags.session.as_deref(),
+                        "test_pass",
+                        json!({"command": matched}),
+                    );
+                    eprintln!(
+                        "[agents.lean] Verified test command '{matched}' succeeded (exit 0) -> recorded $host:test_pass."
+                    );
+                }
+            } else if let Some(ref mut store) = legacy_store {
+                if let Ok(Some((matched, _))) = store.record_test_pass_if_verified_cmd(&joined_cmd, None) {
+                    let _ = protocol::record_host_signal(
+                        &flags.workspace,
+                        kb,
+                        flags.agents_md.as_deref(),
+                        flags.session.as_deref(),
+                        "test_pass",
+                        json!({"command": matched}),
+                    );
+                    eprintln!(
+                        "[agents.lean] Verified test command '{matched}' succeeded (exit 0) -> recorded HostEvent.recordTestPass + $host:test_pass."
+                    );
+                }
+            }
+        } else if let Some(ref mut store) = legacy_store {
+            if let Ok(Some((matched, _))) = store.record_test_pass_if_verified_cmd(&joined_cmd, None) {
+                eprintln!(
+                    "[agents.lean] Verified test command '{matched}' succeeded (exit 0) -> recorded HostEvent.recordTestPass."
                 );
             }
-            eprintln!(
-                "[Agents.lean] Verified test command '{matched}' succeeded (exit 0) -> recorded HostEvent.recordTestPass."
-            );
         }
     }
 

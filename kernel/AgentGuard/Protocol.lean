@@ -3024,6 +3024,15 @@ def auditRules (rules : List Rule) : List AuditFinding :=
 
 private def singlePresetRules (name : String) : Except String (List Rule) :=
   match name with
+  | "coding/workspace-sandbox" =>
+    .ok [{
+      id := "coding:workspace-sandbox"
+      kind := .deny
+        { tools := ["Edit", "MultiEdit", "Write", "Delete", "NotebookEdit"],
+          pred := .or (.atom (.startsWith (.arg "path") "/"))
+                      (.not (.atom (.existsKey (.arg "path")))) }
+      message := some "File writes and deletes are strictly confined to the project workspace (paths outside workspace or unresolvable paths are blocked)."
+    }]
   | "coding/read-before-edit" =>
     .ok [{
       id := "coding:read-before-edit"
@@ -3184,17 +3193,18 @@ private def singlePresetRules (name : String) : Except String (List Rule) :=
       }
     ]
   | other =>
-    .error s!"Unknown protocol preset '{other}'. Available: coding/read-before-edit, coding/test-before-push, coding/fresh-test-before-push, coding/test-before-stop, coding/anti-loop, coding/blast-radius, coding/strict-pack, net/secret-taint, browser/own-page, browser/close-own-pages, browser/strict-active-tab, work/draft-before-send, work/verifier-gate, work/spend-limit"
+    .error s!"Unknown protocol preset '{other}'. Available: coding/workspace-sandbox, coding/read-before-edit, coding/test-before-push, coding/fresh-test-before-push, coding/test-before-stop, coding/anti-loop, coding/blast-radius, coding/strict-pack, net/secret-taint, browser/own-page, browser/close-own-pages, browser/strict-active-tab, work/draft-before-send, work/verifier-gate, work/spend-limit"
 
 def presetRules (name : String) : Except String (List Rule) :=
   match name with
   | "coding/strict-pack" => do
+    let r0 ← singlePresetRules "coding/workspace-sandbox"
     let r1 ← singlePresetRules "coding/read-before-edit"
     let r2 ← singlePresetRules "coding/test-before-push"
     let r3 ← singlePresetRules "coding/anti-loop"
     let r4 ← singlePresetRules "coding/blast-radius"
     let r5 ← singlePresetRules "net/secret-taint"
-    pure (r1 ++ r2 ++ r3 ++ r4 ++ r5)
+    pure (r0 ++ r1 ++ r2 ++ r3 ++ r4 ++ r5)
   | other => singlePresetRules other
 
 /-! ## 9. 编译期自检用例 (`#guard`) -/
@@ -3359,5 +3369,18 @@ private def testReadBeforeOverwrite : List Rule :=
 #guard allowed testReadBeforeOverwrite [] (mkCall "Write" [("path", .str "src/old.rs"), ("file_exists", .bool true)]) == false
 #guard allowed testReadBeforeOverwrite [] (mkCall "Write" [("path", .str "src/unknown.rs")]) == false
 #guard allowed testReadBeforeOverwrite [mkEv "Read" [("path", .str "src/old.rs")]] (mkCall "Write" [("path", .str "src/old.rs"), ("file_exists", .bool true)]) == true
+
+-- 9) Workspace sandbox (`coding/workspace-sandbox`, bundled in `coding/strict-pack`):
+--    even AFTER reading an outside-workspace file, Edit/Write/Delete outside workspace is ALWAYS blocked!
+private def testWorkspaceSandbox : List Rule :=
+  match presetRules "coding/workspace-sandbox" with
+  | .ok rs => rs
+  | .error _ => []
+
+#guard allowed testWorkspaceSandbox [] (mkCall "Edit" [("path", .str "src/main.rs")]) == true
+#guard allowed testWorkspaceSandbox [mkEv "Read" [("path", .str "/etc/hosts")]] (mkCall "Edit" [("path", .str "/etc/hosts")]) == false
+#guard allowed testWorkspaceSandbox [] (mkCall "Write" [("path", .str "/Users/ray/.bashrc"), ("file_exists", .bool false)]) == false
+#guard allowed testWorkspaceSandbox [] (mkCall "Delete" [("path", .str "/tmp/outside.txt")]) == false
+#guard allowed testWorkspaceSandbox [] (mkCall "Write" []) == false
 
 end AgentGuard.Protocol

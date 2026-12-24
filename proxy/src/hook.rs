@@ -5,6 +5,97 @@ use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// Pure-protocol-first context resolver shared across Claude, Codex, Cursor, and Gemini hooks.
+/// When `AGENTS.md` uses modern ```` ```agent-protocol ```` (without a legacy ```` ```agent-guard ```` block),
+/// hooks take the zero-overhead Pure Protocol Fast Path — NEVER opening `FenceStore` or legacy `global.md`!
+struct ProtocolHookContext {
+    spec: Option<crate::protocol::ProtocolSpec>,
+    has_legacy: bool,
+    is_observe: bool,
+    safe_commands: Vec<String>,
+}
+
+fn load_protocol_hook_context(
+    workspace: &Path,
+    agents_md: Option<&Path>,
+    observe_override: bool,
+) -> Result<ProtocolHookContext, String> {
+    let spec = crate::protocol::load_spec(workspace, agents_md)?;
+    let has_legacy = crate::protocol::workspace_has_legacy_guard_block(workspace, agents_md);
+    let mut safe_commands = spec
+        .as_ref()
+        .map(|s| s.effective_safe_commands())
+        .unwrap_or_default();
+    let mut is_observe = observe_override || spec.as_ref().map(|s| s.observe_mode).unwrap_or(false);
+    if has_legacy || spec.is_none() {
+        if let Ok(compiled) = crate::agents_md::load_policy_for_workspace(workspace, agents_md) {
+            if compiled.enforce_mode == "observe" {
+                is_observe = true;
+            }
+            for c in compiled.safe_commands {
+                if !safe_commands.contains(&c) {
+                    safe_commands.push(c);
+                }
+            }
+        }
+    }
+    Ok(ProtocolHookContext {
+        spec,
+        has_legacy,
+        is_observe,
+        safe_commands,
+    })
+}
+
+/// Records `$host:test_pass` directly in Pure Protocol Mode (zero `FenceStore` overhead),
+/// or via `FenceStore` + protocol signal when legacy `agent-guard` is active.
+#[allow(clippy::too_many_arguments)]
+fn maybe_record_verified_test_pass(
+    ctx: &ProtocolHookContext,
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+    plugins: &[String],
+    explicit_audit: Option<&Path>,
+    session_id: Option<&str>,
+    cmd: &str,
+    base_dir: &Path,
+) -> Option<String> {
+    if let Some(ref spec) = ctx.spec {
+        if !ctx.has_legacy {
+            let matched = crate::protocol::match_verified_protocol_test_command(spec, cmd, base_dir)?;
+            let _ = crate::protocol::record_host_signal(
+                workspace,
+                kernel_bin,
+                agents_md,
+                session_id,
+                "test_pass",
+                json!({"command": matched}),
+            );
+            return Some(matched);
+        }
+    }
+    let audit_path = match explicit_audit {
+        Some(a) => a.to_path_buf(),
+        None => default_audit_path(workspace).ok()?,
+    };
+    let mut store = FenceStore::open(workspace, kernel_bin, agents_md, plugins, &audit_path).ok()?;
+    store.set_session(session_id.map(str::to_string));
+    let (matched, resp) = store.record_test_pass_if_verified_cmd(cmd, Some(base_dir)).ok()??;
+    if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        let _ = crate::protocol::record_host_signal(
+            workspace,
+            kernel_bin,
+            agents_md,
+            session_id,
+            "test_pass",
+            json!({"command": matched}),
+        );
+        return Some(matched);
+    }
+    None
+}
+
 /// Runs as a Claude Code / Cursor `PreToolUse` hook (Zero-Daemon Mode).
 ///
 /// Reads a single JSON event from stdin (e.g. `{"tool_name": "Edit", "tool_input": {...}, "cwd": "..."}`),
@@ -109,55 +200,26 @@ pub fn run_pre_tool_use_hook(
         }
     };
 
-    let audit_path = match explicit_audit {
-        Some(a) => a.to_path_buf(),
-        None => match default_audit_path(&workspace) {
-            Ok(a) => a,
-            Err(e) => {
-                return emit_deny(
-                    "auditPathError",
-                    "fail_closed_runtime",
-                    &e,
-                    None,
-                    session_id.as_deref(),
-                    "Verify workspace path exists.",
-                    exit_code_on_deny,
-                );
-            }
-        },
-    };
-
-    let mut store = match FenceStore::open(
-        &workspace,
-        &kernel_bin,
-        agents_md,
-        plugins,
-        &audit_path,
-    ) {
-        Ok(s) => s.with_session(session_id.clone()).with_observe(observe_override),
+    let pctx = match load_protocol_hook_context(&workspace, agents_md, observe_override) {
+        Ok(c) => c,
         Err(e) => {
             return emit_deny(
-                "fenceStoreError",
+                "protocolError",
                 "fail_closed_runtime",
                 &e,
                 None,
                 session_id.as_deref(),
-                "Check AGENTS.md syntax via 'agent-guard-proxy check-policy'.",
+                "Check the ```agent-protocol block in AGENTS.md via 'agents-lean check'.",
                 exit_code_on_deny,
             );
         }
     };
-
-    let is_observe = store.is_observe_mode();
-    let compiled_opt = crate::agents_md::load_policy_for_workspace(&workspace, agents_md).ok();
-    let has_legacy = compiled_opt.as_ref().map(|c| c.block_count > 0).unwrap_or(true);
-    let safe_commands: Vec<String> = compiled_opt
-        .as_ref()
-        .map(|c| c.safe_commands.clone())
-        .unwrap_or_default();
-    let proto_spec_opt = crate::protocol::load_spec(&workspace, agents_md).ok().flatten();
+    let is_observe = pctx.is_observe;
+    let has_legacy = pctx.has_legacy;
+    let safe_commands = &pctx.safe_commands;
     let enforce_proto_shell = !has_legacy
-        && proto_spec_opt
+        && pctx
+            .spec
             .as_ref()
             .map(|s| !s.allow_raw_shell)
             .unwrap_or(false);
@@ -166,7 +228,7 @@ pub fn run_pre_tool_use_hook(
     // Universal Protocol Engine (```agent-protocol in AGENTS.md): O(1) FastState check
     // mathematically proven identical to full-log Spec (`theorem checkFast_eq_allowed`).
     let tool_use_id = payload.get("tool_use_id").and_then(|v| v.as_str());
-    let (proto_tool, proto_input) = if proto_spec_opt.is_some() && is_codex_shell_tool(tool_name) {
+    let (proto_tool, proto_input) = if pctx.spec.is_some() && is_codex_shell_tool(tool_name) {
         if let Some(cmd) = tool_input
             .get("command")
             .or_else(|| tool_input.get("cmd"))
@@ -177,7 +239,7 @@ pub fn run_pre_tool_use_hook(
                 cmd,
                 base_dir,
                 &workspace,
-                &safe_commands,
+                safe_commands,
                 enforce_proto_shell,
             ) {
                 Ok(pair) => pair,
@@ -188,7 +250,7 @@ pub fn run_pre_tool_use_hook(
                         &reason,
                         None,
                         session_id.as_deref(),
-                        "Use structured Read/Edit/Write tools, allowlist via safe_commands, or opt-in to 'allow_raw_shell: true' only if intentionally unguarded.",
+                        "Use structured Read/Edit/Write tools, add command prefix to 'safe_commands:' or 'test_commands:' in ```agent-protocol, or opt-in to 'allow_raw_shell: true'.",
                         exit_code_on_deny,
                     );
                 }
@@ -230,8 +292,18 @@ pub fn run_pre_tool_use_hook(
                 );
                 if is_observe {
                     eprintln!(
-                        "[Agents.lean OBSERVE MODE - WOULD BLOCK | theorem=checkFast_eq_allowed] {message}"
+                        "[agents.lean OBSERVE MODE - WOULD BLOCK | theorem=checkFast_eq_allowed] {message}"
                     );
+                    if !has_legacy {
+                        let out = json!({
+                            "hookSpecificOutput": {
+                                "hookEventName": "PreToolUse",
+                                "permissionDecision": "allow"
+                            }
+                        });
+                        println!("{out}");
+                        return 0;
+                    }
                 } else {
                     return emit_deny(
                         "protocolRuleViolated",
@@ -244,8 +316,7 @@ pub fn run_pre_tool_use_hook(
                     );
                 }
             } else if !has_legacy {
-                // Pure Protocol Mode (no legacy ```agent-guard block): allow cleanly so
-                // arbitrary browser/WorkAgent tools are never falsely blocked as unknown!
+                // Pure Protocol Fast Path: ZERO legacy FenceStore / global.md overhead!
                 let out = json!({
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
@@ -264,12 +335,51 @@ pub fn run_pre_tool_use_hook(
                 &e,
                 None,
                 session_id.as_deref(),
-                "Check the ```agent-protocol block in AGENTS.md via 'agent-guard-proxy check-protocol'.",
+                "Check the ```agent-protocol block in AGENTS.md via 'agents-lean check'.",
                 exit_code_on_deny,
             );
         }
-        Err(e) => eprintln!("[Agents.lean OBSERVE MODE] protocol error: {e}"),
+        Err(e) => eprintln!("[agents.lean OBSERVE MODE] protocol error: {e}"),
     }
+
+    // Legacy `agent-guard` fallback (only opened when workspace has a legacy block or no protocol block)
+    let audit_path = match explicit_audit {
+        Some(a) => a.to_path_buf(),
+        None => match default_audit_path(&workspace) {
+            Ok(a) => a,
+            Err(e) => {
+                return emit_deny(
+                    "auditPathError",
+                    "fail_closed_runtime",
+                    &e,
+                    None,
+                    session_id.as_deref(),
+                    "Verify workspace path exists.",
+                    exit_code_on_deny,
+                );
+            }
+        },
+    };
+    let mut store = match FenceStore::open(
+        &workspace,
+        &kernel_bin,
+        agents_md,
+        plugins,
+        &audit_path,
+    ) {
+        Ok(s) => s.with_session(session_id.clone()).with_observe(is_observe),
+        Err(e) => {
+            return emit_deny(
+                "fenceStoreError",
+                "fail_closed_runtime",
+                &e,
+                None,
+                session_id.as_deref(),
+                "Check AGENTS.md syntax via 'agents-lean doctor'.",
+                exit_code_on_deny,
+            );
+        }
+    };
 
     // Resolve relative paths in Read/Edit/Write/Bash against `payload["cwd"]` when provided,
     // while Lean 4's `guard/workspace-sandbox` strictly checks containment against `--workspace`!
@@ -373,10 +483,12 @@ pub fn run_post_tool_use_hook(
                 .get("tool_response")
                 .or_else(|| payload.get("tool_result"))
                 .or_else(|| payload.get("response"));
+            let pctx_opt = load_protocol_hook_context(&ws, agents_md, false).ok();
+            let sc: Vec<String> = pctx_opt
+                .as_ref()
+                .map(|c| c.safe_commands.clone())
+                .unwrap_or_default();
             let (commit_tool, commit_input) = if is_codex_shell_tool(tool_name) {
-                let sc = crate::agents_md::load_policy_for_workspace(&ws, agents_md)
-                    .map(|c| c.safe_commands)
-                    .unwrap_or_default();
                 let bdir = cwd.as_deref().unwrap_or(ws.as_path());
                 input
                     .get("command")
@@ -492,40 +604,27 @@ pub fn run_post_tool_use_hook(
         emit_post_context(&context_notes);
         return 0;
     };
-    let Ok(audit_path) = (match explicit_audit {
-        Some(a) => Ok(a.to_path_buf()),
-        None => default_audit_path(&workspace),
-    }) else {
+    let Ok(pctx) = load_protocol_hook_context(&workspace, agents_md, false) else {
         emit_post_context(&context_notes);
         return 0;
     };
-
-    let Ok(mut store) = FenceStore::open(&workspace, &kernel_bin, agents_md, plugins, &audit_path)
-    else {
-        emit_post_context(&context_notes);
-        return 0;
-    };
-    store.set_session(session_id.clone());
-
-    match store.record_test_pass_if_verified_cmd(cmd, hook_cwd.as_deref()) {
-        Ok(Some((matched, resp))) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-            let _ = crate::protocol::record_host_signal(
-                &workspace,
-                &kernel_bin,
-                agents_md,
-                session_id.as_deref(),
-                "test_pass",
-                json!({"command": matched}),
-            );
-            context_notes.push(format!(
-                "[Agents.lean] Verified test command '{matched}' succeeded (exit 0) -> recorded HostEvent.recordTestPass + $host:test_pass."
-            ));
-            emit_post_context(&context_notes);
-        }
-        _ => {
-            emit_post_context(&context_notes);
-        }
+    let base_dir = hook_cwd.as_deref().unwrap_or(workspace.as_path());
+    if let Some(matched) = maybe_record_verified_test_pass(
+        &pctx,
+        &workspace,
+        &kernel_bin,
+        agents_md,
+        plugins,
+        explicit_audit,
+        session_id.as_deref(),
+        cmd,
+        base_dir,
+    ) {
+        context_notes.push(format!(
+            "[agents.lean] Verified test command '{matched}' succeeded (exit 0) -> recorded $host:test_pass."
+        ));
     }
+    emit_post_context(&context_notes);
     0
 }
 
@@ -793,7 +892,7 @@ pub(crate) fn extract_cursor_hook_tool(payload: &Value) -> (String, Value) {
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    if event == "beforeShellExecution"
+    if matches!(event, "beforeShellExecution" | "afterShellExecution")
         || (event.is_empty()
             && payload.get("command").is_some()
             && payload.get("tool_name").is_none())
@@ -803,6 +902,15 @@ pub(crate) fn extract_cursor_hook_tool(payload: &Value) -> (String, Value) {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         return ("Bash".to_string(), json!({ "command": cmd }));
+    }
+
+    if event == "afterFileEdit" {
+        let fp = payload
+            .get("file_path")
+            .or_else(|| payload.get("path"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return ("Edit".to_string(), json!({ "file_path": fp }));
     }
 
     if event == "beforeReadFile"
@@ -935,50 +1043,26 @@ pub fn run_cursor_hook(
         }
     };
 
-    let audit_path = match explicit_audit {
-        Some(a) => a.to_path_buf(),
-        None => match default_audit_path(&workspace) {
-            Ok(a) => a,
-            Err(e) => {
-                return emit_cursor_deny(
-                    "auditPathError",
-                    "fail_closed_runtime",
-                    &e,
-                    None,
-                    session_id.as_deref(),
-                    "Verify workspace path exists.",
-                    exit_code_on_deny,
-                );
-            }
-        },
-    };
-
-    let mut store = match FenceStore::open(&workspace, &kernel_bin, agents_md, plugins, &audit_path)
-    {
-        Ok(s) => s.with_session(session_id.clone()).with_observe(observe_override),
+    let pctx = match load_protocol_hook_context(&workspace, agents_md, observe_override) {
+        Ok(c) => c,
         Err(e) => {
             return emit_cursor_deny(
-                "fenceStoreError",
+                "protocolError",
                 "fail_closed_runtime",
                 &e,
                 None,
                 session_id.as_deref(),
-                "Run 'agent-guard-proxy doctor' to verify policy configuration.",
+                "Check ```agent-protocol via 'agents-lean check'.",
                 exit_code_on_deny,
             );
         }
     };
-
-    let is_observe = store.is_observe_mode();
-    let compiled_opt = crate::agents_md::load_policy_for_workspace(&workspace, agents_md).ok();
-    let has_legacy = compiled_opt.as_ref().map(|c| c.block_count > 0).unwrap_or(true);
-    let safe_commands: Vec<String> = compiled_opt
-        .as_ref()
-        .map(|c| c.safe_commands.clone())
-        .unwrap_or_default();
-    let proto_spec_opt = crate::protocol::load_spec(&workspace, agents_md).ok().flatten();
+    let is_observe = pctx.is_observe;
+    let has_legacy = pctx.has_legacy;
+    let safe_commands = &pctx.safe_commands;
     let enforce_proto_shell = !has_legacy
-        && proto_spec_opt
+        && pctx
+            .spec
             .as_ref()
             .map(|s| !s.allow_raw_shell)
             .unwrap_or(false);
@@ -989,18 +1073,83 @@ pub fn run_cursor_hook(
         .or_else(|| payload.get("event"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    if matches!(cursor_event, "stop" | "Stop" | "SessionEnd") {
+        match crate::protocol::check_stop_gate(
+            &workspace,
+            &kernel_bin,
+            agents_md,
+            session_id.as_deref(),
+            explicit_agent,
+        ) {
+            Ok(Some(dec)) if !dec.allow && !is_observe => {
+                let ids: Vec<&str> = dec.violations.iter().map(|(id, _)| id.as_str()).collect();
+                let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+                let reason = format!(
+                    "[BLOCKED by agents.lean Stop-Gate | theorem=obligate_blocks_unfulfilled]\n\
+                     Unfulfilled obligation(s) [{}] prevent ending this Cursor session (log #{}):\n{}",
+                    ids.join(", "),
+                    dec.seq,
+                    hints.join("\n")
+                );
+                println!(
+                    "{}",
+                    json!({
+                        "permission": "deny",
+                        "userMessage": format!("agents.lean Stop-Gate blocked completion: {}", ids.join(", ")),
+                        "agentMessage": reason,
+                        "followup_message": reason,
+                    })
+                );
+                if exit_code_on_deny {
+                    eprintln!("{reason}");
+                    return 2;
+                }
+                return 0;
+            }
+            Err(e) if !is_observe => {
+                return emit_cursor_deny(
+                    "stopGateError",
+                    "fail_closed_runtime",
+                    &e,
+                    None,
+                    session_id.as_deref(),
+                    "Check ```agent-protocol via 'agents-lean check'.",
+                    exit_code_on_deny,
+                );
+            }
+            _ => {
+                println!("{{}}");
+                return 0;
+            }
+        }
+    }
     if cursor_event.starts_with("after") {
+        if cursor_event == "afterFileEdit" {
+            let _ = crate::protocol::record_observed_tool_event(
+                &workspace,
+                &kernel_bin,
+                agents_md,
+                session_id.as_deref(),
+                &tool_name,
+                &tool_input,
+                hook_cwd.as_deref(),
+                explicit_agent,
+            );
+            println!("{{}}");
+            return 0;
+        }
         let resp = payload
             .get("result_json")
             .or_else(|| payload.get("tool_response"))
             .or_else(|| payload.get("output"))
-            .or_else(|| payload.get("response"));
+            .or_else(|| payload.get("response"))
+            .cloned();
         let (commit_tool, commit_input) = if is_codex_shell_tool(&tool_name) {
             tool_input
                 .get("command")
                 .or_else(|| tool_input.get("cmd"))
                 .and_then(|v| v.as_str())
-                .and_then(|cmd| classify_shell_for_protocol(cmd, base_dir, &workspace, &safe_commands, false).ok())
+                .and_then(|cmd| classify_shell_for_protocol(cmd, base_dir, &workspace, safe_commands, false).ok())
                 .unwrap_or_else(|| (tool_name.clone(), tool_input.clone()))
         } else {
             (tool_name.clone(), tool_input.clone())
@@ -1012,7 +1161,7 @@ pub fn run_cursor_hook(
             session_id.as_deref(),
             &commit_tool,
             &commit_input,
-            resp,
+            resp.as_ref(),
             crate::protocol::CallContext {
                 tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
                 cwd: hook_cwd.as_deref(),
@@ -1021,29 +1170,28 @@ pub fn run_cursor_hook(
                 now_ts: None,
             },
         );
-        if is_codex_shell_tool(&tool_name) && host_tool_response_succeeded(resp) {
+        if is_codex_shell_tool(&tool_name) && host_tool_response_succeeded(resp.as_ref()) {
             if let Some(cmd) = tool_input.get("command").or_else(|| tool_input.get("cmd")).and_then(|v| v.as_str()) {
-                if let Ok(Some((matched, st_resp))) = store.record_test_pass_if_verified_cmd(cmd, hook_cwd.as_deref()) {
-                    if st_resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                        let _ = crate::protocol::record_host_signal(
-                            &workspace,
-                            &kernel_bin,
-                            agents_md,
-                            session_id.as_deref(),
-                            "test_pass",
-                            json!({"command": matched}),
-                        );
-                    }
-                }
+                let _ = maybe_record_verified_test_pass(
+                    &pctx,
+                    &workspace,
+                    &kernel_bin,
+                    agents_md,
+                    plugins,
+                    explicit_audit,
+                    session_id.as_deref(),
+                    cmd,
+                    base_dir,
+                );
             }
         }
         println!("{{}}");
         return 0;
     }
 
-    let (proto_tool, proto_input) = if proto_spec_opt.is_some() && is_codex_shell_tool(&tool_name) {
+    let (proto_tool, proto_input) = if pctx.spec.is_some() && is_codex_shell_tool(&tool_name) {
         if let Some(cmd) = tool_input.get("command").or_else(|| tool_input.get("cmd")).and_then(|v| v.as_str()) {
-            match classify_shell_for_protocol(cmd, base_dir, &workspace, &safe_commands, enforce_proto_shell) {
+            match classify_shell_for_protocol(cmd, base_dir, &workspace, safe_commands, enforce_proto_shell) {
                 Ok(pair) => pair,
                 Err(reason) if !is_observe => {
                     return emit_cursor_deny(
@@ -1052,7 +1200,7 @@ pub fn run_cursor_hook(
                         &reason,
                         None,
                         session_id.as_deref(),
-                        "Use structured tools or configure safe_commands.",
+                        "Use structured tools or add prefix to 'safe_commands:' / 'test_commands:' in ```agent-protocol.",
                         exit_code_on_deny,
                     );
                 }
@@ -1092,7 +1240,7 @@ pub fn run_cursor_hook(
                     &hints.join("\n"),
                     exit_code_on_deny,
                 );
-            } else if dec.allow && !has_legacy {
+            } else if !has_legacy {
                 println!("{}", json!({"permission": "allow"}));
                 return 0;
             }
@@ -1105,12 +1253,45 @@ pub fn run_cursor_hook(
                 &e,
                 None,
                 session_id.as_deref(),
-                "Check ```agent-protocol via 'agent-guard-proxy check-protocol'.",
+                "Check ```agent-protocol via 'agents-lean check'.",
                 exit_code_on_deny,
             );
         }
         Err(_) => {}
     }
+
+    let audit_path = match explicit_audit {
+        Some(a) => a.to_path_buf(),
+        None => match default_audit_path(&workspace) {
+            Ok(a) => a,
+            Err(e) => {
+                return emit_cursor_deny(
+                    "auditPathError",
+                    "fail_closed_runtime",
+                    &e,
+                    None,
+                    session_id.as_deref(),
+                    "Verify workspace path exists.",
+                    exit_code_on_deny,
+                );
+            }
+        },
+    };
+    let mut store = match FenceStore::open(&workspace, &kernel_bin, agents_md, plugins, &audit_path)
+    {
+        Ok(s) => s.with_session(session_id.clone()).with_observe(is_observe),
+        Err(e) => {
+            return emit_cursor_deny(
+                "fenceStoreError",
+                "fail_closed_runtime",
+                &e,
+                None,
+                session_id.as_deref(),
+                "Run 'agents-lean doctor' to verify policy configuration.",
+                exit_code_on_deny,
+            );
+        }
+    };
 
     match store.eval_tool_with_cwd("cursor", &tool_name, &tool_input, hook_cwd.as_deref()) {
         Ok(eval) if eval.decision == "allow" => {
@@ -1272,31 +1453,18 @@ pub fn run_gemini_hook(
 
     let kernel_bin = match resolve_kernel_binary(explicit_kernel, &workspace) {
         Ok(k) => k,
-        Err(e) => return emit_gemini_deny(&format!("[BLOCKED by Agents.lean] {e}"), exit_code_on_deny),
+        Err(e) => return emit_gemini_deny(&format!("[BLOCKED by agents.lean] {e}"), exit_code_on_deny),
     };
-    let audit_path = match explicit_audit {
-        Some(a) => a.to_path_buf(),
-        None => match default_audit_path(&workspace) {
-            Ok(a) => a,
-            Err(e) => return emit_gemini_deny(&format!("[BLOCKED by Agents.lean] {e}"), exit_code_on_deny),
-        },
+    let pctx = match load_protocol_hook_context(&workspace, agents_md, observe_override) {
+        Ok(c) => c,
+        Err(e) => return emit_gemini_deny(&format!("[BLOCKED by agents.lean] {e}"), exit_code_on_deny),
     };
-    let mut store = match FenceStore::open(&workspace, &kernel_bin, agents_md, plugins, &audit_path)
-    {
-        Ok(s) => s.with_session(session_id.clone()).with_observe(observe_override),
-        Err(e) => return emit_gemini_deny(&format!("[BLOCKED by Agents.lean] {e}"), exit_code_on_deny),
-    };
-
-    let is_observe = store.is_observe_mode();
-    let compiled_opt = crate::agents_md::load_policy_for_workspace(&workspace, agents_md).ok();
-    let has_legacy = compiled_opt.as_ref().map(|c| c.block_count > 0).unwrap_or(true);
-    let safe_commands: Vec<String> = compiled_opt
-        .as_ref()
-        .map(|c| c.safe_commands.clone())
-        .unwrap_or_default();
-    let proto_spec_opt = crate::protocol::load_spec(&workspace, agents_md).ok().flatten();
+    let is_observe = pctx.is_observe;
+    let has_legacy = pctx.has_legacy;
+    let safe_commands = &pctx.safe_commands;
     let enforce_proto_shell = !has_legacy
-        && proto_spec_opt
+        && pctx
+            .spec
             .as_ref()
             .map(|s| !s.allow_raw_shell)
             .unwrap_or(false);
@@ -1374,7 +1542,7 @@ pub fn run_gemini_hook(
                 .or_else(|| tool_input.get("cmd"))
                 .or_else(|| tool_input.get("CommandLine"))
                 .and_then(|v| v.as_str())
-                .and_then(|cmd| classify_shell_for_protocol(cmd, base_dir, &workspace, &safe_commands, false).ok())
+                .and_then(|cmd| classify_shell_for_protocol(cmd, base_dir, &workspace, safe_commands, false).ok())
                 .unwrap_or_else(|| (tool_name.to_string(), tool_input.clone()))
         } else {
             (tool_name.to_string(), tool_input.clone())
@@ -1406,20 +1574,20 @@ pub fn run_gemini_hook(
                 .or_else(|| tool_input.get("CommandLine"))
                 .and_then(|v| v.as_str())
             {
-                if let Ok(Some((matched, st_resp))) = store.record_test_pass_if_verified_cmd(cmd, hook_cwd.as_deref()) {
-                    if st_resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                        let _ = crate::protocol::record_host_signal(
-                            &workspace,
-                            &kernel_bin,
-                            agents_md,
-                            session_id.as_deref(),
-                            "test_pass",
-                            json!({"command": matched}),
-                        );
-                        notes.push(format!(
-                            "[agents.lean] Verified test command '{matched}' succeeded (exit 0) -> recorded $host:test_pass."
-                        ));
-                    }
+                if let Some(matched) = maybe_record_verified_test_pass(
+                    &pctx,
+                    &workspace,
+                    &kernel_bin,
+                    agents_md,
+                    plugins,
+                    explicit_audit,
+                    session_id.as_deref(),
+                    cmd,
+                    base_dir,
+                ) {
+                    notes.push(format!(
+                        "[agents.lean] Verified test command '{matched}' succeeded (exit 0) -> recorded $host:test_pass."
+                    ));
                 }
             }
         }
@@ -1439,14 +1607,14 @@ pub fn run_gemini_hook(
         return 0;
     }
 
-    let (proto_tool, proto_input) = if proto_spec_opt.is_some() && is_codex_shell_tool(tool_name) {
+    let (proto_tool, proto_input) = if pctx.spec.is_some() && is_codex_shell_tool(tool_name) {
         if let Some(cmd) = tool_input
             .get("command")
             .or_else(|| tool_input.get("cmd"))
             .or_else(|| tool_input.get("CommandLine"))
             .and_then(|v| v.as_str())
         {
-            match classify_shell_for_protocol(cmd, base_dir, &workspace, &safe_commands, enforce_proto_shell) {
+            match classify_shell_for_protocol(cmd, base_dir, &workspace, safe_commands, enforce_proto_shell) {
                 Ok(pair) => pair,
                 Err(reason) if !is_observe => {
                     return emit_gemini_deny(&format!("[BLOCKED by agents.lean] {reason}"), exit_code_on_deny);
@@ -1479,22 +1647,35 @@ pub fn run_gemini_hook(
                 let ids: Vec<&str> = dec.violations.iter().map(|(id, _)| id.as_str()).collect();
                 let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
                 let reason = format!(
-                    "[BLOCKED by Agents.lean | theorem=checkFast_eq_allowed | code=protocolRuleViolated]\nReason: Protocol rule(s) [{}] not satisfied for '{tool_name}'.\nRepair Hint: {}",
+                    "[BLOCKED by agents.lean | theorem=checkFast_eq_allowed | code=protocolRuleViolated]\nReason: Protocol rule(s) [{}] not satisfied for '{tool_name}'.\nRepair Hint: {}",
                     ids.join(", "),
                     hints.join("\n")
                 );
                 return emit_gemini_deny(&reason, exit_code_on_deny);
-            } else if dec.allow && !has_legacy {
+            } else if !has_legacy {
                 println!("{}", json!({"decision": "allow"}));
                 return 0;
             }
         }
         Ok(None) => {}
         Err(e) if !is_observe => {
-            return emit_gemini_deny(&format!("[BLOCKED by Agents.lean] {e}"), exit_code_on_deny);
+            return emit_gemini_deny(&format!("[BLOCKED by agents.lean] {e}"), exit_code_on_deny);
         }
         Err(_) => {}
     }
+
+    let audit_path = match explicit_audit {
+        Some(a) => a.to_path_buf(),
+        None => match default_audit_path(&workspace) {
+            Ok(a) => a,
+            Err(e) => return emit_gemini_deny(&format!("[BLOCKED by agents.lean] {e}"), exit_code_on_deny),
+        },
+    };
+    let mut store = match FenceStore::open(&workspace, &kernel_bin, agents_md, plugins, &audit_path)
+    {
+        Ok(s) => s.with_session(session_id.clone()).with_observe(is_observe),
+        Err(e) => return emit_gemini_deny(&format!("[BLOCKED by agents.lean] {e}"), exit_code_on_deny),
+    };
 
     match store.eval_tool_with_cwd("gemini", tool_name, &tool_input, hook_cwd.as_deref()) {
         Ok(eval) if eval.decision == "allow" => {
@@ -1851,6 +2032,12 @@ pub fn run_stop_hook(
         println!("{{}}");
         return 0;
     };
+    let is_observe = observe_override
+        || crate::protocol::load_spec(&workspace, agents_md)
+            .ok()
+            .flatten()
+            .map(|s| s.observe_mode)
+            .unwrap_or(false);
 
     match crate::protocol::check_stop_gate(
         &workspace,
@@ -1870,7 +2057,7 @@ pub fn run_stop_hook(
                 dec.seq,
                 hints.join("\n")
             );
-            if observe_override {
+            if is_observe {
                 eprintln!("[agents.lean OBSERVE MODE - STOP GATE WOULD BLOCK] {reason}");
                 println!("{{}}");
                 0
@@ -1888,7 +2075,7 @@ pub fn run_stop_hook(
             println!("{{}}");
             0
         }
-        Err(e) if !observe_override => {
+        Err(e) if !is_observe => {
             let reason = format!("[BLOCKED by agents.lean Stop-Gate | fail-closed] {e}");
             println!("{}", json!({"decision": "block", "reason": reason}));
             if exit_code_on_deny {
@@ -2019,11 +2206,23 @@ pub fn run_codex_hook(
         .or_else(|| payload.get("call_id"))
         .and_then(|v| v.as_str());
 
-    let compiled_opt = crate::agents_md::load_policy_for_workspace(&workspace, agents_md).ok();
-    let safe_commands: Vec<String> = compiled_opt
-        .as_ref()
-        .map(|c| c.safe_commands.clone())
-        .unwrap_or_default();
+    let pctx = match load_protocol_hook_context(&workspace, agents_md, observe_override) {
+        Ok(c) => c,
+        Err(e) => {
+            return emit_deny(
+                "protocolError",
+                "fail_closed_runtime",
+                &e,
+                None,
+                session_id.as_deref(),
+                "Check the ```agent-protocol block in AGENTS.md via 'agents-lean check'.",
+                exit_code_on_deny,
+            );
+        }
+    };
+    let is_observe = pctx.is_observe;
+    let has_legacy = pctx.has_legacy;
+    let safe_commands = &pctx.safe_commands;
     let base_dir = hook_cwd.as_deref().unwrap_or(workspace.as_path());
 
     // === SessionStart / PreCompact: Inject Lean 4 Ground-Truth Anti-Compaction Snapshot ===
@@ -2077,7 +2276,7 @@ pub fn run_codex_hook(
                         dec.seq,
                         hints.join("\n")
                     );
-                    if observe_override {
+                    if is_observe {
                         eprintln!("[agents.lean OBSERVE MODE - STOP GATE WOULD BLOCK] {reason}");
                         println!("{{}}");
                         return 0;
@@ -2089,7 +2288,7 @@ pub fn run_codex_hook(
                     }
                     return 0;
                 }
-                Err(e) if !observe_override => {
+                Err(e) if !is_observe => {
                     let reason = format!("[BLOCKED by agents.lean Stop-Gate | fail-closed] {e}");
                     println!("{}", json!({"decision": "block", "reason": reason}));
                     if exit_code_on_deny {
@@ -2130,7 +2329,7 @@ pub fn run_codex_hook(
                     .and_then(|v| v.as_str())
                 {
                     if let Some((proj_tool, proj_input)) =
-                        project_codex_shell_for_protocol(cmd, base_dir, &workspace, &safe_commands)
+                        project_codex_shell_for_protocol(cmd, base_dir, &workspace, safe_commands)
                     {
                         commit_ops.push((
                             proj_tool.to_string(),
@@ -2180,7 +2379,7 @@ pub fn run_codex_hook(
                 context_notes.push(anchor);
             }
 
-            // Verified test-command auto-unlock on shell exit 0
+            // Verified test-command auto-unlock on shell exit 0 (pure protocol fast path!)
             if is_codex_shell_tool(tool_name) && host_tool_response_succeeded(resp) {
                 if let Some(cmd) = tool_input
                     .get("command")
@@ -2188,32 +2387,20 @@ pub fn run_codex_hook(
                     .or_else(|| tool_input.get("CommandLine"))
                     .and_then(|v| v.as_str())
                 {
-                    if let Ok(audit_path) = match explicit_audit {
-                        Some(a) => Ok(a.to_path_buf()),
-                        None => default_audit_path(&workspace),
-                    } {
-                        if let Ok(mut store) =
-                            FenceStore::open(&workspace, &kb, agents_md, plugins, &audit_path)
-                        {
-                            store.set_session(session_id.clone());
-                            if let Ok(Some((matched, st_resp))) =
-                                store.record_test_pass_if_verified_cmd(cmd, hook_cwd.as_deref())
-                            {
-                                if st_resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                                    let _ = crate::protocol::record_host_signal(
-                                        &workspace,
-                                        &kb,
-                                        agents_md,
-                                        session_id.as_deref(),
-                                        "test_pass",
-                                        json!({"command": matched}),
-                                    );
-                                    context_notes.push(format!(
-                                        "[agents.lean] Verified test command '{matched}' succeeded (exit 0) -> recorded HostEvent.recordTestPass + $host:test_pass."
-                                    ));
-                                }
-                            }
-                        }
+                    if let Some(matched) = maybe_record_verified_test_pass(
+                        &pctx,
+                        &workspace,
+                        &kb,
+                        agents_md,
+                        plugins,
+                        explicit_audit,
+                        session_id.as_deref(),
+                        cmd,
+                        base_dir,
+                    ) {
+                        context_notes.push(format!(
+                            "[agents.lean] Verified test command '{matched}' succeeded (exit 0) -> recorded $host:test_pass."
+                        ));
                     }
                 }
             }
@@ -2248,43 +2435,6 @@ pub fn run_codex_hook(
             );
         }
     };
-
-    let audit_path = match explicit_audit {
-        Some(a) => a.to_path_buf(),
-        None => match default_audit_path(&workspace) {
-            Ok(a) => a,
-            Err(e) => {
-                return emit_deny(
-                    "auditPathError",
-                    "fail_closed_runtime",
-                    &e,
-                    None,
-                    session_id.as_deref(),
-                    "Verify workspace path exists.",
-                    exit_code_on_deny,
-                );
-            }
-        },
-    };
-
-    let mut store = match FenceStore::open(&workspace, &kernel_bin, agents_md, plugins, &audit_path)
-    {
-        Ok(s) => s.with_session(session_id.clone()).with_observe(observe_override),
-        Err(e) => {
-            return emit_deny(
-                "fenceStoreError",
-                "fail_closed_runtime",
-                &e,
-                None,
-                session_id.as_deref(),
-                "Check AGENTS.md syntax via 'agent-guard-proxy check-policy'.",
-                exit_code_on_deny,
-            );
-        }
-    };
-
-    let is_observe = store.is_observe_mode();
-    let has_legacy = compiled_opt.as_ref().map(|c| c.block_count > 0).unwrap_or(true);
 
     // Expand `apply_patch` into per-file operations; project shell calls for Protocol Mode.
     let fallback_patch_id = format!("codex-patch-{}", std::process::id());
@@ -2325,9 +2475,9 @@ pub fn run_codex_hook(
             }
         }
     } else if is_codex_shell_tool(tool_name) {
-        let proto_spec_opt = crate::protocol::load_spec(&workspace, agents_md).ok().flatten();
         let enforce_proto_shell = !has_legacy
-            && proto_spec_opt
+            && pctx
+                .spec
                 .as_ref()
                 .map(|s| !s.allow_raw_shell)
                 .unwrap_or(false);
@@ -2337,7 +2487,7 @@ pub fn run_codex_hook(
             .or_else(|| tool_input.get("CommandLine"))
             .and_then(|v| v.as_str())
         {
-            match classify_shell_for_protocol(cmd, base_dir, &workspace, &safe_commands, enforce_proto_shell) {
+            match classify_shell_for_protocol(cmd, base_dir, &workspace, safe_commands, enforce_proto_shell) {
                 Ok(pair) => pair,
                 Err(reason) if !is_observe => {
                     return emit_deny(
@@ -2346,7 +2496,7 @@ pub fn run_codex_hook(
                         &reason,
                         None,
                         session_id.as_deref(),
-                        "Use structured apply_patch/read commands, allowlist via safe_commands, or set 'allow_raw_shell: true' only if intentionally unguarded.",
+                        "Use structured apply_patch/read commands, add prefix to 'safe_commands:' or 'test_commands:' in ```agent-protocol, or opt-in to 'allow_raw_shell: true'.",
                         exit_code_on_deny,
                     );
                 }
@@ -2448,7 +2598,7 @@ pub fn run_codex_hook(
                     &e,
                     None,
                     session_id.as_deref(),
-                    "Check the ```agent-protocol block in AGENTS.md via 'agent-guard-proxy check-protocol'.",
+                    "Check the ```agent-protocol block in AGENTS.md via 'agents-lean check'.",
                     exit_code_on_deny,
                 );
             }
@@ -2467,7 +2617,41 @@ pub fn run_codex_hook(
         return 0;
     }
 
-    // 2) Legacy `agent-guard` microkernel FenceStore check across every operation.
+    // 2) Legacy `agent-guard` microkernel FenceStore fallback (only when legacy block exists).
+    let audit_path = match explicit_audit {
+        Some(a) => a.to_path_buf(),
+        None => match default_audit_path(&workspace) {
+            Ok(a) => a,
+            Err(e) => {
+                release_all_reserved(&reserved_ids);
+                return emit_deny(
+                    "auditPathError",
+                    "fail_closed_runtime",
+                    &e,
+                    None,
+                    session_id.as_deref(),
+                    "Verify workspace path exists.",
+                    exit_code_on_deny,
+                );
+            }
+        },
+    };
+    let mut store = match FenceStore::open(&workspace, &kernel_bin, agents_md, plugins, &audit_path)
+    {
+        Ok(s) => s.with_session(session_id.clone()).with_observe(is_observe),
+        Err(e) => {
+            release_all_reserved(&reserved_ids);
+            return emit_deny(
+                "fenceStoreError",
+                "fail_closed_runtime",
+                &e,
+                None,
+                session_id.as_deref(),
+                "Check AGENTS.md syntax via 'agents-lean doctor'.",
+                exit_code_on_deny,
+            );
+        }
+    };
     for (_, _, fence_tool, fence_input, _) in &checks {
         match store.eval_tool_with_cwd("codex", fence_tool, fence_input, hook_cwd.as_deref()) {
             Ok(eval) if eval.decision == "allow" => {}

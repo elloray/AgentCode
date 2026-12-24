@@ -29,13 +29,14 @@
 
 **agents.lean** 把规则搬出 Prompt，放进卡在工具调用前的 **Lean 4 形式化运行时引擎**（支持 Claude Code / Codex CLI / Cursor / Gemini CLI、MCP 代理、Shell 沙箱与 Python / TypeScript SDK）：
 
-- **领域无关的 6 原语通用规则代数 + 工具通配符 & 多字段复合绑定**（[`Protocol.lean`](kernel/AgentGuard/Protocol.lean)）：一套数学内核表达**任意领域**的 Agent 规范——`requireSince`（带**单/多字段复合绑定**、事件失效、`consume_once` 与 `valid_for_secs` TTL）、`forbidAfter`（全局与按实体复合绑定隔离）、`workflow`、`limit`（total / distinct_by / consecutive_same / `sum_of` 聚合预算）、`deny` 与 **`obligate`（Stop-Gate 义务收尾门禁）**；所有规则原生支持**工具名通配符**（如 `slack_*`、`*_delete`），`coding/read-before-edit` 基于宿主真实文件状态区分**新建文件放行 vs 改写已有文件先读**（且内置防伪造与 `read_file`/`edit_file`/`write_file` 跨客户端归一化），并内置真实 Chrome DevTools / Playwright MCP 隐式当前页签预设 **`browser/strict-active-tab`**。
-- **自动读取 Agent 真实工具清单 + 闭环自然语言编译器（`inspect-tools` & `draft --llm`）**：
-  - 无需靠猜或手写工具映射表：通过 `proxy` / `proxy-http` 实时捕获或运行 `agents-lean inspect-tools` 主动拉取 MCP Server 的真实工具名与参数 Schema；若 `AGENTS.md` 写了不存在或拼错的工具名，`check` / `doctor` / `proxy` 立即报警并给出 `did you mean:` 建议。
-  - `agents-lean draft` 支持**任意领域**中英文规则离线直出 ```` ```agent-protocol ````（如 `调用 deploy_k8s 前必须先调用 helm_diff，禁止调用 slack_*，最多调用 run_migration 2 次`）；追加 `--llm`（支持 `ollama` / `openai` / `gemini` / `anthropic`）自动注入已发现的真实工具清单并执行**最多 3 轮 Lean 4 报错回灌自修复闭环**，只有通过 Lean 4 静态审计才允许落盘。
-- **抗压缩第 0 步记忆锚点 + 双向 stdio & HTTP/SSE MCP 代理 + OS 沙箱**：
-  - `setup-claude` / `setup-codex` / `setup-gemini` 自动挂载 **`SessionStart` / `PreCompact` / `PreCompress`（`session-anchor`）** 与 **`Stop` / `AfterAgent`** 钩子——在**上下文刚压缩完毕的第 0 步**注入 Lean 4 真实状态快照，彻底消灭压缩失忆空窗期。
-  - 同时支持 **stdio MCP（`proxy`，支持 `--os-sandbox` 把本地 MCP Server 关进 Seatbelt / Landlock 沙箱）** 与**零依赖 Streamable HTTP / SSE 远程 MCP 反向代理（`proxy-http`）**，自动注入 `guard_status` / `guard_checklist`。
+- **领域无关的 6 原语通用规则代数 + 工具通配符 & 多字段复合绑定**（[`Protocol.lean`](kernel/AgentGuard/Protocol.lean)）：一套数学内核表达**任意领域**的 Agent 规范——`requireSince`（带**单/多字段复合绑定**、事件失效、`consume_once` 与 `valid_for_secs` TTL）、`forbidAfter`（全局与按实体复合绑定隔离）、`workflow`、`limit`（total / distinct_by / consecutive_same / `sum_of` 聚合预算）、`deny` 与 **`obligate`（Stop-Gate 义务收尾门禁）**；所有规则原生支持**工具名通配符**（如 `slack_*`、`*_delete`），`coding/strict-pack` 内置 **`coding/workspace-sandbox`**（工作区外与不可解析路径的写/删 100% 封死）与宿主实证新建文件放行的 `coding/read-before-edit`，并内置真实 Chrome DevTools / Playwright MCP 隐式当前页签预设 **`browser/strict-active-tab`**。
+- **零手动读取 Agent 真实工具 + 一键包裹 MCP + 闭环自然语言编译器（`inspect-tools` / `wrap-mcp` / `draft --llm`）**：
+  - **无参数 `agents-lean inspect-tools`** 自动扫描当前项目已有的 `.mcp.json` / `.cursor/mcp.json` / `.codex/config.toml` / `.gemini/settings.json`，自动拉取全部已配置 MCP Server 的真实工具名与参数 Schema；若 `AGENTS.md` 写了拼错的工具名，`check` / `doctor` / `proxy` 立即告警并给出 `did you mean:` 建议。
+  - **`agents-lean wrap-mcp --write`** 自动且幂等地为项目配置中尚未受保护的 stdio MCP Server 包裹 `agents-lean proxy`，浏览器与办公 MCP 一行命令接管、无需手改 JSON/TOML。
+  - `agents-lean draft` 支持**任意领域**中英文规则离线直出 ```` ```agent-protocol ````；追加 `--llm`（支持 `ollama` / `openai` / `gemini` / `anthropic`）自动注入已发现的真实工具清单并执行**最多 3 轮 Lean 4 报错回灌自修复闭环**。
+- **纯协议零包袱快路径 + 四端 Pre/Post/Stop 全闭环 + OS 沙箱**：
+  - ```` ```agent-protocol ```` 原生支持 `mode: observe | enforce`、`safe_commands:`、`test_commands:`；Claude Code / Codex CLI / Cursor / Gemini CLI 四端全部实现 **Pre + Post + Stop 全闭环**（Cursor 补齐 `stop` 与 `afterFileEdit`），纯协议仓库完全绕开旧版 `FenceStore` 与 `global.md`，零多余文件与零误拦。
+  - 同时支持 **stdio MCP（`proxy`，可选 `--os-sandbox` Seatbelt/Landlock）** 与**零依赖 Streamable HTTP / SSE 远程 MCP 反向代理（`proxy-http`）**。
 - **一键密钥托管 + 跨会话多 Agent 联合溯源验真 + 外部 Git 锚定**：
   - `agents-lean keygen` 一键生成 `0600` 权限主机签名密钥（`~/.agent-guard/signing.key`），自动为每条日志签发 RFC 2104 HMAC-SHA256 `sig` 与人工 `$host:*` 信号 `hostSig`。
   - 支持单会话与**多 Agent 跨会话联合验真（`verify --all-sessions` / `report --all-sessions`）**，密码学校验父子会话 `inheritedFrom` 前缀真伪，导出 HTML/Markdown 合规证书并锚定 Git Commit Trailer（`anchor-git`）。
@@ -90,9 +91,9 @@ git clone https://github.com/elloray/agents.lean.git && cd agents.lean
 可直接参考中英文开箱示例（[`examples/AGENTS.protocol.zh-CN.md`](examples/AGENTS.protocol.zh-CN.md) / [`examples/AGENTS.protocol.md`](examples/AGENTS.protocol.md)）：
 
 ```sh
-# 1) 可选：先读取你 Agent / MCP Server 暴露的真实工具清单与参数 Schema
-agents-lean inspect-tools -- npx -y chrome-devtools-mcp@latest
-# 或远程 HTTP MCP：agents-lean inspect-tools --url https://mcp.example.com/mcp
+# 1) 自动扫描项目里已配置的全部 MCP（.mcp.json / .cursor/mcp.json / .codex/config.toml / .gemini/settings.json）
+agents-lean inspect-tools           # 零参数自动读取全部真实工具名与参数 Schema！
+agents-lean wrap-mcp --write        # 一键为尚未受保护的 stdio MCP Server 幂等包裹护栏
 
 # 2) 用自然语言（支持任意领域工具）生成 ```agent-protocol``` 并通过 Lean 4 校验
 agents-lean draft "调用 deploy_k8s 前必须先调用 helm_diff，禁止调用 slack_*，浏览器必须新开页面并在结束前关闭" --out AGENTS.md
@@ -100,8 +101,8 @@ agents-lean draft "调用 deploy_k8s 前必须先调用 helm_diff，禁止调用
 agents-lean draft --llm --provider ollama "复杂多领域自然语言规范..." --out AGENTS.md
 
 # 或使用官方模板一键初始化（coding | browser | work | minimal，全部为最新 agent-protocol）
-agents-lean init                    # 默认 coding（自动识别锁文件/迁移目录并写入保护规则）
-agents-lean presets                 # 查看全部 14 个官方通用预设
+agents-lean init                    # 默认 coding（含 workspace-sandbox + 自动保护锁文件/迁移目录）
+agents-lean presets                 # 查看全部 15 个官方通用预设
 agents-lean check                   # 一键完成：Lean 4 静态审计 + 真实工具名匹配检查 + 实时反例预览
 ```
 

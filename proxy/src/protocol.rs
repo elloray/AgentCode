@@ -56,6 +56,12 @@ pub struct ProtocolSpec {
     /// on Bash/exec_command/shell calls so agents cannot bypass file/git/network rules via raw shell.
     /// Set `allow_raw_shell: true` only when shell commands are intentionally unguarded.
     pub allow_raw_shell: bool,
+    /// When true (`mode: observe`), log would-be blocks without denying execution.
+    pub observe_mode: bool,
+    /// Audited read-only / build / test command prefixes allowed in Pure Protocol Mode Safe-Exec.
+    pub safe_commands: Vec<String>,
+    /// Audited test command prefixes whose exit-0 completion automatically records `$host:test_pass`.
+    pub test_commands: Vec<String>,
     pub hash: String,
     pub source: PathBuf,
 }
@@ -412,8 +418,19 @@ struct ParsedBlockBundle {
     context_anchor: bool,
     wait_approval_secs: u64,
     allow_raw_shell: bool,
+    observe_mode: bool,
+    safe_commands: Vec<String>,
+    test_commands: Vec<String>,
     aliases: BTreeMap<String, String>,
     items: Vec<RawItem>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum TopListMode {
+    None,
+    Presets,
+    SafeCommands,
+    TestCommands,
 }
 
 fn parse_top_and_items(blocks: &[(usize, String)]) -> Result<ParsedBlockBundle, String> {
@@ -421,9 +438,25 @@ fn parse_top_and_items(blocks: &[(usize, String)]) -> Result<ParsedBlockBundle, 
     let mut context_anchor = false;
     let mut wait_approval_secs = 0u64;
     let mut allow_raw_shell = false;
+    let mut observe_mode = false;
+    let mut safe_commands: Vec<String> = Vec::new();
+    let mut test_commands: Vec<String> = Vec::new();
     let mut aliases = BTreeMap::new();
     let mut items: Vec<RawItem> = Vec::new();
-    let mut in_presets_list = false;
+    let mut top_list = TopListMode::None;
+
+    let push_validated_cmd = |raw: &str, ln: usize, dst: &mut Vec<String>| -> Result<(), String> {
+        let cleaned = unquote(raw);
+        if cleaned.is_empty() {
+            return Ok(());
+        }
+        let valid = crate::safe_exec::validate_safe_command_prefix(&cleaned)
+            .map_err(|e| format!("line {ln}: {e}"))?;
+        if !dst.contains(&valid) {
+            dst.push(valid);
+        }
+        Ok(())
+    };
 
     for (start, body) in blocks {
         for (i, line) in body.lines().enumerate() {
@@ -434,19 +467,55 @@ fn parse_top_and_items(blocks: &[(usize, String)]) -> Result<ParsedBlockBundle, 
             }
             let indent = line.len() - line.trim_start().len();
 
-            // Top-level directives (`presets:`, `context_anchor:`, `wait_approval_secs:`, `alias:`)
+            // Top-level directives (`presets:`, `mode:`, `safe_commands:`, `test_commands:`, `context_anchor:`, `wait_approval_secs:`, `allow_raw_shell:`, `alias:`)
             if indent == 0 && !trimmed.starts_with("- ") {
-                in_presets_list = false;
+                top_list = TopListMode::None;
                 if let Some(rest) = trimmed.strip_prefix("presets:") {
                     let rest = rest.trim();
                     if rest.is_empty() {
-                        in_presets_list = true;
+                        top_list = TopListMode::Presets;
                     } else {
                         let inner = rest.trim_start_matches('[').trim_end_matches(']');
                         for p in inner.split(',').map(unquote).filter(|s| !s.is_empty()) {
                             if !presets.contains(&p) {
                                 presets.push(p);
                             }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("mode:") {
+                    match unquote(rest).as_str() {
+                        "enforce" => observe_mode = false,
+                        "observe" => observe_mode = true,
+                        other => {
+                            return Err(format!(
+                                "line {ln}: invalid mode '{other}' (expected 'enforce' or 'observe')"
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("safe_commands:") {
+                    let rest = rest.trim();
+                    if rest.is_empty() {
+                        top_list = TopListMode::SafeCommands;
+                    } else {
+                        let inner = rest.trim_start_matches('[').trim_end_matches(']');
+                        for item in inner.split(',') {
+                            push_validated_cmd(item, ln, &mut safe_commands)?;
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("test_commands:") {
+                    let rest = rest.trim();
+                    if rest.is_empty() {
+                        top_list = TopListMode::TestCommands;
+                    } else {
+                        let inner = rest.trim_start_matches('[').trim_end_matches(']');
+                        for item in inner.split(',') {
+                            push_validated_cmd(item, ln, &mut test_commands)?;
                         }
                     }
                     continue;
@@ -488,17 +557,36 @@ fn parse_top_and_items(blocks: &[(usize, String)]) -> Result<ParsedBlockBundle, 
                 }
             }
 
-            if in_presets_list {
+            if top_list != TopListMode::None {
                 if let Some(rest) = trimmed.strip_prefix("- ") {
-                    if !rest.contains(':') {
-                        let p = unquote(rest);
-                        if !p.is_empty() && !presets.contains(&p) {
-                            presets.push(p);
+                    let looks_like_rule_kv = rest.starts_with("id:")
+                        || rest.starts_with("extract:")
+                        || rest.starts_with("before:")
+                        || rest.starts_with("after:")
+                        || rest.starts_with("deny:")
+                        || rest.starts_with("limit:")
+                        || rest.starts_with("workflow:")
+                        || rest.starts_with("obligate:");
+                    if !looks_like_rule_kv {
+                        match top_list {
+                            TopListMode::Presets => {
+                                let p = unquote(rest);
+                                if !p.is_empty() && !presets.contains(&p) {
+                                    presets.push(p);
+                                }
+                            }
+                            TopListMode::SafeCommands => {
+                                push_validated_cmd(rest, ln, &mut safe_commands)?;
+                            }
+                            TopListMode::TestCommands => {
+                                push_validated_cmd(rest, ln, &mut test_commands)?;
+                            }
+                            TopListMode::None => {}
                         }
                         continue;
                     }
                 }
-                in_presets_list = false;
+                top_list = TopListMode::None;
             }
 
             let (is_new, kv) = match trimmed.strip_prefix("- ") {
@@ -524,6 +612,9 @@ fn parse_top_and_items(blocks: &[(usize, String)]) -> Result<ParsedBlockBundle, 
         context_anchor,
         wait_approval_secs,
         allow_raw_shell,
+        observe_mode,
+        safe_commands,
+        test_commands,
         aliases,
         items,
     })
@@ -1036,9 +1127,69 @@ pub fn compile_protocol_md(
         context_anchor: bundle.context_anchor,
         wait_approval_secs: bundle.wait_approval_secs,
         allow_raw_shell: bundle.allow_raw_shell,
+        observe_mode: bundle.observe_mode,
+        safe_commands: bundle.safe_commands,
+        test_commands: bundle.test_commands,
         hash,
         source: source.to_path_buf(),
     }))
+}
+
+impl ProtocolSpec {
+    /// Combined Safe-Exec allowlist (`safe_commands` + `test_commands`) so declaring a custom
+    /// test command automatically permits running it without duplicating it in `safe_commands`.
+    pub fn effective_safe_commands(&self) -> Vec<String> {
+        let mut out = self.safe_commands.clone();
+        for t in &self.test_commands {
+            if !out.contains(t) {
+                out.push(t.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Checks whether the workspace's `AGENTS.md` (and ONLY the workspace file, never legacy `global.md`)
+/// explicitly contains a legacy ```` ```agent-guard ```` / ```` ```lean-guard ```` fence.
+pub fn workspace_has_legacy_guard_block(workspace: &Path, agents_md: Option<&Path>) -> bool {
+    let path = match agents_md {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => workspace.join(p),
+        None => workspace.join("AGENTS.md"),
+    };
+    let Ok(md) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    md.lines().any(|line| {
+        let t = line.trim();
+        t == "```agent-guard"
+            || t.starts_with("```agent-guard ")
+            || t == "```lean-guard"
+            || t.starts_with("```lean-guard ")
+    })
+}
+
+/// Pure-protocol verified test command matcher: matches custom `test_commands:` (plus standard
+/// audited test runners when `test_commands:` is empty) with zero pipes, chaining, or `--no-run`.
+pub fn match_verified_protocol_test_command(
+    spec: &ProtocolSpec,
+    cmd: &str,
+    base_dir: &Path,
+) -> Option<String> {
+    let defaults: Vec<String> = if spec.test_commands.is_empty() {
+        crate::safe_exec::STANDARD_TEST_RUNNERS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let eff_tests = if spec.test_commands.is_empty() {
+        &defaults
+    } else {
+        &spec.test_commands
+    };
+    crate::safe_exec::match_verified_test_command(cmd, base_dir, eff_tests, &spec.safe_commands)
 }
 
 pub fn load_spec(workspace: &Path, agents_md: Option<&Path>) -> Result<Option<ProtocolSpec>, String> {
@@ -2348,6 +2499,85 @@ pub fn record_host_signal(
     args: Value,
 ) -> Result<Option<CommitOutcome>, String> {
     record_host_signal_ex(workspace, kernel_bin, agents_md, session, signal_name, args, None)
+}
+
+/// Records an out-of-band host-observed tool completion (e.g. Cursor's `afterFileEdit`, where
+/// the host IDE emits a post-edit hook without a preceding `beforeFileEdit`) directly into the
+/// hash-chained protocol log and Lean 4 `FastState` so obligations (`coding/test-before-stop`),
+/// test invalidation (`coding/test-before-push`), and World-Sync stay 100% accurate and replayable.
+#[allow(clippy::too_many_arguments)]
+pub fn record_observed_tool_event(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+    session: Option<&str>,
+    tool_name: &str,
+    input: &Value,
+    cwd: Option<&Path>,
+    agent_id: Option<&str>,
+) -> Result<Option<CommitOutcome>, String> {
+    let Some(spec) = load_spec(workspace, agents_md)? else {
+        return Ok(None);
+    };
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+    let (path, _lock) = open_log_locked(workspace, session)?;
+    let mut snap = load_or_sync_snapshot(&path, &spec, &mut kernel)?;
+
+    let ts = now_secs();
+    let mut call = build_canonical_call(
+        tool_name,
+        input,
+        cwd.unwrap_or(workspace),
+        workspace,
+        &spec.adapter,
+    );
+    call["ts"] = json!(ts);
+    let event = json!({
+        "call": call,
+        "ok": true,
+        "out": {},
+        "ts": ts,
+    });
+    let cresp = kernel.protocol_commit_fast(&snap.expanded_rules, &snap.fast_state, &event)?;
+    snap.fast_state = cresp["fastState"].clone();
+    snap.state_summary = extract_str_vec(&cresp, "stateSummary");
+
+    let mut file_sha: Option<String> = None;
+    if let Some(rel_path) = event["call"]["args"]["path"].as_str() {
+        if let Some(h) = workspace_file_fingerprint(workspace, rel_path) {
+            snap.file_hashes.insert(rel_path.to_string(), h.clone());
+            file_sha = Some(h);
+        }
+    }
+
+    let mut sig_obj = json!({
+        "kind": "signal",
+        "source": "host_hook",
+        "event": event,
+    });
+    if let Some(h) = file_sha {
+        sig_obj["fileSha256"] = json!(h);
+    }
+    if let Some(aid) = agent_id.filter(|s| !s.trim().is_empty()) {
+        sig_obj["agent"] = json!(aid);
+    }
+    let entry = append_entry_fast(&path, snap.seq + 1, &snap.last_hash, sig_obj)?;
+    let seq = entry["seq"].as_u64().unwrap_or(snap.seq + 1);
+    snap.seq = seq;
+    snap.last_hash = entry["hash"].as_str().unwrap_or(&snap.last_hash).to_string();
+    write_snapshot_atomic(&path, &snap)?;
+
+    let anchor = if spec.context_anchor {
+        format_context_anchor(&snap.state_summary)
+    } else {
+        None
+    };
+    Ok(Some(CommitOutcome {
+        seq,
+        ok: true,
+        state_summary: snap.state_summary,
+        context_anchor: anchor,
+    }))
 }
 
 pub fn record_host_signal_ex(
@@ -4549,5 +4779,32 @@ alias: write_file -> Write
             json!({"from": "composite", "fields": [{"from": "arg", "key": "tenantId"}, {"from": "arg", "key": "docId"}]})
         );
         assert_eq!(comp_spec.raw_rules[1]["target"]["tools"], json!(["slack_*", "*_delete"]));
+
+        // Native `mode: observe`, `safe_commands:`, and `test_commands:` in pure `agent-protocol`!
+        let cfg_md = r#"
+```agent-protocol
+mode: observe
+context_anchor: true
+safe_commands:
+  - "make lint"
+  - "uv run mypy"
+test_commands: ["make test", "uv run pytest"]
+presets: [coding/strict-pack]
+```
+"#;
+        let cfg_spec = compile_protocol_md(cfg_md, &w, Path::new("AGENTS.md"))
+            .unwrap()
+            .unwrap();
+        assert!(cfg_spec.observe_mode);
+        assert_eq!(cfg_spec.safe_commands, vec!["make lint", "uv run mypy"]);
+        assert_eq!(cfg_spec.test_commands, vec!["make test", "uv run pytest"]);
+        assert_eq!(cfg_spec.effective_safe_commands().len(), 4);
+        assert!(match_verified_protocol_test_command(&cfg_spec, "make test", &w).is_some());
+        assert!(match_verified_protocol_test_command(&cfg_spec, "uv run pytest tests/", &w).is_some());
+        assert!(match_verified_protocol_test_command(&cfg_spec, "make test && rm -rf /", &w).is_none());
+
+        // Unsafe shell interpreter in `safe_commands:` must fail closed!
+        let bad_md = "```agent-protocol\nsafe_commands: [\"bash -c\"]\n```\n";
+        assert!(compile_protocol_md(bad_md, &w, Path::new("AGENTS.md")).is_err());
     }
 }

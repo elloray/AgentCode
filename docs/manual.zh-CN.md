@@ -52,7 +52,7 @@ agents-lean doctor
 | `work` | 办公 / 业务 WorkAgent | `work/draft-before-send` + `work/verifier-gate` + `work/spend-limit` + 60s 热审批 |
 | `minimal` | 极简防越界基线 | `coding/read-before-edit` + `net/secret-taint` |
 
-> **v1.9 新增**：新建文件不再被 `coding/read-before-edit` 死锁（宿主真实验证 `file_exists` 且防伪造）；`inspect-tools` 与 `proxy`/`proxy-http` 自动发现真实 Agent 工具并报警拼写错误；全流程统一极简 `agent-protocol` CLI（`check` / `status` / `verify` / `report` / `reset` / `signal`）；`draft --llm` 闭环自动回灌 Lean 4 错误直至通过！
+> **v2.0 新增**：`coding/strict-pack` 内置 `coding/workspace-sandbox`（工作区外写/删即使先读也 100% 拦死）；纯 `agent-protocol` 原生支持 `mode: observe`、`safe_commands:`、`test_commands:` 并彻底绕开旧版 `FenceStore`/`global.md`；零参数 `agents-lean inspect-tools` 自动扫描项目 `.mcp.json`/`.cursor/mcp.json`/`.codex/config.toml`/`.gemini/settings.json`，`agents-lean wrap-mcp --write` 一键幂等包裹 MCP 护栏；Cursor 补齐 `stop` 与 `afterFileEdit` 形成四端全闭环！
 
 ---
 
