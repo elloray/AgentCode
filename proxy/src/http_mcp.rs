@@ -532,6 +532,22 @@ fn forward_to_upstream(
     }
 }
 
+pub(crate) fn post_jsonrpc_http(
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<HttpResponse, String> {
+    if url.starts_with("http://") {
+        forward_plain_http("POST", url, headers, body)
+    } else if url.starts_with("https://") {
+        forward_via_curl("POST", url, headers, body)
+    } else {
+        Err(format!(
+            "unsupported upstream scheme in '{url}' (expected http:// or https://)"
+        ))
+    }
+}
+
 fn forward_plain_http(
     method: &str,
     url: &str,
@@ -787,7 +803,7 @@ fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub(crate) fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))

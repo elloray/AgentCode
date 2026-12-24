@@ -38,7 +38,7 @@ fn usage() -> &'static str {
     agents-lean syntax
 
   Runtime Enforcement:
-    agents-lean proxy         [--workspace <DIR>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--os-sandbox] [--observe] -- <MCP_CMD...>
+    agents-lean proxy         [--workspace <DIR>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--os-sandbox] [--observe] [--upstream-url <HTTP(S)_URL> [--header <K:V>]] [-- <MCP_CMD...>]
     agents-lean proxy-http    --listen <HOST:PORT> --upstream <HTTP(S)_URL> [--header <K:V>] [--workspace <DIR>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe]
     agents-lean exec          [--workspace <DIR>] [--session <ID>] [--agent <ID>] [--os-sandbox] [--observe] -- <CMD...>
     agents-lean protocol-serve [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
@@ -439,9 +439,9 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
                 i += 1;
                 listen_addr = Some(args.get(i).ok_or("missing value for --listen")?.clone());
             }
-            "--upstream" => {
+            "--upstream" | "--upstream-url" => {
                 i += 1;
-                upstream_url = Some(args.get(i).ok_or("missing value for --upstream")?.clone());
+                upstream_url = Some(args.get(i).ok_or("missing value for --upstream-url")?.clone());
             }
             "--header" => {
                 i += 1;
@@ -856,21 +856,25 @@ fn cmd_proxy(args: &[String]) -> Result<(), String> {
         .as_ref()
         .map(|s| s.source.display().to_string())
         .unwrap_or_else(|| "(no ```agent-protocol block)".to_string());
-    eprintln!("[agents.lean] Warm MCP proxy (mode={eff_mode}) | policy={src}");
-    mcp::run_mcp_proxy(
-        &flags.workspace,
-        &flags.upstream,
-        mcp::ProtocolMcpContext {
-            workspace: flags.workspace.clone(),
-            kernel_bin: kb,
-            agents_md: flags.agents_md.clone(),
-            session: flags.session.clone(),
-            observe: eff_observe,
-            agent_id: flags.agent_id.clone(),
-            wait_approval_secs: flags.wait_approval_secs,
-            os_sandbox: flags.os_sandbox,
-        },
-    )
+    let proto_ctx = mcp::ProtocolMcpContext {
+        workspace: flags.workspace.clone(),
+        kernel_bin: kb,
+        agents_md: flags.agents_md.clone(),
+        session: flags.session.clone(),
+        observe: eff_observe,
+        agent_id: flags.agent_id.clone(),
+        wait_approval_secs: flags.wait_approval_secs,
+        os_sandbox: flags.os_sandbox,
+    };
+    if let Some(url) = flags.upstream_url {
+        eprintln!(
+            "[agents.lean] Warm HTTP->stdio MCP proxy (mode={eff_mode}) -> {url} | policy={src}"
+        );
+        mcp::run_stdio_to_http_mcp_proxy(&url, &flags.headers, proto_ctx)
+    } else {
+        eprintln!("[agents.lean] Warm MCP proxy (mode={eff_mode}) | policy={src}");
+        mcp::run_mcp_proxy(&flags.workspace, &flags.upstream, proto_ctx)
+    }
 }
 
 fn cmd_proxy_http(args: &[String]) -> Result<(), String> {

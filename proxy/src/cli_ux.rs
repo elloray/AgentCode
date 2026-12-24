@@ -1146,12 +1146,9 @@ pub fn run_doctor(
     // 3. Discovered real agent tools + configured MCP servers + mismatch check
     let catalog = crate::tool_discovery::load_catalog(workspace);
     let configured_mcps = crate::tool_discovery::discover_workspace_mcp_configs(workspace);
-    let unwrapped_stdio = configured_mcps
+    let unwrapped_mcps = configured_mcps
         .iter()
-        .filter(|s| {
-            !s.already_wrapped
-                && matches!(s.transport, crate::tool_discovery::McpTransport::Stdio(_))
-        })
+        .filter(|s| !s.already_wrapped)
         .count();
     if catalog.tools.is_empty() {
         println!(
@@ -1171,56 +1168,40 @@ pub fn run_doctor(
             }
         }
     }
-    if unwrapped_stdio > 0 {
+    if unwrapped_mcps > 0 {
         println!(
-            "[WARN] 3b. Found {unwrapped_stdio} unwrapped stdio MCP server(s) in project config — run 'agents-lean wrap-mcp --write' to guard them automatically."
+            "[WARN] 3b. Found {unwrapped_mcps} unwrapped MCP server(s) in project config — run 'agents-lean wrap-mcp --write' to guard them automatically."
         );
     }
     let user_unwrapped = crate::tool_discovery::discover_user_mcp_configs(workspace)
         .into_iter()
-        .filter(|s| {
-            !s.already_wrapped
-                && matches!(s.transport, crate::tool_discovery::McpTransport::Stdio(_))
-        })
+        .filter(|s| !s.already_wrapped)
         .count();
     if user_unwrapped > 0 {
         println!(
-            "[INFO] 3c. Found {user_unwrapped} unwrapped user-level stdio MCP server(s) (~/.claude.json / ~/.cursor / ~/.codex / ~/.gemini) — optionally wrap via 'agents-lean wrap-mcp --write --user'."
+            "[INFO] 3c. Found {user_unwrapped} unwrapped user-level MCP server(s) (~/.claude.json / ~/.cursor / ~/.codex / ~/.gemini) — optionally wrap via 'agents-lean wrap-mcp --write --user'."
         );
     }
 
     // 4. Active IDE / CLI hooks
+    let has_hook = |path: &Path, subcmd: &str| -> bool {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        content.contains(&format!("agent-guard-proxy {subcmd}"))
+            || content.contains(&format!("agents-lean {subcmd}"))
+    };
     let mut integrated = Vec::new();
-    let claude_settings = workspace.join(".claude").join("settings.json");
-    if claude_settings.exists()
-        && std::fs::read_to_string(&claude_settings)
-            .unwrap_or_default()
-            .contains("agent-guard-proxy hook")
-    {
+    if has_hook(&workspace.join(".claude").join("settings.json"), "hook") {
         integrated.push("Claude Code (.claude/settings.json)");
     }
-    let cursor_hooks = workspace.join(".cursor").join("hooks.json");
-    if cursor_hooks.exists()
-        && std::fs::read_to_string(&cursor_hooks)
-            .unwrap_or_default()
-            .contains("agent-guard-proxy cursor-hook")
-    {
+    if has_hook(&workspace.join(".cursor").join("hooks.json"), "cursor-hook") {
         integrated.push("Cursor (.cursor/hooks.json)");
     }
-    let gemini_settings = workspace.join(".gemini").join("settings.json");
-    if gemini_settings.exists()
-        && std::fs::read_to_string(&gemini_settings)
-            .unwrap_or_default()
-            .contains("agent-guard-proxy gemini-hook")
-    {
+    if has_hook(&workspace.join(".gemini").join("settings.json"), "gemini-hook") {
         integrated.push("Gemini CLI (.gemini/settings.json)");
     }
-    let codex_hooks = workspace.join(".codex").join("hooks.json");
-    if codex_hooks.exists()
-        && std::fs::read_to_string(&codex_hooks)
-            .unwrap_or_default()
-            .contains("agent-guard-proxy codex-hook")
-    {
+    if has_hook(&workspace.join(".codex").join("hooks.json"), "codex-hook") {
         integrated.push("Codex CLI (.codex/hooks.json)");
     }
     if integrated.is_empty() {
@@ -1294,10 +1275,10 @@ pub fn run_one_command_setup(
         }
     }
 
-    // [2/4] Real MCP tool auto-discovery
+    // [2/4] Real MCP tool auto-discovery (always read-only scans user home unless AGENT_GUARD_NO_USER_MCP=1)
     println!("\n[2/4] Discovering real MCP tools");
     let (sources, _tools, errors) =
-        crate::tool_discovery::inspect_all_workspace_mcp_configs(workspace, include_user);
+        crate::tool_discovery::inspect_all_workspace_mcp_configs(workspace, true);
     if sources.is_empty() {
         println!("  [INFO] No reachable MCP servers discovered yet.");
     } else {
@@ -1309,7 +1290,7 @@ pub fn run_one_command_setup(
         println!("  [WARN] {e}");
     }
 
-    // [3/4] Wrap stdio MCP servers + wire detected IDE/CLI harnesses
+    // [3/4] Wrap MCP servers (user-global writes strictly gated on --user) + wire detected Agents
     println!("\n[3/4] Wrapping MCP servers & wiring detected Agents");
     let wrap_rep = crate::tool_discovery::wrap_workspace_mcp_configs(
         workspace,
@@ -1327,15 +1308,28 @@ pub fn run_one_command_setup(
     for s in &wrap_rep.skipped_http {
         println!("  [INFO] MCP {s}");
     }
+    if !include_user {
+        let user_unwrapped = crate::tool_discovery::discover_user_mcp_configs(workspace)
+            .into_iter()
+            .filter(|s| !s.already_wrapped)
+            .count();
+        if user_unwrapped > 0 {
+            println!(
+                "  [INFO] Found {user_unwrapped} unwrapped user-level MCP server(s); re-run with '--user' to wrap global configs."
+            );
+        }
+    }
 
     let user_home = crate::tool_discovery::user_home_dir();
     let detect_dir = |name: &str| -> bool {
         workspace.join(name).exists()
-            || (include_user
-                && user_home
-                    .as_ref()
-                    .map(|h| h.join(name).exists())
-                    .unwrap_or(false))
+            || user_home
+                .as_ref()
+                .map(|h| {
+                    h.join(name).exists()
+                        || (name == ".claude" && h.join(".claude.json").exists())
+                })
+                .unwrap_or(false)
     };
     let mut detected_any = false;
     if detect_dir(".claude") {
@@ -1415,7 +1409,7 @@ pub fn print_syntax_cheatsheet() {
    agents-lean init [--profile coding|browser|work|minimal]
                                              # Generates pure ```agent-protocol``` AGENTS.md
    agents-lean inspect-tools                 # Auto-scans project + user MCP configs (~/.claude.json, ~/.cursor, ~/.codex, ~/.gemini)
-   agents-lean wrap-mcp --write [--user]     # Idempotently wraps stdio MCP servers (add --user for global configs)
+   agents-lean wrap-mcp --write [--user]     # Idempotently wraps stdio & HTTP/SSE MCP servers (add --user for global configs)
    agents-lean draft "调用 deploy_k8s 前必须先调用 helm_diff，禁止调用 slack_*"
                                              # Offline NL -> ```agent-protocol``` + Lean 4 audit
    agents-lean draft --llm [--provider ollama|gemini|anthropic|openai] "<RULES>" --out AGENTS.md
@@ -1469,7 +1463,7 @@ pub fn print_syntax_cheatsheet() {
      deny: slack_post_*, slack_delete_*
 
 3) DAILY OPERATOR & AUDIT COMMANDS
-   agents-lean proxy [--os-sandbox] -- <MCP_CMD>          # Guard any stdio MCP server (auto-discovers tools!)
+   agents-lean proxy [--os-sandbox] (--upstream-url <URL> | -- <MCP_CMD>) # Guard stdio or remote HTTP/SSE MCP server
    agents-lean proxy-http --listen 127.0.0.1:8787 --upstream <URL>
    agents-lean exec [--os-sandbox] -- <SHELL_CMD>         # Guard any shell command
    agents-lean watch                                      # Live cockpit + 1-key hot approval
@@ -1689,5 +1683,52 @@ mod tests {
         let with_features_no_key = "[features]\nweb_search = true\n\n[mcp_servers.x]\ncommand = \"node\"\n";
         let t3 = merge_codex_config_toml(Some(with_features_no_key));
         assert!(t3.contains("[features]\nweb_search = true\ncodex_hooks = true\n\n[mcp_servers.x]"));
+    }
+
+    #[test]
+    fn test_one_command_setup_fresh_repo_detects_user_ide_without_modifying_user_home() {
+        let _guard = crate::tool_discovery::USER_MCP_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let kernel_bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("kernel/.lake/build/bin/agent-guard-kernel");
+        if !kernel_bin.exists() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("ag-setup-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("repo");
+        let fake_home = base.join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(fake_home.join(".codex")).unwrap();
+
+        let orig_claude = r#"{"mcpServers":{}}"#;
+        let orig_codex = "[model]\nname = \"o3\"\n";
+        std::fs::write(fake_home.join(".claude.json"), orig_claude).unwrap();
+        std::fs::write(fake_home.join(".codex/config.toml"), orig_codex).unwrap();
+
+        unsafe {
+            std::env::set_var("AGENT_GUARD_NO_USER_MCP", "0");
+            std::env::set_var("AGENT_GUARD_USER_HOME", &fake_home);
+        }
+
+        let res = run_one_command_setup(&ws, &kernel_bin, None, "coding", true, true, false);
+
+        unsafe {
+            std::env::remove_var("AGENT_GUARD_USER_HOME");
+            std::env::remove_var("AGENT_GUARD_NO_USER_MCP");
+        }
+
+        assert!(res.is_ok(), "setup failed: {res:?}");
+        assert!(ws.join("AGENTS.md").exists());
+        assert!(ws.join(".claude/settings.json").exists());
+        assert!(ws.join(".codex/hooks.json").exists());
+        // User-global files MUST remain untouched when include_user=false
+        assert_eq!(std::fs::read_to_string(fake_home.join(".claude.json")).unwrap(), orig_claude);
+        assert_eq!(std::fs::read_to_string(fake_home.join(".codex/config.toml")).unwrap(), orig_codex);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

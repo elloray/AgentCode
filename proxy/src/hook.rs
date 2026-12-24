@@ -610,7 +610,7 @@ fn emit_deny(
         .unwrap_or_default();
     let approval_line = needed_approval
         .map(|tag| {
-            format!("\nApprove once in operator terminal:\n  agent-guard-proxy approve {sess_flag}{tag}")
+            format!("\nApprove once in operator terminal:\n  agents-lean signal {sess_flag}approve tag={tag}")
         })
         .unwrap_or_default();
 
@@ -685,7 +685,7 @@ pub fn print_claude_setup(workspace: &Path, kernel_bin: &Path, portable: bool) -
             ],
             "PreToolUse": [
                 {
-                    "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|WebFetch|LS|Glob|Grep|mcp__.*",
+                    "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|WebFetch|WebSearch|LS|Glob|Grep|mcp__.*",
                     "hooks": [
                         {
                             "type": "command",
@@ -696,7 +696,7 @@ pub fn print_claude_setup(workspace: &Path, kernel_bin: &Path, portable: bool) -
             ],
             "PostToolUse": [
                 {
-                    "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|WebFetch|LS|Glob|Grep|mcp__.*",
+                    "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|WebFetch|WebSearch|LS|Glob|Grep|mcp__.*",
                     "hooks": [
                         {
                             "type": "command",
@@ -729,10 +729,10 @@ pub fn print_claude_setup(workspace: &Path, kernel_bin: &Path, portable: bool) -
     println!("  {exe_str} status --workspace {ws_str}\n");
     println!("  # Run verified test suite & unlock protected branch pushes on exit 0");
     println!("  {exe_str} run-test --workspace {ws_str} -- cargo test\n");
-    println!("  # Grant a single-use human approval token when requested by a blocked action");
-    println!("  {exe_str} approve --workspace {ws_str} <APPROVAL_TAG>\n");
+    println!("  # Grant a single-use human approval signal when requested by a blocked action");
+    println!("  {exe_str} signal --workspace {ws_str} approve\n");
     println!("  # Offline SHA-256 + Lean 4 replay audit verification");
-    println!("  {exe_str} verify-audit --workspace {ws_str}");
+    println!("  {exe_str} verify --workspace {ws_str}");
     Ok(())
 }
 
@@ -1182,7 +1182,7 @@ fn emit_cursor_deny(
         .map(|s| format!("--session {s} "))
         .unwrap_or_default();
     let approval_line = needed_approval
-        .map(|tag| format!("\nApprove once: agent-guard-proxy approve {sess_flag}{tag}"))
+        .map(|tag| format!("\nApprove once: agents-lean signal {sess_flag}approve tag={tag}"))
         .unwrap_or_default();
     let agent_msg = format!(
         "[BLOCKED by Agents.lean | theorem={theorem} | code={code}]\n\

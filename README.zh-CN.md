@@ -30,7 +30,7 @@
 **agents.lean v3.0.0** 彻底去掉历史包袱，只保留**一套纯 `agent-protocol` Lean 4 内核**（总计 **~5.0 MB**：2.3 MB Rust 代理 + 2.7 MB Lean 4 内核，0 后台常驻进程，0 MB 空闲内存）：
 
 - **任意领域一套 Lean 4 规则代数（6 种原语）**：用 [`Protocol.lean`](kernel/AgentGuard/Protocol.lean) 表达 Coding、浏览器、办公/业务或任意 MCP Agent 的规范——`requireSince`（前置依赖 + 单/多字段复合绑定 + TTL + 单次消耗）、`forbidAfter`（污点隔离）、`workflow`（状态机）、`limit`（次数 / 去重 / 连续防循环 / `sum_of` 累计预算）、`deny` 与 `obligate`（Stop-Gate 结束前收尾门禁）。
-- **一条命令接好你的日常环境（`agents-lean setup --write`）**：自动生成 `AGENTS.md`（检测锁文件/迁移目录与 `cargo check`/`clippy`/`tsc`/`ruff`/`go vet`/`lake build` 等日常检查命令）、自动扫描项目与用户级 MCP 真实工具、幂等包裹未受保护的 stdio MCP Server、自动挂载检测到的 Claude Code / Codex CLI / Cursor / Gemini CLI 钩子，并完成 Lean 4 静态审计与工具名拼写检查。
+- **一条命令接好你的日常环境（`agents-lean setup --write`）**：自动生成 `AGENTS.md`（检测锁文件/迁移目录与 `cargo check`/`clippy`/`tsc`/`ruff`/`go vet`/`lake build` 等日常检查命令）、只读扫描项目与用户级 MCP 真实工具、幂等包裹未受保护的 **stdio 与远程 HTTP/SSE** MCP Server（零常驻 `proxy --upstream-url` 桥接，请求头安全走 `env`）、自动挂载检测到的 Claude Code / Codex CLI / Cursor / Gemini CLI 项目级钩子，并完成 Lean 4 静态审计与工具名拼写检查。
 - **真实浏览器 & 四端防绕过 + 抗压缩**：直接适配真实 `chrome-devtools-mcp`（含 `structuredContent.pages` 前后台页签、`pageId` 越权拦截、`take_snapshot`/`take_screenshot`/`upload_file`/`handle_dialog` 与分页 `pageIdx` 隔离）及 Playwright MCP；Claude / Codex / Cursor / Gemini 四端全量支持 `SessionStart` + `PreCompact` / `PreCompress` + `Pre` + `Post` + `Stop` 门禁与 `context_anchor` 工作记忆锚点；Safe-Exec 拦截 `grep -r` 绕过，并支持 macOS Seatbelt / Linux Landlock OS 级沙箱。
 - **可回溯、可验真**：每条决策写入 SHA-256 哈希链日志（可选 `agents-lean keygen` 启用 HMAC-SHA256 防伪签名），随时用 `agents-lean verify` 全量 Lean 4 重放并导出 HTML/Markdown 合规证书或锚定 Git Commit Trailer。
 

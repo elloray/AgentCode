@@ -526,22 +526,59 @@ fn is_guard_proxy_binary(cmd: &str) -> bool {
         || base.starts_with("agents-lean-")
 }
 
-/// Detects whether `(command, args)` is already wrapped by `agents-lean proxy ... -- <inner>`,
-/// returning `(already_wrapped, unwrapped_real_cmd)`.
-fn unwrap_stdio_command(command: &str, args: &[String]) -> (bool, Vec<String>) {
+fn unwrap_proxy_command(
+    command: &str,
+    args: &[String],
+    env_obj: Option<&serde_json::Map<String, Value>>,
+) -> (bool, Option<McpTransport>) {
     if is_guard_proxy_binary(command) && args.first().map(String::as_str) == Some("proxy") {
-        if let Some(pos) = args.iter().position(|a| a == "--") {
+        let double_dash = args.iter().position(|a| a == "--");
+        let flag_slice = match double_dash {
+            Some(pos) => &args[1..pos],
+            None => &args[1..],
+        };
+        let mut upstream_url: Option<String> = None;
+        let mut cli_headers: Vec<(String, String)> = Vec::new();
+        let mut i = 0;
+        while i < flag_slice.len() {
+            match flag_slice[i].as_str() {
+                "--upstream-url" | "--upstream" => {
+                    if let Some(u) = flag_slice.get(i + 1) {
+                        upstream_url = Some(u.clone());
+                        i += 1;
+                    }
+                }
+                "--header" => {
+                    if let Some(raw) = flag_slice.get(i + 1) {
+                        if let Some((k, v)) = raw.split_once(':') {
+                            cli_headers.push((k.trim().to_string(), v.trim().to_string()));
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if let Some(url) = upstream_url {
+            let env_json = env_obj
+                .and_then(|m| m.get("AGENT_GUARD_UPSTREAM_HEADERS_JSON"))
+                .and_then(|v| v.as_str());
+            let headers = crate::mcp::merge_upstream_headers(env_json, &cli_headers);
+            return (true, Some(McpTransport::Http { url, headers }));
+        }
+        if let Some(pos) = double_dash {
             let inner: Vec<String> = args[pos + 1..].to_vec();
             if !inner.is_empty() {
-                return (true, inner);
+                return (true, Some(McpTransport::Stdio(inner)));
             }
         }
-        return (true, Vec::new());
+        return (true, None);
     }
     let mut full = Vec::with_capacity(1 + args.len());
     full.push(command.to_string());
     full.extend(args.iter().cloned());
-    (false, full)
+    (false, Some(McpTransport::Stdio(full)))
 }
 
 fn scan_json_mcp_map(
@@ -567,12 +604,13 @@ fn scan_json_mcp_map(
                         .collect()
                 })
                 .unwrap_or_default();
-            let (wrapped, real_cmd) = unwrap_stdio_command(cmd, &args);
-            if !real_cmd.is_empty() {
+            let env_obj = obj.get("env").and_then(|v| v.as_object());
+            let (wrapped, real_transport) = unwrap_proxy_command(cmd, &args, env_obj);
+            if let Some(transport) = real_transport {
                 out.push(ConfiguredMcpServer {
                     config_file: path.to_path_buf(),
                     server_name: name.clone(),
-                    transport: McpTransport::Stdio(real_cmd),
+                    transport,
                     already_wrapped: wrapped,
                     is_user_scope,
                 });
@@ -745,12 +783,12 @@ fn scan_codex_toml_mcp_servers(path: &Path, is_user_scope: bool) -> Vec<Configur
     let mut out = Vec::new();
     for (name, (cmd_opt, args, url_opt)) in sections {
         if let Some(cmd) = cmd_opt {
-            let (wrapped, real_cmd) = unwrap_stdio_command(&cmd, &args);
-            if !real_cmd.is_empty() {
+            let (wrapped, real_transport) = unwrap_proxy_command(&cmd, &args, None);
+            if let Some(transport) = real_transport {
                 out.push(ConfiguredMcpServer {
                     config_file: path.to_path_buf(),
                     server_name: name,
-                    transport: McpTransport::Stdio(real_cmd),
+                    transport,
                     already_wrapped: wrapped,
                     is_user_scope,
                 });
@@ -935,6 +973,88 @@ fn build_wrapped_proxy_args(
     Ok((proxy_cmd, proxy_args))
 }
 
+fn build_wrapped_http_proxy_args(
+    workspace: &Path,
+    kernel_bin: &Path,
+    portable: bool,
+    force_dot_workspace: bool,
+    upstream_url: &str,
+) -> Result<(String, Vec<String>), String> {
+    let ws_str = if portable || force_dot_workspace {
+        ".".to_string()
+    } else {
+        workspace.display().to_string()
+    };
+    if portable {
+        Ok((
+            "agents-lean".to_string(),
+            vec![
+                "proxy".to_string(),
+                "--workspace".to_string(),
+                ws_str,
+                "--upstream-url".to_string(),
+                upstream_url.to_string(),
+            ],
+        ))
+    } else {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("failed resolving current executable: {e}"))?;
+        Ok((
+            exe.display().to_string(),
+            vec![
+                "proxy".to_string(),
+                "--workspace".to_string(),
+                ws_str,
+                "--kernel".to_string(),
+                kernel_bin.display().to_string(),
+                "--upstream-url".to_string(),
+                upstream_url.to_string(),
+            ],
+        ))
+    }
+}
+
+fn codex_http_has_native_auth(raw: &str, server_name: &str) -> bool {
+    let mut in_target = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            let hdr = t[1..t.len() - 1].trim();
+            if let Some(rest) = hdr.strip_prefix("mcp_servers.") {
+                if let Some((sec, sub)) = rest.split_once('.') {
+                    let sname = sec.trim_matches('"').trim_matches('\'');
+                    if sname == server_name
+                        && matches!(sub.trim(), "http_headers" | "env_http_headers")
+                    {
+                        return true;
+                    }
+                    in_target = false;
+                } else {
+                    let sname = rest.trim_matches('"').trim_matches('\'');
+                    in_target = sname == server_name;
+                }
+            } else {
+                in_target = false;
+            }
+            continue;
+        }
+        if in_target {
+            if let Some((k, _)) = t.split_once('=') {
+                if matches!(
+                    k.trim(),
+                    "bearer_token_env_var" | "http_headers" | "env_http_headers"
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn wrap_json_mcp_file(
     path: &Path,
     label_prefix: &str,
@@ -976,7 +1096,8 @@ fn wrap_json_mcp_file(
                         .collect()
                 })
                 .unwrap_or_default();
-            let (already, _) = unwrap_stdio_command(&cmd, &args);
+            let env_obj = obj.get("env").and_then(|v| v.as_object());
+            let (already, _) = unwrap_proxy_command(&cmd, &args, env_obj);
             let label = format!("{label_prefix}::{name}");
             if already {
                 report.already_wrapped.push(label);
@@ -994,8 +1115,63 @@ fn wrap_json_mcp_file(
             obj.insert("args".to_string(), json!(new_args));
             report.wrapped.push(label);
             changed = true;
-        } else if obj.get("url").or_else(|| obj.get("httpUrl")).is_some() {
-            report.skipped_http.push(format!("{label_prefix}::{name} (HTTP MCP; use 'agents-lean proxy-http')"));
+        } else if let Some(url) = obj
+            .get("url")
+            .or_else(|| obj.get("httpUrl"))
+            .or_else(|| obj.get("serverUrl"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .map(str::to_string)
+        {
+            let label = format!("{label_prefix}::{name}");
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                continue;
+            }
+            if obj.contains_key("oauth") || obj.contains_key("auth") {
+                report.skipped_http.push(format!(
+                    "{label} (uses OAuth/auth config; wrap manually with 'agents-lean proxy-http')"
+                ));
+                continue;
+            }
+            // Move HTTP headers into env JSON so credentials never appear in `ps` argv
+            if let Some(hdr_val) = obj.remove("headers") {
+                if let Some(hobj) = hdr_val.as_object() {
+                    let mut str_hdrs = serde_json::Map::new();
+                    for (k, v) in hobj {
+                        if let Some(sv) = v.as_str() {
+                            str_hdrs.insert(k.clone(), json!(sv));
+                        }
+                    }
+                    if !str_hdrs.is_empty() {
+                        let serialized = serde_json::to_string(&Value::Object(str_hdrs))
+                            .map_err(|e| e.to_string())?;
+                        let env_entry = obj.entry("env".to_string()).or_insert_with(|| json!({}));
+                        if let Some(env_map) = env_entry.as_object_mut() {
+                            env_map.insert(
+                                "AGENT_GUARD_UPSTREAM_HEADERS_JSON".to_string(),
+                                json!(serialized),
+                            );
+                        }
+                    }
+                }
+            }
+            obj.remove("url");
+            obj.remove("httpUrl");
+            obj.remove("serverUrl");
+            if obj.contains_key("type") {
+                obj.insert("type".to_string(), json!("stdio"));
+            }
+            let (new_cmd, new_args) = build_wrapped_http_proxy_args(
+                workspace,
+                kernel_bin,
+                portable,
+                force_dot_workspace,
+                &url,
+            )?;
+            obj.insert("command".to_string(), json!(new_cmd));
+            obj.insert("args".to_string(), json!(new_args));
+            report.wrapped.push(format!("{label} (HTTP->stdio bridge)"));
+            changed = true;
         }
     }
 
@@ -1026,11 +1202,13 @@ fn wrap_codex_toml_file(
     let mut to_wrap: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
     for srv in discovered {
         let label = format!("{label_prefix}::{}", srv.server_name);
+        if srv.already_wrapped {
+            report.already_wrapped.push(label);
+            continue;
+        }
         match srv.transport {
             McpTransport::Stdio(real_cmd) => {
-                if srv.already_wrapped {
-                    report.already_wrapped.push(label);
-                } else if !real_cmd.is_empty() {
+                if !real_cmd.is_empty() {
                     let (new_cmd, new_args) = build_wrapped_proxy_args(
                         workspace,
                         kernel_bin,
@@ -1043,8 +1221,22 @@ fn wrap_codex_toml_file(
                     report.wrapped.push(label);
                 }
             }
-            McpTransport::Http { .. } => {
-                report.skipped_http.push(format!("{label} (HTTP MCP; use 'agents-lean proxy-http')"));
+            McpTransport::Http { url, .. } => {
+                if codex_http_has_native_auth(&raw, &srv.server_name) {
+                    report.skipped_http.push(format!(
+                        "{label} (uses Codex native auth; wrap manually with 'agents-lean proxy --upstream-url ...' or 'proxy-http')"
+                    ));
+                } else {
+                    let (new_cmd, new_args) = build_wrapped_http_proxy_args(
+                        workspace,
+                        kernel_bin,
+                        portable,
+                        force_dot_workspace,
+                        &url,
+                    )?;
+                    to_wrap.insert(srv.server_name, (new_cmd, new_args));
+                    report.wrapped.push(format!("{label} (HTTP->stdio bridge)"));
+                }
             }
         }
     }
@@ -1208,6 +1400,14 @@ fn rewrite_codex_toml_mcp_servers(
                             wrote_args_in_section = true;
                             continue;
                         }
+                        if key == "url" {
+                            let cmd_json = serde_json::to_string(new_cmd).unwrap_or_else(|_| "\"agents-lean\"".into());
+                            let args_json = serde_json::to_string(new_args).unwrap_or_else(|_| "[]".into());
+                            out.push(format!("command = {cmd_json}"));
+                            out.push(format!("args = {args_json}"));
+                            wrote_args_in_section = true;
+                            continue;
+                        }
                     }
                 }
             }
@@ -1221,6 +1421,9 @@ fn rewrite_codex_toml_mcp_servers(
     }
     joined
 }
+
+#[cfg(test)]
+pub(crate) static USER_MCP_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -1267,7 +1470,13 @@ mod tests {
                         "args": ["-y", "chrome-devtools-mcp@latest"]
                     },
                     "remote_saas": {
-                        "url": "https://mcp.example.com/mcp"
+                        "type": "http",
+                        "url": "https://mcp.example.com/mcp",
+                        "headers": { "Authorization": "Bearer secret-123" }
+                    },
+                    "oauth_saas": {
+                        "url": "https://oauth.example.com/mcp",
+                        "oauth": { "clientId": "abc" }
                     }
                 }
             }))
@@ -1277,21 +1486,40 @@ mod tests {
 
         std::fs::write(
             dir.join(".codex/config.toml"),
-            "[features]\ncodex_hooks = true\n\n[mcp_servers.playwright]\ncommand = \"npx\"\nargs = [\"-y\", \"@playwright/mcp@latest\"]\n",
+            "[features]\ncodex_hooks = true\n\n[mcp_servers.playwright]\ncommand = \"npx\"\nargs = [\"-y\", \"@playwright/mcp@latest\"]\n\n[mcp_servers.remote_open]\nurl = \"https://docs.example.com/mcp\"\n\n[mcp_servers.remote_auth]\nurl = \"https://auth.example.com/mcp\"\nbearer_token_env_var = \"MY_TOKEN\"\n",
         )
         .unwrap();
 
         let found = discover_workspace_mcp_configs(&dir);
-        assert_eq!(found.len(), 3);
+        assert_eq!(found.len(), 6);
         assert!(found.iter().any(|s| s.server_name == "chrome" && !s.already_wrapped));
         assert!(found.iter().any(|s| s.server_name == "playwright" && !s.already_wrapped));
 
         // Wrap idempotently (portable mode)
         let rep1 = wrap_workspace_mcp_configs(&dir, Path::new("/k"), true, true, false).unwrap();
-        assert_eq!(rep1.wrapped.len(), 2);
-        assert_eq!(rep1.skipped_http.len(), 1);
+        assert_eq!(rep1.wrapped.len(), 4); // chrome + remote_saas + playwright + remote_open
+        assert_eq!(rep1.skipped_http.len(), 2); // oauth_saas + remote_auth
 
-        // Re-discovering wrapped configs unwraps to the REAL inner commands!
+        // Verify HTTP JSON secret header moved into env (never in args!) and type -> stdio
+        let mcp_after: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(".mcp.json")).unwrap()).unwrap();
+        let rs = &mcp_after["mcpServers"]["remote_saas"];
+        assert_eq!(rs["type"], "stdio");
+        assert!(rs.get("url").is_none());
+        assert!(rs.get("headers").is_none());
+        let rs_args = serde_json::to_string(&rs["args"]).unwrap();
+        assert!(!rs_args.contains("secret-123"));
+        assert!(rs["env"]["AGENT_GUARD_UPSTREAM_HEADERS_JSON"]
+            .as_str()
+            .unwrap()
+            .contains("secret-123"));
+
+        // Verify Codex TOML wrapped remote_open but left remote_auth untouched
+        let codex_after = std::fs::read_to_string(dir.join(".codex/config.toml")).unwrap();
+        assert!(codex_after.contains("\"--upstream-url\",\"https://docs.example.com/mcp\""));
+        assert!(codex_after.contains("bearer_token_env_var = \"MY_TOKEN\""));
+
+        // Re-discovering wrapped configs unwraps to the REAL inner commands & HTTP URL + headers!
         let found2 = discover_workspace_mcp_configs(&dir);
         let chrome = found2.iter().find(|s| s.server_name == "chrome").unwrap();
         assert!(chrome.already_wrapped);
@@ -1299,23 +1527,42 @@ mod tests {
             chrome.transport,
             McpTransport::Stdio(vec!["npx".into(), "-y".into(), "chrome-devtools-mcp@latest".into()])
         );
+        let rs_found = found2.iter().find(|s| s.server_name == "remote_saas").unwrap();
+        assert!(rs_found.already_wrapped);
+        assert_eq!(
+            rs_found.transport,
+            McpTransport::Http {
+                url: "https://mcp.example.com/mcp".into(),
+                headers: vec![("Authorization".into(), "Bearer secret-123".into())],
+            }
+        );
         let pw = found2.iter().find(|s| s.server_name == "playwright").unwrap();
         assert!(pw.already_wrapped);
         assert_eq!(
             pw.transport,
             McpTransport::Stdio(vec!["npx".into(), "-y".into(), "@playwright/mcp@latest".into()])
         );
+        let ro = found2.iter().find(|s| s.server_name == "remote_open").unwrap();
+        assert!(ro.already_wrapped);
+        assert_eq!(
+            ro.transport,
+            McpTransport::Http {
+                url: "https://docs.example.com/mcp".into(),
+                headers: Vec::new(),
+            }
+        );
 
         // Second wrap call is a 100% no-op (never double-wraps!)
         let rep2 = wrap_workspace_mcp_configs(&dir, Path::new("/k"), true, true, false).unwrap();
         assert!(rep2.wrapped.is_empty());
-        assert_eq!(rep2.already_wrapped.len(), 2);
+        assert_eq!(rep2.already_wrapped.len(), 4);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn discovers_and_wraps_user_scope_mcp_with_dot_workspace() {
+        let _guard = USER_MCP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!("ag-user-mcp-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = base.join("repo");

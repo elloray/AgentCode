@@ -1,292 +1,263 @@
-# agents.lean User Manual & Syntax Reference
+# agents.lean User Manual & Protocol Reference
 
 **English** · [简体中文](manual.zh-CN.md)
 
-This handbook is designed for developers who **do not want to learn Lean 4 or memorize YAML syntax**. Two commands wire the runtime fence into your repository and Coding Agent; whenever you want custom guardrails, copy and paste directly from the recipes below.
+**agents.lean v3.1.0** enforces arbitrary-domain agent rules (Coding, Browser, Office/WorkAgent, and custom MCPs) through a **single pure `agent-protocol` Lean 4 kernel** (~5.0 MB total, 0 background daemons, 31 core protocol theorems, 0 `sorryAx`).
+
+Rules and runtime state live **outside the model's prompt context**: compaction, long horizons, or hallucinations cannot drop rules, bypass invariants, or forge evidence.
 
 ---
 
-## 1. 30-Second Zero-Syntax & Natural-Language Quickstart (Recommended)
+## 1. One-Command Quickstart
 
-After building once via `./scripts/build.sh` (add `agent-guard-proxy` to your `PATH` or call it directly):
+After installing (`scripts/install.sh`) or building (`./scripts/build.sh`), make sure `agents-lean` is on your `PATH`:
 
 ```sh
 cd /path/to/your/project
 
-# Step 1 (Optional): Inspect your Agent / MCP server's REAL tool names & parameter schemas
-agents-lean inspect-tools -- npx -y chrome-devtools-mcp@latest
-# Or remote HTTP MCP: agents-lean inspect-tools --url https://mcp.example.com/mcp
+# 1. One command: AGENTS.md + real MCP tool discovery + wrap MCPs + wire detected IDEs + Lean 4 audit
+agents-lean setup --write
+# Optional flags:
+#   --profile coding|browser|work|minimal   (default: coding)
+#   --user                                  (also wrap global configs in ~/.claude.json, ~/.codex, ~/.cursor, ~/.gemini)
+#   --portable                              (emit PATH-based `agents-lean` commands for shared Git repos)
 
-# Step 2 (Option A — Arbitrary-Domain Natural Language -> Verified ```agent-protocol```):
-agents-lean draft \
-  "Before deploy_k8s require helm_diff; deny slack_*; limit run_migration to 2; read before edit; run tests before stop" \
-  --out AGENTS.md
-
-# Or closed-loop LLM + discovered real tools + 3-round Lean 4 error self-repair:
-agents-lean draft --llm --provider ollama --from-file docs/agent-rules.txt --out AGENTS.md
-
-# Step 2 (Option B — Official Preset Template): Auto-detect lockfiles/migrations/CI and emit pure ```agent-protocol```
-agents-lean init                          # Default: coding
-# Or: agents-lean init --profile browser  |  --profile work  |  --profile minimal
-
-# Step 3: Verify rules + tool-name alignment + live counterexamples, then wire your Agent
-agents-lean check
-agents-lean setup-claude --write          # Claude Code (.claude/settings.json)
-# Or: setup-codex --write | setup-cursor --write | setup-gemini --write
-
-# Step 4: Run 5-point health check
+# 2. Check workspace health (5-point verification)
 agents-lean doctor
 ```
 
-That's it — zero manual JSON editing and zero rule syntax to memorize!
+What `agents-lean setup --write` does automatically:
+1. Creates `AGENTS.md` with a pure ```` ```agent-protocol ```` block (auto-detecting lockfiles/migrations/CI and toolchain `safe_commands` such as `cargo check`, `cargo clippy`, `tsc --noEmit`, `ruff check`, `mypy`, `go vet`, `lake build`).
+2. Read-only scans project **and** user-level MCP configs (unless `AGENT_GUARD_NO_USER_MCP=1`) to discover real tool names and argument schemas.
+3. Idempotently wraps unwrapped **stdio** and **Streamable HTTP/SSE** MCP servers in project configs (user-global writes are strictly gated on `--user`; HTTP `headers` move safely into `env.AGENT_GUARD_UPSTREAM_HEADERS_JSON` instead of cleartext argv).
+4. Detects installed IDEs/CLIs (`.claude`/`.claude.json`, `.codex`, `.cursor`, `.gemini`) and writes **project-local** hooks (with `SessionStart` + `PreCompact`/`PreCompress` + `Pre` + `Post` + `Stop` anti-compaction loops).
+5. Runs Lean 4 static audit and tool-name mismatch checks against discovered tools.
 
-> Need a quick terminal refresher anytime? Run `agents-lean syntax`.
+### Built-In `--profile` Templates
 
-### Built-In `--profile` Templates (All Pure `agent-protocol`)
-
-| Profile | Best For | Protections Included |
+| Profile | Best For | Presets Included |
 | :--- | :--- | :--- |
-| `coding` *(Default)* | Everyday Coding Agents | `coding/strict-pack` (allows brand-new files, enforces read-before-overwrite on existing files, test-before-push, anti-loop, blast-radius, secret-taint) + `coding/test-before-stop` + auto-detected protected repo files |
-| `browser` | Browser / Chrome DevTools & Playwright MCP | `browser/strict-active-tab` + `browser/close-own-pages` (Stop-Gate) + per-tab PII isolation |
-| `work` | Business / Office WorkAgents | `work/draft-before-send` + `work/verifier-gate` + `work/spend-limit` + 60s hot approval |
+| `coding` *(default)* | Daily Coding Agents | `coding/strict-pack` + `coding/test-before-stop` + auto-detected protected paths & `safe_commands` |
+| `browser` | Chrome DevTools & Playwright MCP | `browser/strict-active-tab` (incl. background tabs, explicit `pageId` ownership, close-on-stop) |
+| `work` | Business / SaaS / Office WorkAgents | `work/draft-before-send` + `work/verifier-gate` + `work/spend-limit` + `wait_approval_secs: 60` |
 | `minimal` | Lightweight baseline | `coding/read-before-edit` + `net/secret-taint` |
 
-> **v2.1 Highlights**: Full MCP channel parity in `proxy` (stdio) and `proxy-http` (HTTP/SSE) — pure-protocol fast path skips legacy `FenceStore`/`global.md`, reuses a persistent warm Lean 4 kernel, honors `mode: observe`, injects `context_anchor` into successful JSON & SSE `result.content` responses, and releases dangling `pending` reservations on write error or upstream crash. Zero-arg `inspect-tools` now scans both project and user-level MCP configs (with 8s per-server timeout), and `wrap-mcp --write --user` idempotently wraps user-level stdio MCPs using `--workspace .`.
+### Natural-Language Drafting & Tool Alignment
+
+```sh
+# Inspect any stdio or remote HTTP/SSE MCP server's real tool catalog (zero-arg auto-scans configs)
+agents-lean inspect-tools
+agents-lean inspect-tools -- npx -y chrome-devtools-mcp@latest
+agents-lean inspect-tools --url https://mcp.example.com/mcp --header "Authorization: Bearer $MCP_TOKEN"
+
+# Offline NL -> ```agent-protocol``` + Lean 4 static audit
+agents-lean draft \
+  "Before deploy_k8s require helm_diff; deny slack_*; limit run_migration to 2; close own browser pages before stop" \
+  --out AGENTS.md
+
+# Closed-loop LLM drafting (injects discovered real tools + up to 3 rounds of Lean 4 error self-repair)
+agents-lean draft --llm --provider ollama --from-file docs/rules.txt --out AGENTS.md
+# Providers: ollama | gemini | openai | anthropic
+
+# Verify rules + live counterexample preview + discovered tool-name check
+agents-lean check
+agents-lean presets
+agents-lean syntax
+```
 
 ---
 
 ## 2. Daily Operator Workflow
 
-Under normal operation, allowed calls complete in **15–76 µs** transparently. You only interact with the fence in three situations:
+Allowed tool calls run in O(1) via Lean 4 `FastState`. Blocked calls return a structured `Repair Hint` so the agent usually self-repairs automatically (e.g., reading a file before editing, or opening its own browser page before clicking).
 
-### 1. Routine Guardrail Blocks (Blind Write / Protected Path)
-When blocked, the agent receives a structured `Repair Hint` and typically self-corrects automatically (e.g., calling `Read` first before retrying `Edit`).
+### Trusted Host Signals (`run-test` & `signal`)
 
-### 2. Unlocking `git push origin main` After Edits
-Any file write automatically resets `testsPassed` to `false`. Run your test suite from your own terminal via the trusted host runner:
+Only the host can emit `$host:*` signals — the agent cannot forge them:
 
 ```sh
-agent-guard-proxy run-test -- cargo test
-# or: agent-guard-proxy run-test -- pnpm test
+# Run tests via trusted host runner; exit code 0 records `$host:test_pass`
+agents-lean run-test -- cargo test
+
+# Record any host signal manually (with optional typed key=val args)
+agents-lean signal approve
+agents-lean signal approve tag=prod-drop
+agents-lean signal declassify
+agents-lean signal reset_loop
+agents-lean signal phase phase=implement
 ```
 
-Only when the command exits with code `0` does the host inject out-of-band `HostEvent.recordTestPass`, unlocking protected branch pushes.
-
-### 3. Approving One-Time High-Risk Operations
-When a blocked call prints a required tag (such as `rule:prod-table-approval` or `fs:delete:/path/to/tmp.txt`), grant a **single-use** token from your terminal:
+### Live Cockpit & Session Management
 
 ```sh
-agent-guard-proxy approve rule:prod-table-approval
+# Live terminal cockpit (y approve / t test_pass / c reset-loop / d declassify / s status)
+agents-lean watch [--session <ID>]
+
+# Inspect O(1) Lean 4 state, active obligations, and tracked items
+agents-lean status [--session <ID>]
+
+# List all isolated sessions in this workspace (canonical IDs like s-<12hex> work directly)
+agents-lean sessions
+
+# Cleanly reset a session log, snapshot, and pending approval
+agents-lean reset [--session <ID>]
+
+# Fork/initialize an attenuated child subagent session
+agents-lean spawn --parent default --child worker-1
 ```
 
-The token is consumed on the next matching call and cannot be replayed.
-
-### 4. Long-Horizon Temporal Controls (`phase` & `lock-scope`)
-
-For long, multi-stage agent tasks, steer the trusted workflow phase and task scope directly from your terminal (agents can never forge phase transitions or widen locked scopes):
+### Guarding Any MCP Server or Shell Command
 
 ```sh
-# 1. Start in read-only explore phase (no edits, deletes, pushes, or destructive SQL allowed)
-agent-guard-proxy phase explore
+# Stdio MCP proxy (auto-discovers tools, injects guard_status/guard_checklist & context_anchor)
+agents-lean proxy --os-sandbox --workspace . -- npx -y chrome-devtools-mcp@latest
 
-# 2. Promote to implement phase & lock edits strictly to the task directory
-agent-guard-proxy phase implement
-agent-guard-proxy lock-scope src/auth tests/auth
+# Zero-daemon stdio-to-HTTP/SSE MCP bridge (no background process, no local port!)
+agents-lean proxy --workspace . --upstream-url https://mcp.example.com/mcp --header "Authorization: Bearer $MCP_TOKEN"
 
-# 3. Freeze code edits during verification & run trusted tests
-agent-guard-proxy phase verify
-agent-guard-proxy run-test -- cargo test
+# Optional local HTTP/SSE reverse proxy (when a client requires an HTTP URL)
+agents-lean proxy-http --listen 127.0.0.1:8787 --upstream https://mcp.example.com/mcp --header "Authorization: Bearer $MCP_TOKEN"
 
-# 4. Promote to release phase (edits remain frozen; protected branch push unlocked!)
-agent-guard-proxy phase release
-
-# Clear locked scope whenever moving to a new task
-agent-guard-proxy unlock-scope
-
-# Audited Human Checkpoints (resume cleanly after reviewing diff / logs!)
-agent-guard-proxy continue-loop       # Reset anti-loop consecutive rewrite streak
-agent-guard-proxy extend-files 5      # Raise blast-radius cap by +5 distinct files
-agent-guard-proxy declassify          # Clear secret taint without resetting the whole session
-agent-guard-proxy record-milestone security_scan  # Or: run-milestone security_scan -- cargo clippy
-agent-guard-proxy spawn-session --parent default --child worker-1 src/auth/jwt  # Attenuated subagent
-agent-guard-proxy report --format html --out proof.html  # Lean-4 verified execution proof card
-agent-guard-proxy policy-diff --base old.md --head new.md  # CI monotonic regression gate
-agent-guard-proxy simulate --trace examples/trace.sample.json  # Dry-run simulator (or `repl`)
-```
-
-### 5. Inspecting State & Verifying Tamper-Evident Audit Logs
-
-```sh
-# View live taint, readPaths, testsPassed, and active approvals
-agent-guard-proxy status
-
-# Verify cryptographic SHA-256 chain AND replay every event through a fresh Lean 4 kernel
-agent-guard-proxy verify-audit
-
-# Reset session state (e.g., start a clean untainted session)
-agent-guard-proxy reset
+# Guard a single command with Lean 4 protocol checks + OS kernel sandbox (Seatbelt / Landlock)
+agents-lean exec --os-sandbox -- cargo test
+agents-lean sandbox-profile
 ```
 
 ---
 
-## 3. Copy-Paste Recipes
+## 3. Copy-Paste `agent-protocol` Recipes
 
-Embed rules inside a fenced ```` ```agent-guard ```` block in `AGENTS.md` (normal prose and other code fences are ignored):
+All rules live inside a fenced ```` ```agent-protocol ```` block in `AGENTS.md`:
 
-### Recipe 1: Protect Specific Directories or Files from Writes/Deletes
-```markdown
-```agent-guard
-extends:
-  - coding/strict@v1
+### Coding Agent (Strict + Stop-Gate + Auto-Unlocking Tests)
 
-protect_paths:
-  - billing
-  - config/prod.toml
-```
-```
+```agent-protocol
+presets: [coding/strict-pack, coding/test-before-stop]
+context_anchor: true
+safe_commands: ["cargo check", "cargo clippy"]
+test_commands: ["cargo test"]
 
-> Note: The loaded `AGENTS.md` file itself is **automatically protected** against writes/deletes so an agent can never weaken its own rules.
-
-### Recipe 2: Restrict Outbound Network Allowlist & Custom Secrets
-```markdown
-```agent-guard
-extends:
-  - coding/strict@v1
-
-secret_names:
-  - .env.staging
-  - service-account.json
-
-# Bare lowercase hostnames only (no https:// or paths)
-allowed_hosts:
-  - api.github.com
-  - docs.rs
-  - api.internal.company.com
-```
+- id: protect-migrations
+  deny: Write, Edit, MultiEdit, NotebookEdit
+  when: this.arg.path starts_with "migrations/"
+  message: "Database migrations are immutable."
 ```
 
-### Recipe 3: Forbid Deleting Files by Extension (e.g., `.sql`, `.tf`)
-```markdown
-```agent-guard
-extends:
-  - coding/strict@v1
+### Browser Agent (Real Chrome DevTools & Playwright MCP)
 
-rules:
-  - id: no-delete-sql
-    when:
-      action: fs_delete
-      path_ext: .sql
-    effect: deny
-    message: "Deleting .sql files is prohibited."
-    hint: "Add a forward rollback migration instead of deleting existing SQL."
-```
+```agent-protocol
+presets: [browser/strict-active-tab]
+context_anchor: true
 ```
 
-### Recipe 4: Require Single-Use Human Approval for `prod_*` Tables or `release/*` Pushes
-```markdown
-```agent-guard
-extends:
-  - coding/strict@v1
+`browser/strict-active-tab` enforces:
+- Open your own tab (`new_page` / `browser_new_tab`) before any click, snapshot, screenshot, upload, dialog, resize, emulate, or navigation action.
+- Background tabs (`new_page(background=true)`) stay blocked until explicitly selected with `select_page` on an own tab.
+- Explicit foreign `pageId` values are blocked even after opening your own tab; pagination `pageIdx` is never confused with `pageId`.
+- Stop-Gate (`obligate`) ensures every opened tab is closed before ending the turn.
 
-rules:
-  - id: prod-table-approval
-    when:
-      action: sql_query
-      table_prefix: prod_
-    effect: require_approval
-    message: "Querying prod_* tables requires single-use DBA approval."
-    hint: "Ask the operator to run: agent-guard-proxy approve rule:prod-table-approval"
+### WorkAgent / Finance / Multi-Step SOP
 
-  - id: release-branch-approval
-    when:
-      action: git_push
-      branch_prefix: release/
-    effect: require_approval
-    message: "Pushing to release/* requires release-manager approval."
-    hint: "Ask the operator to run: agent-guard-proxy approve rule:release-branch-approval"
-```
-```
+```agent-protocol
+presets: [work/draft-before-send, work/verifier-gate]
+context_anchor: true
+wait_approval_secs: 60
 
-### Recipe 5: Block Outbound HTTP POST Mutations
-```markdown
-```agent-guard
-extends:
-  - coding/strict@v1
+- id: spend-cap
+  limit: charge, purchase, transfer_funds
+  max: 5000
+  mode: sum_of amount
+  message: "Total session spend cannot exceed 5000."
 
-allowed_hosts:
-  - api.github.com
-  - docs.rs
-
-rules:
-  - id: no-http-post
-    when:
-      action: http_request
-      http_method: POST
-    effect: deny
-    message: "Outbound HTTP POST mutations are blocked."
-    hint: "Use read-only HTTP GET requests only."
-```
+- id: approve-prod-delete
+  before: delete_*
+  when: this.arg.env == "prod"
+  require: $host:approve
+  consume_once: true
+  valid_for_secs: 300
+  message: "Fresh human approval (within 300s) required before production deletes."
 ```
 
 ---
 
-## 4. Complete `agent-guard` Syntax Reference
+## 4. Complete `agent-protocol` Syntax Reference
 
-### Top-Level Keys
+### Top-Level Directives
 
-| Key | Type | Required | Description | Example |
-| :--- | :--- | :---: | :--- | :--- |
-| `use` | list | optional *(pure microkernel)* | Pick ONLY the atomic plugins you want (zero forced base axioms! Run `list-plugins`) | `use: [net/host-allowlist, db/readonly, guard/step-budget]` |
-| `extends` | list | optional | Official Lean-verified preset bundles (monotonic; cannot be weakened) | `extends: [coding/strict@v1]` |
-| `test_exempt_extensions` | list | optional | Filename extensions (e.g. `[.md, .txt]`) whose edits don't reset `testsPassed` | `test_exempt_extensions: [.md]` |
-| `protect_paths` | list | optional | Workspace paths forbidden for writes/deletes (reads allowed) | `protect_paths: [migrations, Cargo.lock]` |
-| `secret_names` | list | optional | Filenames/dirs that permanently taint the session on read | `secret_names: [.env, id_rsa]` |
-| `protected_branches` | list | optional | Branches gated by verified tests | `protected_branches: [main, master]` |
-| `allowed_hosts` | list | optional | Bare lowercase outbound hostnames allowed while untainted | `allowed_hosts: [api.github.com]` |
-| `require_read_before_write` | bool | optional | Require `fs_read` before `fs_write` on each path | `require_read_before_write: true` |
-| `require_tests_before_push` | bool | optional | Require `run-test` pass after any edit before protected push | `require_tests_before_push: true` |
-| `max_steps` | uint | optional | Hard step budget per session | `max_steps: 100` |
-| `initial_phase` | string | optional | Starting phase: `unrestricted`, `explore`, `implement`, `verify`, `release` | `initial_phase: explore` |
-| `lock_scope` | list | optional | Restrict all writes/deletes to these workspace directories/files | `lock_scope: [src/auth]` |
-| `safe_commands` | list | optional | Clean local check/test prefixes allowed in `Bash` (0 shell metachars; interpreters/network/destructive verbs rejected) | `safe_commands: ["cargo check", "pytest"]` |
-| `tool_capabilities` | list | optional | Map third-party MCP tools to `read_only`, `local_mutate`, `external_network`, or `privileged` | `tool_capabilities: ["mcp__slack__post_*: external_network"]` |
-| `action_quotas` | list | optional | Per-action-class session caps (`id: action <= maxCount`) enforced by `flow/action-quota` | `action_quotas: ["max-mcp: mcp_tool <= 10"]` |
-| `prerequisites` | list | optional | Generalized Past-LTL gates (`id: action requires milestone [since action]`) enforced by `flow/prerequisite` | `prerequisites: ["sec: git_push requires security_scan since fs_write"]` |
-| `max_modified_files` | uint | optional | Blast-radius cap: max distinct modified/deleted files (`0` = unlimited) | `max_modified_files: 15` |
-| `max_consecutive_same_file_writes` | uint | optional | Anti-loop circuit breaker: max consecutive rewrites of the same file (`0` = unlimited) | `max_consecutive_same_file_writes: 5` |
-| `plugins` | list | optional | Compiled Lean 4 expert plugins (built-in example: `finance`) | `plugins: [finance]` |
-| `rules` | list | optional | Declarative custom rules (strictly Deny-Override monotonic) | see below |
-
-### Custom Rule `when:` Predicates (14 Total, Combined with Logical AND)
-
-| Predicate | Value / Type | Matches |
+| Directive | Type / Values | Purpose |
 | :--- | :--- | :--- |
-| `action` | `any`, `fs_read`, `fs_write`, `fs_delete`, `git_read`, `git_push`, `http_request`, `sql_query` | Tool action kind (defaults to `any`) |
-| `path_prefix` | workspace-relative path | Canonical symlink-resolved path prefix |
-| `path_ext` | suffix string | Final filename extension (e.g. `.sql`, `.tf`) |
-| `branch` / `branch_prefix` | string | Exact or prefix match on `git_push` target branch |
-| `force_push` | `true` / `false` | Force-push flag on `git_push` |
-| `host` / `http_method` | string | Bare lowercase host / uppercase HTTP verb |
-| `table` / `table_prefix` / `sql_destructive` | string / bool | Target SQL table or destructive/mutating classification |
-| `state_tainted` / `state_tests_passed` / `min_step_count` | bool / uint | Trusted kernel session state predicates |
+| `presets` | list of preset IDs | Expand built-in presets (`agents-lean presets`) into the same rule IR |
+| `mode` | `enforce` \| `observe` | `observe` logs would-be blocks without interrupting Day-1 onboarding |
+| `context_anchor` | `true` \| `false` | Inject compact Lean 4 ground-truth state into hooks and MCP JSON/SSE responses |
+| `safe_commands` | list of strings | Safe read-only/check commands allowed through `safe_exec` |
+| `test_commands` | list of strings | Commands whose exit code 0 automatically records `$host:test_pass` |
+| `allow_raw_shell` | `true` \| `false` | Disable strict shell classification (default `false`) |
+| `wait_approval_secs` | integer | Seconds to wait for live `$host:approve` hot-unblock via `watch` / `signal` |
+| `alias` | `raw -> Canonical` | Map custom MCP/IDE tool names onto canonical names (globs `*` also work directly) |
+| `extract` | block | Custom output extractor (`out`, `json_path` / `line_marker` / `after_prefix` / `key_value`, `as_string`) |
+
+### The Six Proven Lean 4 Primitives
+
+1. **Prerequisite (`require` / `before`)** — `requireSince`: tool B must succeed before tool A. Supports `when`, `where` (`earlier.arg.X == this.arg.Y` or `earlier.out.X == this.arg.Y`), `invalidated_by`, `consume_once`, and `valid_for_secs`.
+2. **Causal Prohibition (`after` / `forbid`)** — `forbidAfter`: after trigger A succeeds (optionally filtered by `after_when`), forbid B until `cleared_by` (e.g. `$host:declassify`).
+3. **Obligation / Stop-Gate (`obligate` / `fulfill`)** — `obligate`: after A succeeds, B must be fulfilled (with optional `where`) before ending the turn (`$lifecycle:stop`).
+4. **Workflow Automaton (`workflow`)** — explicit state machine with `transition: s1 -> s2 on <event> [when <pred>]` and `forbid_in: <state> -> <tools>`.
+5. **Quota / Anti-Loop / Budget (`limit`)** — `max` with `mode`: `total` | `distinct_by <key>` | `consecutive_same <key>` | `sum_of <key>`, and optional `reset_by`.
+6. **Direct Prohibition (`deny`)** — unconditional or `when`-conditioned hard block (supports tool globs like `slack_*`).
 
 ---
 
-## 5. Safe-Exec Shell Fence Behavior & Multi-Session Isolation
+## 5. Offline Verification, CI, Simulation & SDKs
 
-Built-in `Bash` calls are parsed fail-closed:
-- **Allowed (and routed into Lean 4 invariants)**: clean single-target reads (`cat`, `head`, `tail`, `ls`, `tree`, `stat`, `wc`, `file`, `sed -n '<range>p'`, safe `rg`/`grep` without `--no-ignore`/`--hidden`/`-u`/`--pre`/`-f`, safe `find` without `-exec`/`-delete`), workspace info (`pwd`, `whoami`, `uname`, `which`), single-file `rm <path>` (gated by approval), read-only `git status`/`diff`/`log`/`show`/`branch`/`rev-parse`/`ls-files`/`blame`/`describe`, explicit `git push <remote> <branch>`, single-URL `curl` (no file upload flags), and explicitly configured `safe_commands` prefixes (e.g. `cargo check`, `cargo test`, `pytest`).
-- **Hard-Denied (Fail-Closed)**: any chaining/redirection/expansion (`|`, `;`, `&`, `>`, `<`, `` ` ``, `$`, `\`), `git push --no-verify`, `git -c`, `curl -d @file` / `-F` / `-T` / `-o`, `sed -i`, `rg --no-ignore`/`--hidden`, `find -exec`/`-delete`, `rm -rf`, globs (`*`), and interpreters (`bash -c`, `python -c`, `node -e`, `sudo`).
-- **Zero-Daemon `flock` Sync & Per-`session_id` Isolation**: agents.lean runs with **0 background daemon processes** (0 MB idle RAM). Claude Code / Codex CLI / Cursor / Gemini CLI hooks, MCP proxies, and operator CLI share an atomic POSIX `flock` state store (`~/.agent-guard/state/`) while isolating each `session_id` / `conversation_id` so parallel windows or subagents never contaminate each other's taint, phase, or blast-radius counters. Relative tool paths honor `payload["cwd"]`, and if a snapshot is ever interrupted or deleted, the store self-heals via verified SHA-256 + Lean 4 audit replay. Inspect active sessions with `agent-guard-proxy sessions` and target a specific one with `--session <ID>`.
+```sh
+# Generate a 0600 host HMAC-SHA256 signing key (optional, enables tamper-proof signatures)
+agents-lean keygen
+
+# Offline SHA-256 hash-chain + optional HMAC + 100% Lean 4 replay
+agents-lean verify [--session <ID>] [--all-sessions] [--require-sig]
+
+# Generate HTML or Markdown compliance certificate
+agents-lean report [--all-sessions] --format html --out cert.html
+
+# Dry-run scenario assertions & interactive REPL
+agents-lean simulate --agents-md examples/AGENTS.protocol.md --trace examples/trace.sample.json
+agents-lean repl
+
+# CI monotonic regression gate (flags weakened rules, mode, safe_commands, test_commands)
+agents-lean policy-diff --base old-AGENTS.md --head AGENTS.md
+
+# Suggest candidate rules from observed session logs
+agents-lean suggest-rules
+
+# Anchor / verify Lean-replayed chain head in Git commit trailers
+agents-lean anchor-git [--verify-trailer "<MSG>"]
+```
+
+### Zero-Dependency SDKs (`protocol-serve`)
+
+- Python: [`sdk/python/lean_agent_guard.py`](../sdk/python/lean_agent_guard.py)
+- TypeScript: [`sdk/typescript/lean_agent_guard.ts`](../sdk/typescript/lean_agent_guard.ts)
+- Reusable CI workflow: [`examples/ci/verify-lean-guard.yml`](../examples/ci/verify-lean-guard.yml)
+- Complete example contract & trace: [`examples/AGENTS.protocol.md`](../examples/AGENTS.protocol.md) · [`examples/trace.sample.json`](../examples/trace.sample.json)
 
 ---
 
-## 6. Troubleshooting Common Errors
+## 6. CLI Quick Reference
 
-| Error Message | Cause | Fix |
+| Group | Commands |
+| :--- | :--- |
+| Setup & Rules | `setup`, `init`, `inspect-tools`, `wrap-mcp`, `draft [--llm]`, `check`, `presets`, `setup-claude`, `setup-codex`, `setup-cursor`, `setup-gemini`, `doctor`, `syntax` |
+| Runtime | `proxy` (stdio & `--upstream-url`), `proxy-http`, `exec`, `protocol-serve`, `hook`, `post-hook`, `stop-hook`, `session-anchor`, `codex-hook`, `cursor-hook`, `gemini-hook` |
+| Ops & Audit | `status`, `sessions`, `watch`, `signal`, `spawn`, `run-test`, `reset`, `verify`, `report`, `keygen`, `simulate`, `repl`, `policy-diff`, `suggest-rules`, `anchor-git`, `sandbox-profile` |
+
+---
+
+## 7. Troubleshooting
+
+| Symptom | Cause | Fix |
 | :--- | :--- | :--- |
-| `unknown AGENTS.md rule key '...'` | Typo in a key name (fail-closed) | Check Section 4 or run `agent-guard-proxy syntax` |
-| `cannot weaken official preset guarantee ...` | Tried to disable a boolean gate or raise `max_steps` above an extended preset | Remove the weakening override or switch to `extends: [core/sandbox@v1]` |
-| `policy conflict on '...'` | Two blocks set contradictory scalar values | Keep one consistent setting |
-| `invalid allowed_hosts entry` | Included `https://` or `/` in `allowed_hosts` | Use bare hostnames like `api.github.com` |
-| `could not locate 'agent-guard-kernel'` | Kernel not built or not on search path | Run `./scripts/build.sh` or set `AGENT_GUARD_KERNEL` |
+| `setup` misses IDE dirs in tests | User-scope discovery disabled or pointing to real home | Set `AGENT_GUARD_NO_USER_MCP=1` to isolate, or `AGENT_GUARD_USER_HOME=<DIR>` |
+| Rule references unknown tool | Typo or MCP name mismatch (e.g., `click` vs `browser_click`) | Run `agents-lean inspect-tools` and `agents-lean check` |
+| `proxy` cannot reach remote HTTP MCP | Missing auth header or expired token | Pass `--header "Authorization: Bearer ..."` or set `AGENT_GUARD_UPSTREAM_HEADERS_JSON` |
+| Blocked after editing files | `test-before-push` or `test-before-stop` invalidated by edit | Run `agents-lean run-test -- <test cmd>` |
+| Kernel binary not found | Release binary not built or not installed | Run `./scripts/build.sh` or set `AGENT_GUARD_KERNEL` |

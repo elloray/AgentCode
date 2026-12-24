@@ -1,7 +1,7 @@
 # Reusable CI Template: Verify Agents.lean Proofs & Commit Compliance Trailers
 #
 # Copy into your repository's `.github/workflows/lean-agent-guard.yml` to enforce two gates on every PR:
-# 1. Zero `sorryAx` Lean 4 formal proof & policy static audit (`check-protocol` / `verify-proofs.sh`).
+# 1. Zero `sorryAx` Lean 4 formal proof & policy static audit (`agents-lean check` / `verify-proofs.sh`).
 # 2. Cryptographic verification that commit/PR `Agents-Lean-Chain-Head` trailers match an
 #    attached Lean-4 replayed protocol trace artifact (fail-closed on tampering).
 
@@ -29,21 +29,20 @@ jobs:
 
       - name: Static Lean 4 protocol audit & live counterexample preview
         run: |
-          agent-guard-proxy check-protocol --workspace .
-          agent-guard-proxy preview-protocol --workspace .
+          agents-lean check --workspace .
 
       - name: Monotonic policy-diff check (prevent rule weakening in PRs)
         if: github.event_name == 'pull_request'
         run: |
           if git show "origin/${{ github.base_ref }}:AGENTS.md" > /tmp/base-AGENTS.md 2>/dev/null; then
-            agent-guard-proxy policy-diff --workspace . --base /tmp/base-AGENTS.md --head AGENTS.md
+            agents-lean policy-diff --workspace . --base /tmp/base-AGENTS.md --head AGENTS.md
           fi
 
       - name: Verify commit Agents.lean trailer (when protocol log artifact is committed/provided)
         run: |
           if [[ -f ".agent-guard/session.jsonl" ]]; then
             MSG="$(git log -1 --format=%B)"
-            agent-guard-proxy anchor-git --workspace . --audit-log ".agent-guard/session.jsonl" --verify-trailer "$MSG"
+            agents-lean anchor-git --workspace . --log ".agent-guard/session.jsonl" --verify-trailer "$MSG"
           else
             echo "No .agent-guard/session.jsonl artifact attached; skipping trailer replay."
           fi

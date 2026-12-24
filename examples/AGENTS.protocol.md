@@ -6,7 +6,7 @@ equivalent to full-history semantics by `theorem checkFast_eq_allowed`, 0 `sorry
 
 Rules live outside the model's prompt context — context compaction or hallucination can
 never drop them, failed calls never count as evidence (`witness_ok`), and every decision
-is replayable offline with `agent-guard-proxy verify-protocol` / `protocol-report`.
+is replayable offline with `agents-lean verify` / `agents-lean report`.
 
 ```agent-protocol
 # Optional built-in presets (compiled into the exact same Universal Rule IR)
@@ -76,9 +76,10 @@ alias: write_file -> Write
 
 Useful commands:
 ```sh
-agent-guard-proxy check-protocol                  # Static Lean 4 audit (deadlocks, dup IDs, unreachable states)
-agent-guard-proxy protocol-status                 # Live O(1) state summary & context anchor
-agent-guard-proxy verify-protocol                 # Offline SHA-256 + Lean 4 replay
-agent-guard-proxy protocol-report --format html --out cert.html
-agent-guard-proxy protocol-serve                  # Warm NDJSON sidecar for custom Python/TS/Go WorkAgents
+agents-lean check                                 # Static Lean 4 audit (deadlocks, dup IDs, unreachable states)
+agents-lean status                                # Live O(1) state summary & context anchor
+agents-lean simulate --agents-md examples/AGENTS.protocol.md --trace examples/trace.sample.json
+agents-lean verify                                # Offline SHA-256 + Lean 4 replay
+agents-lean report --format html --out cert.html
+agents-lean protocol-serve                        # Warm NDJSON sidecar for custom Python/TS/Go WorkAgents
 ```

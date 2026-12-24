@@ -643,7 +643,7 @@ fn build_mcp_deny_response(
          Reason: {message}\n\
          Repair Hint: {repair_hint}{}",
         needed_approval
-            .map(|t| format!("\nApprove once via: agent-guard-proxy approve {t}"))
+            .map(|t| format!("\nApprove once via: agents-lean signal approve tag={t}"))
             .unwrap_or_default()
     );
 
@@ -671,4 +671,458 @@ fn write_json_line(out: &Arc<Mutex<std::io::Stdout>>, v: &Value) -> Result<(), S
         .write_all(s.as_bytes())
         .map_err(|e| format!("stdout write error: {e}"))?;
     guard.flush().map_err(|e| format!("stdout flush error: {e}"))
+}
+
+/// Merges optional `AGENT_GUARD_UPSTREAM_HEADERS_JSON` env object headers with CLI `--header K:V`
+/// overrides (case-insensitive key match; CLI wins).
+pub(crate) fn merge_upstream_headers(
+    env_json: Option<&str>,
+    cli_headers: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let upsert = |list: &mut Vec<(String, String)>, k: String, v: String| {
+        if let Some(existing) = list.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(&k)) {
+            existing.0 = k;
+            existing.1 = v;
+        } else {
+            list.push((k, v));
+        }
+    };
+    if let Some(raw) = env_json.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
+            for (k, v) in map {
+                if let Some(sv) = v.as_str() {
+                    upsert(&mut out, k, sv.to_string());
+                }
+            }
+        }
+    }
+    for (k, v) in cli_headers {
+        upsert(&mut out, k.clone(), v.clone());
+    }
+    out
+}
+
+/// Zero-daemon stdio-to-Streamable-HTTP/SSE MCP bridge (`agents-lean proxy --upstream-url <URL>`).
+///
+/// Speaks standard JSON-RPC 2.0 over stdin/stdout to any MCP client (Claude Code, Codex CLI,
+/// Cursor, Gemini CLI) while forwarding allowed requests via HTTP/HTTPS POST to a remote MCP
+/// server — reusing the persistent `WarmProtocolKernel`, passive `tools/list` discovery, virtual
+/// guard tools, `context_anchor` injection, and crash-safe `pending` release with ZERO daemon or
+/// listening port.
+pub fn run_stdio_to_http_mcp_proxy(
+    upstream_url: &str,
+    extra_headers: &[(String, String)],
+    proto_ctx: ProtocolMcpContext,
+) -> Result<(), String> {
+    if !upstream_url.starts_with("http://") && !upstream_url.starts_with("https://") {
+        return Err(format!(
+            "invalid --upstream-url '{upstream_url}': must start with http:// or https://"
+        ));
+    }
+
+    let env_hdrs = std::env::var("AGENT_GUARD_UPSTREAM_HEADERS_JSON").ok();
+    let base_headers = merge_upstream_headers(env_hdrs.as_deref(), extra_headers);
+    let warm_kernel = WarmProtocolKernel::new(proto_ctx.kernel_bin.clone());
+    let client_stdout = Arc::new(Mutex::new(std::io::stdout()));
+    let mut mcp_session_id: Option<String> = None;
+
+    let build_headers = |sid: Option<&str>| -> Vec<(String, String)> {
+        let mut h = base_headers.clone();
+        if !h.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+            h.push(("Content-Type".into(), "application/json".into()));
+        }
+        if !h.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
+            h.push(("Accept".into(), "application/json, text/event-stream".into()));
+        }
+        if let Some(s) = sid {
+            if !h.iter().any(|(k, _)| k.eq_ignore_ascii_case("mcp-session-id")) {
+                h.push(("Mcp-Session-Id".into(), s.to_string()));
+            }
+        }
+        h
+    };
+
+    let parse_rpc_resp = |resp: &crate::http_mcp::HttpResponse, want_id: &Value| -> Option<Value> {
+        let is_sse = crate::http_mcp::header_value(&resp.headers, "content-type")
+            .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+            .unwrap_or(false);
+        if is_sse {
+            crate::http_mcp::extract_sse_jsonrpc_message(&resp.body, Some(want_id))
+        } else {
+            serde_json::from_slice::<Value>(&resp.body)
+                .ok()
+                .or_else(|| crate::http_mcp::extract_sse_jsonrpc_message(&resp.body, Some(want_id)))
+        }
+    };
+
+    let capture_sid = |resp: &crate::http_mcp::HttpResponse, slot: &mut Option<String>| {
+        if let Some(sid) = crate::http_mcp::header_value(&resp.headers, "mcp-session-id") {
+            let trimmed = sid.trim();
+            if !trimmed.is_empty() {
+                *slot = Some(trimmed.to_string());
+            }
+        }
+    };
+
+    let stdin = std::io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut line = String::new();
+    let mut call_counter: u64 = 0;
+
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("failed reading MCP client stdin: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let msg: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                });
+                write_json_line(&client_stdout, &err_resp)?;
+                continue;
+            }
+        };
+
+        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let has_id = msg.get("id").is_some() && !msg.get("id").unwrap().is_null();
+        let id = msg.get("id").cloned().unwrap_or(Value::Null);
+
+        if method == "tools/list" {
+            let hdrs = build_headers(mcp_session_id.as_deref());
+            match crate::http_mcp::post_jsonrpc_http(upstream_url, &hdrs, trimmed.as_bytes()) {
+                Ok(resp) => {
+                    capture_sid(&resp, &mut mcp_session_id);
+                    if let Some(mut rpc_msg) = parse_rpc_resp(&resp, &id) {
+                        if let Some(tools) = rpc_msg
+                            .get_mut("result")
+                            .and_then(|r| r.get_mut("tools"))
+                            .and_then(|t| t.as_array_mut())
+                        {
+                            let warns = crate::tool_discovery::record_and_check_mcp_tools(
+                                &proto_ctx.workspace,
+                                &proto_ctx.kernel_bin,
+                                proto_ctx.agents_md.as_deref(),
+                                &format!("mcp:{upstream_url}"),
+                                tools,
+                            );
+                            for w in warns {
+                                eprintln!("[agents.lean WARNING] {w}");
+                            }
+                            for vdef in virtual_guard_tool_defs() {
+                                let vname = vdef["name"].as_str().unwrap_or("");
+                                if !tools.iter().any(|t| t["name"].as_str() == Some(vname)) {
+                                    tools.push(vdef);
+                                }
+                            }
+                        }
+                        write_json_line(&client_stdout, &rpc_msg)?;
+                    } else if has_id {
+                        write_json_line(
+                            &client_stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": format!("unparseable upstream tools/list response (HTTP {})", resp.status_code)
+                                }
+                            }),
+                        )?;
+                    }
+                }
+                Err(e) => {
+                    if has_id {
+                        write_json_line(
+                            &client_stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": format!("upstream HTTP error: {e}") }
+                            }),
+                        )?;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if method != "tools/call" {
+            let hdrs = build_headers(mcp_session_id.as_deref());
+            match crate::http_mcp::post_jsonrpc_http(upstream_url, &hdrs, trimmed.as_bytes()) {
+                Ok(resp) => {
+                    capture_sid(&resp, &mut mcp_session_id);
+                    if !has_id && (resp.status_code == 202 || resp.status_code == 204 || resp.body.is_empty()) {
+                        continue;
+                    }
+                    if let Some(rpc_msg) = parse_rpc_resp(&resp, &id) {
+                        write_json_line(&client_stdout, &rpc_msg)?;
+                    } else if has_id {
+                        write_json_line(
+                            &client_stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": format!("unparseable upstream MCP response (HTTP {})", resp.status_code)
+                                }
+                            }),
+                        )?;
+                    }
+                }
+                Err(e) => {
+                    if has_id {
+                        write_json_line(
+                            &client_stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": format!("upstream HTTP error: {e}") }
+                            }),
+                        )?;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Handle `tools/call`
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let tool_name = params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("<missing>");
+        let arguments = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        if matches!(tool_name, "guard_status" | "guard_checklist") {
+            let vresp = handle_virtual_guard_tool(&id, tool_name, &proto_ctx);
+            write_json_line(&client_stdout, &vresp)?;
+            continue;
+        }
+
+        call_counter += 1;
+        let tool_use_id = format!("http-stdio-mcp-{call_counter}");
+
+        let mut protocol_active = false;
+        let mut loaded_spec: Option<protocol::ProtocolSpec> = None;
+        match protocol::load_spec(&proto_ctx.workspace, proto_ctx.agents_md.as_deref()) {
+            Ok(Some(spec)) => {
+                let eff_observe = proto_ctx.observe || spec.observe_mode;
+                match warm_kernel.with_kernel(|k| {
+                    protocol::pre_check_with_kernel_ex(
+                        k,
+                        &proto_ctx.workspace,
+                        &spec,
+                        proto_ctx.session.as_deref(),
+                        tool_name,
+                        &arguments,
+                        protocol::CallContext {
+                            tool_use_id: Some(&tool_use_id),
+                            cwd: None,
+                            agent_id: proto_ctx.agent_id.as_deref(),
+                            wait_approval_secs: proto_ctx.wait_approval_secs,
+                            now_ts: None,
+                        },
+                    )
+                }) {
+                    Ok(dec) => {
+                        protocol_active = true;
+                        if !dec.allow {
+                            let ids: Vec<&str> = dec.violations.iter().map(|(i, _)| i.as_str()).collect();
+                            let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+                            let reason = format!(
+                                "Protocol rule(s) [{}] not satisfied for '{tool_name}' (log #{}).",
+                                ids.join(", "),
+                                dec.seq
+                            );
+                            if eff_observe {
+                                eprintln!(
+                                    "[agents.lean OBSERVE MODE - WOULD BLOCK | tool={tool_name} | theorem=checkFast_eq_allowed] {reason}"
+                                );
+                            } else {
+                                let deny_resp = build_mcp_deny_response(
+                                    &id,
+                                    tool_name,
+                                    "protocolRuleViolated",
+                                    "checkFast_eq_allowed",
+                                    &reason,
+                                    None,
+                                    &hints.join("\n"),
+                                );
+                                write_json_line(&client_stdout, &deny_resp)?;
+                                continue;
+                            }
+                        }
+                        loaded_spec = Some(spec);
+                    }
+                    Err(e) if !eff_observe => {
+                        let deny_resp = build_mcp_deny_response(
+                            &id,
+                            tool_name,
+                            "protocolError",
+                            "fail_closed_runtime",
+                            &format!("Protocol check failed (fail-closed): {e}"),
+                            None,
+                            "Verify ```agent-protocol syntax via 'agents-lean check'.",
+                        );
+                        write_json_line(&client_stdout, &deny_resp)?;
+                        continue;
+                    }
+                    Err(e) => eprintln!("[agents.lean OBSERVE MODE] protocol error: {e}"),
+                }
+            }
+            Ok(None) => {}
+            Err(e) if !proto_ctx.observe => {
+                let deny_resp = build_mcp_deny_response(
+                    &id,
+                    tool_name,
+                    "protocolError",
+                    "fail_closed_runtime",
+                    &format!("Protocol check failed (fail-closed): {e}"),
+                    None,
+                    "Verify ```agent-protocol syntax via 'agents-lean check'.",
+                );
+                write_json_line(&client_stdout, &deny_resp)?;
+                continue;
+            }
+            Err(e) => eprintln!("[agents.lean OBSERVE MODE] protocol error: {e}"),
+        }
+
+        let hdrs = build_headers(mcp_session_id.as_deref());
+        let resp = match crate::http_mcp::post_jsonrpc_http(upstream_url, &hdrs, trimmed.as_bytes()) {
+            Ok(r) => r,
+            Err(e) => {
+                if protocol_active {
+                    if let Some(spec) = loaded_spec.as_ref() {
+                        let _ = warm_kernel.with_kernel(|k| {
+                            protocol::release_pending_with_kernel(
+                                k,
+                                &proto_ctx.workspace,
+                                spec,
+                                proto_ctx.session.as_deref(),
+                                &tool_use_id,
+                                proto_ctx.agent_id.as_deref(),
+                            )
+                        });
+                    }
+                }
+                if has_id {
+                    write_json_line(
+                        &client_stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": format!("upstream HTTP error: {e}") }
+                        }),
+                    )?;
+                }
+                continue;
+            }
+        };
+        capture_sid(&resp, &mut mcp_session_id);
+
+        let mut rpc_msg_opt = parse_rpc_resp(&resp, &id);
+        if protocol_active {
+            let commit_payload = if resp.status_code >= 200 && resp.status_code < 300 {
+                if let Some(m) = rpc_msg_opt.as_ref() {
+                    let (ok, resp_val) = extract_mcp_jsonrpc_response(m);
+                    if ok {
+                        resp_val
+                    } else {
+                        Some(json!({"isError": true, "raw": resp_val}))
+                    }
+                } else {
+                    Some(json!({"isError": true, "reason": "unparseable upstream MCP response"}))
+                }
+            } else {
+                Some(json!({"isError": true, "httpStatus": resp.status_code}))
+            };
+
+            if let Some(spec) = loaded_spec.as_ref() {
+                match warm_kernel.with_kernel(|k| {
+                    protocol::post_commit_with_kernel_ex(
+                        k,
+                        &proto_ctx.workspace,
+                        spec,
+                        proto_ctx.session.as_deref(),
+                        tool_name,
+                        &arguments,
+                        commit_payload.as_ref(),
+                        protocol::CallContext {
+                            tool_use_id: Some(&tool_use_id),
+                            cwd: None,
+                            agent_id: proto_ctx.agent_id.as_deref(),
+                            wait_approval_secs: None,
+                            now_ts: None,
+                        },
+                    )
+                }) {
+                    Ok(Some(outcome)) => {
+                        if let (Some(anchor), Some(rpc_msg)) =
+                            (outcome.context_anchor.as_deref(), rpc_msg_opt.as_mut())
+                        {
+                            append_context_anchor_to_mcp_result(rpc_msg, anchor);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("[agents.lean HTTP->stdio MCP] post-commit warning: {e}");
+                    }
+                }
+            }
+        }
+
+        if let Some(rpc_msg) = rpc_msg_opt {
+            write_json_line(&client_stdout, &rpc_msg)?;
+        } else if has_id {
+            write_json_line(
+                &client_stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32000,
+                        "message": format!("unparseable upstream MCP response (HTTP {})", resp.status_code)
+                    }
+                }),
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_env_json_headers_with_cli_overrides() {
+        let env_json = r#"{"Authorization":"Bearer env-tok","X-Custom":"one"}"#;
+        let cli = vec![
+            ("authorization".to_string(), "Bearer cli-tok".to_string()),
+            ("X-Trace".to_string(), "abc".to_string()),
+        ];
+        let merged = merge_upstream_headers(Some(env_json), &cli);
+        assert_eq!(merged.len(), 3);
+        assert!(merged.iter().any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer cli-tok"));
+        assert!(merged.iter().any(|(k, v)| k == "X-Custom" && v == "one"));
+        assert!(merged.iter().any(|(k, v)| k == "X-Trace" && v == "abc"));
+    }
 }
