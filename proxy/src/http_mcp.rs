@@ -1,15 +1,13 @@
 use crate::adapters::extract_mcp_jsonrpc_response;
 use crate::mcp::{
-    append_context_anchor_to_mcp_result, build_mcp_deny_response_pub, format_deny_from_eval,
+    append_context_anchor_to_mcp_result, build_mcp_deny_response_pub,
     virtual_guard_tool_defs_pub, ProtocolMcpContext, WarmProtocolKernel,
 };
 use crate::protocol;
-use crate::store::FenceStore;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -23,8 +21,6 @@ pub struct HttpMcpConfig {
     pub upstream_url: String,
     pub extra_headers: Vec<(String, String)>,
     pub proto_ctx: ProtocolMcpContext,
-    pub plugins: Vec<String>,
-    pub base_audit_path: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -62,8 +58,8 @@ pub fn run_http_mcp_proxy(cfg: HttpMcpConfig) -> Result<(), String> {
 
     let mode = if cfg.proto_ctx.observe { "observe" } else { "enforce" };
     eprintln!(
-        "[agents.lean] Streamable HTTP/SSE MCP proxy listening on http://{} -> {} (mode={mode}, pure_protocol={})",
-        cfg.listen_addr, cfg.upstream_url, cfg.proto_ctx.pure_protocol_mode
+        "[agents.lean] Streamable HTTP/SSE MCP proxy listening on http://{} -> {} (mode={mode})",
+        cfg.listen_addr, cfg.upstream_url
     );
 
     let warm_kernel = Arc::new(WarmProtocolKernel::new(cfg.proto_ctx.kernel_bin.clone()));
@@ -109,7 +105,6 @@ fn handle_connection(
             "ok": true,
             "proxy": "agents.lean",
             "upstream": cfg.upstream_url,
-            "pureProtocolMode": cfg.proto_ctx.pure_protocol_mode,
         })
         .to_string()
         .into_bytes();
@@ -286,9 +281,8 @@ fn handle_single_jsonrpc(
 
     // 1. Lean 4 Universal Protocol Pre-Check using persistent warm kernel (honors native `mode: observe`)
     let mut protocol_active = false;
-    let mut skip_legacy = false;
     let mut loaded_spec: Option<protocol::ProtocolSpec> = None;
-    let mut eff_observe = pctx.observe;
+    let eff_observe;
     match protocol::load_spec(&pctx.workspace, pctx.agents_md.as_deref()) {
         Ok(Some(spec)) => {
             eff_observe = pctx.observe || spec.observe_mode;
@@ -311,7 +305,6 @@ fn handle_single_jsonrpc(
             }) {
                 Ok(dec) => {
                     protocol_active = true;
-                    skip_legacy = pctx.pure_protocol_mode;
                     if !dec.allow {
                         let ids: Vec<&str> = dec.violations.iter().map(|(i, _)| i.as_str()).collect();
                         let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
@@ -385,66 +378,7 @@ fn handle_single_jsonrpc(
         }
     };
 
-    // 2. Legacy FenceStore check (ONLY when legacy ```agent-guard``` rules exist)
-    if !skip_legacy {
-        let store_res = FenceStore::open(
-            &pctx.workspace,
-            &pctx.kernel_bin,
-            pctx.agents_md.as_deref(),
-            &cfg.plugins,
-            &cfg.base_audit_path,
-        )
-        .map(|s| s.with_session(pctx.session.clone()).with_observe(eff_observe));
-
-        match store_res {
-            Ok(mut store) => match store.eval_tool("http-mcp", tool_name, &arguments) {
-                Ok(eval) if eval.decision != "allow" => {
-                    if !store.is_observe_mode() {
-                        if protocol_active {
-                            release_warm(loaded_spec.as_ref());
-                        }
-                        let deny = format_deny_from_eval(&id, tool_name, &eval);
-                        return json_rpc_http_ok(&deny);
-                    }
-                }
-                Ok(_) => {}
-                Err(e) if !eff_observe => {
-                    if protocol_active {
-                        release_warm(loaded_spec.as_ref());
-                    }
-                    let deny = build_mcp_deny_response_pub(
-                        &id,
-                        tool_name,
-                        "kernelUnavailable",
-                        "fail_closed_runtime",
-                        &format!("Lean 4 fence error (fail-closed): {e}"),
-                        None,
-                        "Check Lean 4 kernel health before retrying.",
-                    );
-                    return json_rpc_http_ok(&deny);
-                }
-                Err(_) => {}
-            },
-            Err(e) if !eff_observe => {
-                if protocol_active {
-                    release_warm(loaded_spec.as_ref());
-                }
-                let deny = build_mcp_deny_response_pub(
-                    &id,
-                    tool_name,
-                    "kernelUnavailable",
-                    "fail_closed_runtime",
-                    &format!("FenceStore open failed (fail-closed): {e}"),
-                    None,
-                    "Verify AGENTS.md and kernel binary via 'agents-lean doctor'.",
-                );
-                return json_rpc_http_ok(&deny);
-            }
-            Err(_) => {}
-        }
-    }
-
-    // 3. Forward allowed call to upstream HTTP/HTTPS MCP server
+    // 2. Forward allowed call to upstream HTTP/HTTPS MCP server
     let forward_body = serde_json::to_vec(msg).unwrap_or_else(|_| req.body.clone());
     let mut up_resp = match forward_to_upstream(req, &forward_body, cfg) {
         Ok(r) => r,

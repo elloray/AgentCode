@@ -18,15 +18,14 @@
 //!   static auditing (`audit_spec`), and a warm NDJSON stdio server (`run_protocol_serve`).
 
 use crate::adapters::{
-    build_canonical_call, extract_tool_outputs, normalize_arg_key, normalize_path_value,
+    build_canonical_call, extract_tool_outputs_with_args, normalize_arg_key, normalize_path_value,
     normalize_tool_name, response_succeeded, AdapterConfig, ExtractStrategy, Extractor,
 };
 use crate::audit::{
     constant_time_eq_str, hmac_sha256_hex, load_signing_key, sha256_hex, GENESIS_HASH,
 };
-use crate::daemon::{runtime_base_dir, workspace_id, DEFAULT_SESSION_ID};
+use crate::daemon::{runtime_base_dir, workspace_id, FlockGuard, DEFAULT_SESSION_ID};
 use crate::kernel_client::KernelClient;
-use crate::store::FlockGuard;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1258,26 +1257,6 @@ pub fn extract_denied_write_paths(spec: &ProtocolSpec) -> Vec<Vec<String>> {
     out
 }
 
-/// Checks whether the workspace's `AGENTS.md` (and ONLY the workspace file, never legacy `global.md`)
-/// explicitly contains a legacy ```` ```agent-guard ```` / ```` ```lean-guard ```` fence.
-pub fn workspace_has_legacy_guard_block(workspace: &Path, agents_md: Option<&Path>) -> bool {
-    let path = match agents_md {
-        Some(p) if p.is_absolute() => p.to_path_buf(),
-        Some(p) => workspace.join(p),
-        None => workspace.join("AGENTS.md"),
-    };
-    let Ok(md) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    md.lines().any(|line| {
-        let t = line.trim();
-        t == "```agent-guard"
-            || t.starts_with("```agent-guard ")
-            || t == "```lean-guard"
-            || t.starts_with("```lean-guard ")
-    })
-}
-
 /// Pure-protocol verified test command matcher: matches custom `test_commands:` (plus standard
 /// audited test runners when `test_commands:` is empty) with zero pipes, chaining, or `--no-run`.
 pub fn match_verified_protocol_test_command(
@@ -2498,7 +2477,12 @@ pub fn post_commit_with_kernel_ex(
         .unwrap_or_else(now_secs);
     let tool = checked_call["tool"].as_str().unwrap_or("").to_string();
     let ok = response_succeeded(response);
-    let out = extract_tool_outputs(&tool, response, &spec.adapter);
+    let out = extract_tool_outputs_with_args(
+        &tool,
+        checked_call.get("args"),
+        response,
+        &spec.adapter,
+    );
     let event = json!({
         "call": checked_call,
         "ok": ok,

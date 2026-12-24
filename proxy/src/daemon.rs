@@ -1,10 +1,71 @@
 use crate::audit::sha256_hex;
 use crate::canonicalizer::canonicalize_path;
+use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SESSION_ID: &str = "default";
 
-/// Deterministic workspace hash (16 hex chars) for per-workspace state, lock, and audit paths.
+// POSIX `flock` constants (identical on macOS/BSD and Linux). Zero extra Cargo dependencies.
+const LOCK_EX: i32 = 2;
+const LOCK_UN: i32 = 8;
+
+unsafe extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
+}
+
+pub(crate) struct FlockGuard {
+    file: File,
+}
+
+impl FlockGuard {
+    pub(crate) fn acquire(lock_path: &Path) -> Result<Self, String> {
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!("failed to create directory '{}': {e}", parent.display())
+                })?;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .map_err(|e| format!("failed opening lock file '{}': {e}", lock_path.display()))?;
+        let _ = std::fs::set_permissions(lock_path, std::fs::Permissions::from_mode(0o600));
+
+        let fd = file.as_raw_fd();
+        loop {
+            let rc = unsafe { flock(fd, LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!(
+                "failed acquiring exclusive flock on '{}': {err}",
+                lock_path.display()
+            ));
+        }
+    }
+}
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        let fd = self.file.as_raw_fd();
+        unsafe {
+            let _ = flock(fd, LOCK_UN);
+        }
+    }
+}
+
+/// Deterministic workspace hash (16 hex chars) for per-workspace state, lock, and log paths.
 pub fn workspace_id(workspace: &Path) -> Result<String, String> {
     let segs = canonicalize_path(workspace, workspace)?;
     let canonical = format!("/{}", segs.join("/"));
@@ -19,37 +80,6 @@ pub fn runtime_base_dir() -> PathBuf {
         return PathBuf::from(home).join(".agent-guard");
     }
     PathBuf::from(".agent-guard")
-}
-
-/// Legacy Unix socket path (kept only for cleaning up stale sockets from pre-v1.2 daemon installs).
-pub fn default_socket_path(workspace: &Path) -> Result<PathBuf, String> {
-    let id = workspace_id(workspace)?;
-    Ok(runtime_base_dir().join("run").join(format!("{id}.sock")))
-}
-
-pub fn default_audit_path(workspace: &Path) -> Result<PathBuf, String> {
-    let id = workspace_id(workspace)?;
-    Ok(runtime_base_dir()
-        .join("audit")
-        .join(format!("{id}.jsonl")))
-}
-
-/// Computes the audit log file path for a specific `session_id` derived from `base_audit_path`.
-/// `"default"` uses `base_audit_path` verbatim; any other session gets an isolated sibling file.
-pub fn audit_path_for_session(base_audit_path: &Path, session_id: &str) -> PathBuf {
-    if session_id.is_empty() || session_id == DEFAULT_SESSION_ID {
-        return base_audit_path.to_path_buf();
-    }
-    let sid_hash = &sha256_hex(session_id.as_bytes())[..12];
-    let stem = base_audit_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("audit");
-    let file_name = format!("{stem}-s-{sid_hash}.jsonl");
-    match base_audit_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
-        _ => PathBuf::from(file_name),
-    }
 }
 
 /// Auto-discover `agent-guard-kernel` so users rarely have to pass `--kernel` manually.
@@ -71,14 +101,13 @@ pub fn resolve_kernel_binary(explicit: Option<&Path>, workspace: &Path) -> Resul
         }
     }
 
-    // 1. Sibling binary next to `agent-guard-proxy` or standard repo Cargo layout.
+    // 1. Sibling binary next to `agents-lean` / `agent-guard-proxy` or standard repo Cargo layout.
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join("agent-guard-kernel");
             if sibling.exists() {
                 return Ok(sibling);
             }
-            // <repo>/proxy/target/release/agent-guard-proxy -> <repo>/kernel/.lake/build/bin/agent-guard-kernel
             let repo_candidate = dir
                 .join("..")
                 .join("..")

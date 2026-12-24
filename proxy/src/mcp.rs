@@ -1,8 +1,6 @@
 use crate::adapters::extract_mcp_jsonrpc_response;
-use crate::canonicalizer::canonicalize_mcp_tool_call;
-use crate::kernel_client::{EvalResponse, KernelClient};
+use crate::kernel_client::KernelClient;
 use crate::protocol;
-use crate::store::FenceStore;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -10,88 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-
-/// Abstraction over either the shared zero-daemon `FenceStore` (`flock` + atomic state snapshots)
-/// or a standalone embedded `KernelClient`.
-pub trait ToolGate {
-    fn evaluate_tool(
-        &mut self,
-        tool_name: &str,
-        arguments: &Value,
-        workspace_root: &Path,
-    ) -> Result<EvalResponse, String>;
-
-    fn is_observe_mode(&self) -> bool {
-        false
-    }
-}
-
-impl ToolGate for KernelClient {
-    fn evaluate_tool(
-        &mut self,
-        tool_name: &str,
-        arguments: &Value,
-        workspace_root: &Path,
-    ) -> Result<EvalResponse, String> {
-        let canonical = canonicalize_mcp_tool_call(tool_name, arguments, workspace_root);
-        self.evaluate(&canonical)
-    }
-}
-
-impl ToolGate for FenceStore {
-    fn evaluate_tool(
-        &mut self,
-        tool_name: &str,
-        arguments: &Value,
-        _workspace_root: &Path,
-    ) -> Result<EvalResponse, String> {
-        self.eval_tool("mcp", tool_name, arguments)
-    }
-
-    fn is_observe_mode(&self) -> bool {
-        FenceStore::is_observe_mode(self)
-    }
-}
-
-/// No-op legacy gate used in Pure Protocol Mode so `proxy` never opens `FenceStore` or `global.md`.
-pub struct PureProtocolNoopGate {
-    pub observe: bool,
-}
-
-impl ToolGate for PureProtocolNoopGate {
-    fn evaluate_tool(
-        &mut self,
-        _tool_name: &str,
-        _arguments: &Value,
-        _workspace_root: &Path,
-    ) -> Result<EvalResponse, String> {
-        Ok(EvalResponse {
-            ok: true,
-            decision: "allow".to_string(),
-            violation: None,
-            state: crate::kernel_client::GuardStateSummary {
-                secret_tainted: false,
-                taint_sources: Vec::new(),
-                read_paths: Vec::new(),
-                approvals: Vec::new(),
-                tests_passed: false,
-                step_count: 0,
-                phase: String::new(),
-                locked_scopes: Vec::new(),
-                modified_files: Vec::new(),
-                last_written_path: None,
-                consecutive_same_file_writes: 0,
-                milestones: Vec::new(),
-                action_quota_counts: serde_json::Map::new(),
-            },
-            audit_id: None,
-        })
-    }
-
-    fn is_observe_mode(&self) -> bool {
-        self.observe
-    }
-}
 
 /// Persistent warm Lean 4 kernel shared across `proxy` / `proxy-http` tool calls (eliminates
 /// per-call process spawn overhead and self-heals automatically if the kernel pipe breaks).
@@ -166,10 +82,6 @@ pub struct ProtocolMcpContext {
     pub agents_md: Option<PathBuf>,
     pub session: Option<String>,
     pub observe: bool,
-    /// When true (workspace has ```` ```agent-protocol ```` but NO legacy ```` ```agent-guard ````),
-    /// skip legacy Coding-only defaults so arbitrary browser/WorkAgent MCP tools are never
-    /// falsely rejected as unknown tools.
-    pub pure_protocol_mode: bool,
     pub agent_id: Option<String>,
     pub wait_approval_secs: Option<u64>,
     pub os_sandbox: bool,
@@ -259,33 +171,24 @@ fn jsonrpc_id_key(id: &Value) -> Option<String> {
     }
 }
 
-/// Transparent MCP JSON-RPC 2.0 stdio proxy (legacy compatibility wrapper).
-#[allow(dead_code)]
-pub fn run_mcp_proxy<G: ToolGate>(
-    gate: &mut G,
+/// Bidirectional transparent MCP JSON-RPC 2.0 stdio proxy powered exclusively by
+/// the Lean 4 Universal Protocol kernel (`pre_check` on requests + `post_commit` on responses
+/// before forwarding, passive `tools/list` discovery, `context_anchor` injection, and crash
+/// `pending` reservation auto-release).
+pub fn run_mcp_proxy(
     workspace_root: &Path,
     upstream_cmd: &[String],
-) -> Result<(), String> {
-    run_mcp_proxy_with_protocol(gate, workspace_root, upstream_cmd, None)
-}
-
-/// Bidirectional transparent MCP JSON-RPC 2.0 stdio proxy supporting BOTH:
-/// 1. Universal Formal Protocol (`pre_check` on requests + `post_commit` on responses before forward)
-/// 2. Legacy `ToolGate` (`FenceStore` / `KernelClient`) when legacy ```` ```agent-guard ```` rules exist.
-pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
-    gate: &mut G,
-    workspace_root: &Path,
-    upstream_cmd: &[String],
-    proto_ctx: Option<ProtocolMcpContext>,
+    proto_ctx: ProtocolMcpContext,
 ) -> Result<(), String> {
     if upstream_cmd.is_empty() {
         return Err("upstream MCP server command cannot be empty".to_string());
     }
 
+    let proto_ctx = Some(proto_ctx);
     let use_sandbox = proto_ctx.as_ref().map(|c| c.os_sandbox).unwrap_or(false);
     let mut upstream = if use_sandbox {
         let pctx = proto_ctx.as_ref().unwrap();
-        let mut protected_paths: Vec<Vec<String>> = protocol::load_spec(
+        let protected_paths: Vec<Vec<String>> = protocol::load_spec(
             &pctx.workspace,
             pctx.agents_md.as_deref(),
         )
@@ -293,18 +196,6 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
         .flatten()
         .map(|s| protocol::extract_denied_write_paths(&s))
         .unwrap_or_default();
-        if !pctx.pure_protocol_mode {
-            if let Ok(compiled) = crate::agents_md::load_policy_for_workspace(
-                &pctx.workspace,
-                pctx.agents_md.as_deref(),
-            ) {
-                for p in compiled.policy.protected_paths {
-                    if !protected_paths.contains(&p) {
-                        protected_paths.push(p);
-                    }
-                }
-            }
-        }
         let proto_st = protocol::status_summary(
             &pctx.workspace,
             &pctx.kernel_bin,
@@ -314,7 +205,6 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
         .ok();
         let sb_pol = crate::os_sandbox::derive_policy_from_lean_state(
             &pctx.workspace,
-            None,
             proto_st.as_ref(),
             &protected_paths,
         );
@@ -577,11 +467,10 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
 
         // 1. Universal Protocol Pre-Check using persistent warm Lean 4 kernel (live hot-reload + native `mode: observe`)
         let mut protocol_active = false;
-        let mut skip_legacy = false;
         if let (Some(pctx), Some(wk)) = (proto_ctx.as_ref(), warm_kernel.as_ref()) {
             match protocol::load_spec(&pctx.workspace, pctx.agents_md.as_deref()) {
                 Ok(Some(spec)) => {
-                    let is_obs = pctx.observe || spec.observe_mode || gate.is_observe_mode();
+                    let is_obs = pctx.observe || spec.observe_mode;
                     match wk.with_kernel(|k| {
                         protocol::pre_check_with_kernel_ex(
                             k,
@@ -601,7 +490,6 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
                     }) {
                         Ok(dec) => {
                             protocol_active = true;
-                            skip_legacy = pctx.pure_protocol_mode;
                             if !dec.allow {
                                 let ids: Vec<&str> = dec.violations.iter().map(|(i, _)| i.as_str()).collect();
                                 let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
@@ -646,7 +534,7 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
                     }
                 }
                 Ok(None) => {}
-                Err(e) if !(pctx.observe || gate.is_observe_mode()) => {
+                Err(e) if !pctx.observe => {
                     let deny_resp = build_mcp_deny_response(
                         &id,
                         tool_name,
@@ -663,49 +551,7 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
             }
         }
 
-        // 2. Legacy `ToolGate` evaluation (skipped when running Pure Protocol Mode)
-        if !skip_legacy {
-            let eval = match gate.evaluate_tool(tool_name, &arguments, workspace_root) {
-                Ok(ev) => ev,
-                Err(e) => {
-                    let fail_closed_resp = build_mcp_deny_response(
-                        &id,
-                        tool_name,
-                        "kernelUnavailable",
-                        "fail_closed_runtime",
-                        &format!("Lean 4 fence error (fail-closed): {e}"),
-                        None,
-                        "Check Lean 4 kernel / fence store health before retrying.",
-                    );
-                    write_json_line(&client_stdout, &fail_closed_resp)?;
-                    continue;
-                }
-            };
-
-            if eval.decision != "allow" {
-                if gate.is_observe_mode() {
-                    let thm = eval
-                        .violation
-                        .as_ref()
-                        .map(|v| v.theorem.as_str())
-                        .unwrap_or("unknown");
-                    let vmsg = eval
-                        .violation
-                        .as_ref()
-                        .map(|v| v.message.as_str())
-                        .unwrap_or("violation observed");
-                    eprintln!(
-                        "[Agents.lean OBSERVE MODE - WOULD BLOCK | tool={tool_name} | theorem={thm}] {vmsg}"
-                    );
-                } else {
-                    let deny_resp = format_deny_from_eval(&id, tool_name, &eval);
-                    write_json_line(&client_stdout, &deny_resp)?;
-                    continue;
-                }
-            }
-        }
-
-        // 3. Register pending call for race-free Post-Commit when upstream responds, then forward!
+        // 2. Register pending call for race-free Post-Commit when upstream responds, then forward!
         let inserted_id_key = if protocol_active {
             if let Some(id_key) = jsonrpc_id_key(&id) {
                 if let Ok(mut map) = pending_calls.lock() {
@@ -760,30 +606,6 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
     let _ = reader_handle.join();
     let _ = upstream.wait();
     Ok(())
-}
-
-pub fn format_deny_from_eval(id: &Value, tool_name: &str, eval: &EvalResponse) -> Value {
-    if let Some(v) = &eval.violation {
-        build_mcp_deny_response(
-            id,
-            tool_name,
-            &v.code,
-            &v.theorem,
-            &v.message,
-            v.needed_approval.as_deref(),
-            &v.repair_hint,
-        )
-    } else {
-        build_mcp_deny_response(
-            id,
-            tool_name,
-            "denied",
-            "unknown",
-            "Action denied by Lean 4 policy kernel.",
-            None,
-            "Review policy constraints.",
-        )
-    }
 }
 
 pub fn build_mcp_deny_response_pub(

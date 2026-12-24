@@ -1,23 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Build both the Lean 4 universal protocol kernel and the Rust runtime proxy.
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.elan/bin:$PATH"
 
-echo "[1/3] Building and formally verifying Lean 4 kernel..."
+echo "[1/2] Building Lean 4 universal protocol kernel..."
 (cd "$ROOT_DIR/kernel" && lake build)
 
-if [[ "$(uname -s)" == "Darwin" ]]; then
-  echo "[2/3] Re-signing Lean 4 native binary for macOS ARM64..."
-  codesign --force --sign - "$ROOT_DIR/kernel/.lake/build/bin/agent-guard-kernel"
-else
-  echo "[2/3] Skipping macOS codesign..."
-fi
+echo "[2/2] Building Rust proxy (agents-lean / agent-guard-proxy)..."
+(cd "$ROOT_DIR/proxy" && cargo build --release)
+ln -sf agent-guard-proxy "$ROOT_DIR/proxy/target/release/agents-lean"
 
-echo "[3/3] Testing and building Rust MCP proxy..."
-(cd "$ROOT_DIR/proxy" && cargo test && cargo build --release)
-
-echo "Done! Try running:"
-echo "  $ROOT_DIR/proxy/target/release/agent-guard-proxy demo \\"
-echo "    --workspace $ROOT_DIR \\"
-echo "    --kernel $ROOT_DIR/kernel/.lake/build/bin/agent-guard-kernel"
+echo ""
+echo "Build complete!"
+echo "  Kernel: $ROOT_DIR/kernel/.lake/build/bin/agent-guard-kernel"
+echo "  CLI   : $ROOT_DIR/proxy/target/release/agents-lean"
+echo ""
+echo "Quick start:"
+echo "  $ROOT_DIR/proxy/target/release/agents-lean setup --write"

@@ -315,7 +315,9 @@ pub fn build_canonical_call(
         }
     }
 
-    // Normalize browser tab/page ID key variants (`pageIdx`, `page_id`, `tabId`, `tab_id`, `index`) -> `pageId`
+    // Normalize browser tab/page ID key variants (`page_id`, `tabId`, `tab_id`, `index`) -> `pageId`
+    // Note: pagination tools (`list_network_requests`, `list_console_messages`, `get_css_styles`,
+    // `performance_analyze_custom_track`) use `pageIdx` for RESULT PAGINATION, NOT browser tab ID!
     let is_browser_tool = matches!(
         tool.as_str(),
         "new_page"
@@ -333,6 +335,23 @@ pub fn build_canonical_call(
             | "screenshot"
             | "take_screenshot"
             | "take_snapshot"
+            | "upload_file"
+            | "handle_dialog"
+            | "resize_page"
+            | "emulate"
+            | "list_network_requests"
+            | "get_network_request"
+            | "list_console_messages"
+            | "get_console_message"
+            | "get_css_styles"
+            | "wait_for"
+            | "open_devtools"
+            | "screencast_start"
+            | "take_heapsnapshot"
+            | "lighthouse_audit"
+            | "performance_start_trace"
+            | "performance_stop_trace"
+            | "performance_analyze_custom_track"
             | "browser_tabs"
             | "browser_new_tab"
             | "browser_select_tab"
@@ -341,11 +360,34 @@ pub fn build_canonical_call(
             | "browser_click"
             | "browser_type"
             | "browser_fill_form"
+            | "browser_press_key"
+            | "browser_hover"
+            | "browser_drag"
             | "browser_evaluate"
+            | "browser_snapshot"
+            | "browser_take_screenshot"
+            | "browser_file_upload"
+            | "browser_handle_dialog"
+            | "browser_select_option"
+            | "browser_resize"
+            | "browser_network_requests"
+            | "browser_console_messages"
+    );
+    let page_idx_is_pagination = matches!(
+        tool.as_str(),
+        "list_network_requests"
+            | "list_console_messages"
+            | "get_css_styles"
+            | "performance_analyze_custom_track"
     );
     if is_browser_tool && !args.contains_key("pageId") {
-        for alt in ["pageIdx", "page_idx", "page_id", "tabId", "tab_id", "index"] {
-            if let Some(val) = args.get(alt).cloned() {
+        let alts: &[&str] = if page_idx_is_pagination {
+            &["page_id", "tabId", "tab_id", "index"]
+        } else {
+            &["pageIdx", "page_idx", "page_id", "tabId", "tab_id", "index"]
+        };
+        for alt in alts {
+            if let Some(val) = args.get(*alt).cloned() {
                 args.insert("pageId".to_string(), val);
                 break;
             }
@@ -528,9 +570,12 @@ fn extract_kv_from_text(text: &str, key: &str, as_string: bool) -> Option<Value>
     None
 }
 
-/// Extract structured & text return values from a tool response using `AdapterConfig`.
-pub fn extract_tool_outputs(
+/// Extract structured & text return values from a tool response using `AdapterConfig`
+/// (with optional call arguments so `new_page(background=true)` selects the newest tab ID
+/// from real `chrome-devtools-mcp@1.17.0` `structuredContent.pages`).
+pub fn extract_tool_outputs_with_args(
     normalized_tool: &str,
+    call_args: Option<&Value>,
     resp: Option<&Value>,
     adapter: &AdapterConfig,
 ) -> Map<String, Value> {
@@ -547,6 +592,48 @@ pub fn extract_tool_outputs(
             .unwrap_or_else(|| raw.clone()),
         other => other.clone(),
     };
+
+    // 0. Real `chrome-devtools-mcp@1.17.0` `structuredContent.pages` extractor for `new_page` / `browser_new_tab`:
+    //    - Foreground (`background != true`): pick the entry with `selected == true`.
+    //    - Background (`background == true`): pick the maximum numeric `id` (the newly opened tab).
+    if matches!(normalized_tool, "new_page" | "browser_new_tab") {
+        let pages_opt = parsed_resp
+            .get("structuredContent")
+            .and_then(|sc| sc.get("pages"))
+            .or_else(|| {
+                parsed_resp
+                    .get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|sc| sc.get("pages"))
+            })
+            .and_then(|p| p.as_array());
+        if let Some(pages) = pages_opt {
+            let is_bg = call_args
+                .and_then(|a| a.get("background"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let picked = if is_bg {
+                pages
+                    .iter()
+                    .filter_map(|p| p.get("id").and_then(|v| v.as_i64()))
+                    .max()
+            } else {
+                pages
+                    .iter()
+                    .find(|p| p.get("selected").and_then(|v| v.as_bool()) == Some(true))
+                    .and_then(|p| p.get("id").and_then(|v| v.as_i64()))
+                    .or_else(|| {
+                        pages
+                            .iter()
+                            .filter_map(|p| p.get("id").and_then(|v| v.as_i64()))
+                            .max()
+                    })
+            };
+            if let Some(pid) = picked {
+                out.insert("pageId".to_string(), json!(pid));
+            }
+        }
+    }
 
     // 1. Automatically flatten scalar fields from top-level object & `structuredContent`.
     flatten_scalars(&parsed_resp, "", 0, &mut out);
@@ -610,6 +697,16 @@ pub fn extract_tool_outputs(
     }
 
     out
+}
+
+/// Convenience wrapper for callers without call arguments.
+#[allow(dead_code)]
+pub fn extract_tool_outputs(
+    normalized_tool: &str,
+    resp: Option<&Value>,
+    adapter: &AdapterConfig,
+) -> Map<String, Value> {
+    extract_tool_outputs_with_args(normalized_tool, None, resp, adapter)
 }
 
 /// Extract MCP JSON-RPC response outcome: returns `(ok, Option<Value>)` for Post-Commit.
@@ -834,6 +931,48 @@ mod tests {
         });
         assert_eq!(extract_tool_outputs("browser_tabs", Some(&pw_res), &cfg)["pageId"], 3);
         assert_eq!(extract_tool_outputs("browser_new_tab", Some(&pw_res), &cfg)["pageId"], 3);
+
+        // Real chrome-devtools-mcp@1.17.0 `structuredContent.pages` (foreground vs background)
+        let fg_resp = json!({
+            "structuredContent": {
+                "pages": [
+                    {"id": 1, "url": "https://bank.test", "title": "Bank", "selected": false},
+                    {"id": 2, "url": "https://docs.test", "title": "Docs", "selected": true}
+                ]
+            }
+        });
+        assert_eq!(
+            extract_tool_outputs_with_args("new_page", Some(&json!({})), Some(&fg_resp), &cfg)["pageId"],
+            2
+        );
+        let bg_resp = json!({
+            "structuredContent": {
+                "pages": [
+                    {"id": 1, "url": "https://bank.test", "title": "Bank", "selected": true},
+                    {"id": 3, "url": "https://bg.test", "title": "BG", "selected": false}
+                ]
+            }
+        });
+        assert_eq!(
+            extract_tool_outputs_with_args(
+                "new_page",
+                Some(&json!({"background": true})),
+                Some(&bg_resp),
+                &cfg
+            )["pageId"],
+            3
+        );
+
+        // Pagination `pageIdx` on list_network_requests must NOT collide with browser tab `pageId`!
+        let net_list = build_canonical_call(
+            "mcp__chrome-devtools__list_network_requests",
+            &json!({"pageIdx": 0}),
+            &ws,
+            &ws,
+            &cfg,
+        );
+        assert_eq!(net_list["tool"], "list_network_requests");
+        assert!(net_list["args"].get("pageId").is_none());
     }
 
     #[test]

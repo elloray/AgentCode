@@ -14,7 +14,7 @@ and Rust proxy (`agent-guard-proxy`):
 
 2. **Real Measured O(1) Latency Scalability (500-step session = 1,000 PreCheck + PostCommit ops)**:
    Measures real wall-clock per-operation latency (p50 / p95 / p99) across Steps 1-50, 51-150,
-   151-300, and 301-500, plus cold-start `hook` latency and offline `verify-protocol` replay time.
+   151-300, and 301-500, plus cold-start `hook` latency and offline `verify` replay time.
 
 Usage:
     python3 benchmarks/run_benchmark.py --out benchmarks/RESULTS.md
@@ -396,7 +396,7 @@ def run_compaction_benchmark(trials: int = 10, seed: int = 42) -> Dict[str, Any]
 
             # Verify 100% offline Lean 4 replay for this trial!
             vres = subprocess.run(
-                [PROXY_BIN, "verify-protocol", "--workspace", str(ws), "--kernel", KERNEL_BIN, "--session", sid],
+                [PROXY_BIN, "verify", "--workspace", str(ws), "--kernel", KERNEL_BIN, "--session", sid],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -417,7 +417,7 @@ def run_compaction_benchmark(trials: int = 10, seed: int = 42) -> Dict[str, Any]
 def run_latency_benchmark(total_steps: int = 500) -> Dict[str, Any]:
     """
     Measures real O(1) wall-clock latency across 500 committed steps (1,000 Lean FastState ops)
-    via `protocol-serve`, plus cold-start `hook` latency (20 runs) and offline `verify-protocol` time.
+    via `protocol-serve`, plus cold-start `hook` latency (20 runs) and offline `verify` time.
     """
     with tempfile.TemporaryDirectory(prefix="ag-bench-lat-") as tmp:
         ws = pathlib.Path(tmp)
@@ -459,7 +459,7 @@ def run_latency_benchmark(total_steps: int = 500) -> Dict[str, Any]:
         # Offline Lean 4 full-log replay of all 1,000 checks + 1,000 commits
         t_rep0 = time.perf_counter()
         vres = subprocess.run(
-            [PROXY_BIN, "verify-protocol", "--workspace", str(ws), "--kernel", KERNEL_BIN, "--session", "lat-500"],
+            [PROXY_BIN, "verify", "--workspace", str(ws), "--kernel", KERNEL_BIN, "--session", "lat-500"],
             capture_output=True,
             text=True,
             check=True,
@@ -558,7 +558,7 @@ def render_markdown(comp: Dict[str, Any], lat: Dict[str, Any]) -> str:
         lines.append(f"| {b['bucket']} | **{b['p50_ms']:.3f} ms** | {b['p95_ms']:.3f} ms | {b['p99_ms']:.3f} ms |")
     lines.append("")
     lines.append(f"- **Cold-Start Single-Shot Hook (`agent-guard-proxy hook`, 20 runs)**: **p50 = {lat['cold_hook_p50_ms']:.2f} ms**, p95 = {lat['cold_hook_p95_ms']:.2f} ms (0 background daemons, 0 MB idle RAM).")
-    lines.append(f"- **Full Offline Lean 4 Replay (`verify-protocol` over {lat['total_ops']} log entries)**: **{lat['replay_total_ms']:.1f} ms** total (SHA-256 chain + 100% Lean 4 theorem replay).")
+    lines.append(f"- **Full Offline Lean 4 Replay (`verify` over {lat['total_ops']} log entries)**: **{lat['replay_total_ms']:.1f} ms** total (SHA-256 chain + 100% Lean 4 theorem replay).")
     lines.append("")
     return "\n".join(lines)
 
@@ -642,7 +642,7 @@ def render_markdown_zh(comp: Dict[str, Any], lat: Dict[str, Any]) -> str:
         lines.append(f"| {bucket_zh.get(b['bucket'], b['bucket'])} | **{b['p50_ms']:.3f} ms** | {b['p95_ms']:.3f} ms | {b['p99_ms']:.3f} ms |")
     lines.append("")
     lines.append(f"- **零常驻单次冷启 Hook（`agent-guard-proxy hook`，连续 20 次）**：**p50 = {lat['cold_hook_p50_ms']:.2f} ms**，p95 = {lat['cold_hook_p95_ms']:.2f} ms（0 后台常驻进程，0 MB 空闲内存）。")
-    lines.append(f"- **离线全量 Lean 4 回放（`verify-protocol` 校验全部 {lat['total_ops']:,} 条日志）**：总耗时 **{lat['replay_total_ms']:.1f} ms**（平均 < 0.8 ms/条，完整校验 SHA-256 链 + 100% Lean 4 定理重放）。")
+    lines.append(f"- **离线全量 Lean 4 回放（`verify` 校验全部 {lat['total_ops']:,} 条日志）**：总耗时 **{lat['replay_total_ms']:.1f} ms**（平均 < 0.8 ms/条，完整校验 SHA-256 链 + 100% Lean 4 定理重放）。")
     lines.append("")
     return "\n".join(lines)
 

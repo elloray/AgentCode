@@ -68,7 +68,7 @@ context_anchor: true
 
         # Offline Lean 4 replay must reproduce 100% of decisions
         res = subprocess.run(
-            [PROXY_BIN, "verify-protocol", "--workspace", str(self.ws), "--kernel", KERNEL_BIN, "--session", "py-draft-1"],
+            [PROXY_BIN, "verify", "--workspace", str(self.ws), "--kernel", KERNEL_BIN, "--session", "py-draft-1"],
             capture_output=True,
             text=True,
             check=True,
@@ -115,7 +115,7 @@ context_anchor: true
             self.assertTrue(edit_file(path="src/app.py", body="x = 3\n")["edited"])
 
         res = subprocess.run(
-            [PROXY_BIN, "verify-protocol", "--workspace", str(self.ws), "--kernel", KERNEL_BIN, "--session", "py-world-1"],
+            [PROXY_BIN, "verify", "--workspace", str(self.ws), "--kernel", KERNEL_BIN, "--session", "py-world-1"],
             capture_output=True,
             text=True,
             check=True,

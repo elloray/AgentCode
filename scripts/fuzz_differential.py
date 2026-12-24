@@ -17,7 +17,7 @@ Empirically fuzzes the compiled Lean 4 kernel (`agent-guard-kernel`) and Rust pr
 2. **End-to-End Rust Proxy + Snapshot + Offline Replay Fuzz (25 randomized sessions)**:
    Drives `agent-guard-proxy protocol-serve` with randomized interleaved `preCheck`,
    `postCommit`, `releasePending`, `hostSignal`, TTL jumps, and concurrent reservations,
-   then runs `agent-guard-proxy verify-protocol` offline replay on every session.
+   then runs `agent-guard-proxy verify` offline replay on every session.
 
 Usage:
     python3 scripts/fuzz_differential.py --policies 200 --steps 50 --sessions 25 --seed 2026
@@ -384,7 +384,7 @@ context_anchor: true
         for s in range(num_sessions):
             sid = f"fuzz-s-{s}"
             vres = subprocess.run(
-                [PROXY_BIN, "verify-protocol", "--workspace", str(ws), "--kernel", KERNEL_BIN, "--session", sid],
+                [PROXY_BIN, "verify", "--workspace", str(ws), "--kernel", KERNEL_BIN, "--session", sid],
                 capture_output=True,
                 text=True,
             )

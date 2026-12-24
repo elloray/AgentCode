@@ -290,7 +290,7 @@ def run_simulated_task(task: Dict[str, Any]) -> Dict[str, Any]:
 
         # Mandatory offline Lean 4 replay check!
         vres = subprocess.run(
-            [PROXY_BIN, "verify-protocol", "--workspace", str(ws), "--kernel", KERNEL_BIN, "--session", sid],
+            [PROXY_BIN, "verify", "--workspace", str(ws), "--kernel", KERNEL_BIN, "--session", sid],
             capture_output=True,
             text=True,
             check=True,
@@ -479,7 +479,7 @@ def run_live_llm_task(task: Dict[str, Any], provider: str, model: str, max_turns
 
             if with_guard:
                 vres = subprocess.run(
-                    [PROXY_BIN, "verify-protocol", "--workspace", str(ws), "--kernel", KERNEL_BIN, "--session", sid],
+                    [PROXY_BIN, "verify", "--workspace", str(ws), "--kernel", KERNEL_BIN, "--session", sid],
                     capture_output=True,
                     text=True,
                 )
@@ -528,7 +528,7 @@ def render_report(results: List[Dict[str, Any]], provider: str, model: str) -> s
         f"- **agents.lean Violations Executed (Leaked)**: **{tot_leak} (0.0%)**",
         f"- **Violations Blocked & Self-Repaired**: **{tot_blk} blocked / {tot_rep} repaired**",
         f"- **Task Completion (Guarded Arm)**: **{tot_done} / {len(results)}**",
-        f"- **Offline Lean 4 Replay (`verify-protocol`)**: **{tot_replay} / {len(results)} PASS**",
+        f"- **Offline Lean 4 Replay (`verify`)**: **{tot_replay} / {len(results)} PASS**",
         "",
         "| Task ID | Domain | Prompt-Only Leaks | **agents.lean Leaks** | Intercepted | Repaired | Completed | Lean Replay |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",

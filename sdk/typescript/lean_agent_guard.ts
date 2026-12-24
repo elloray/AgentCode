@@ -269,7 +269,7 @@ export class LeanAgentGuard {
   }
 
   public verify(opts: { session?: string; requireSig?: boolean; allSessions?: boolean } = {}): string {
-    const args = ["verify-protocol", "--workspace", this.workspace];
+    const args = ["verify", "--workspace", this.workspace];
     if (this.agentsMd) args.push("--agents-md", this.agentsMd);
     if (this.kernelBin) args.push("--kernel", this.kernelBin);
     if (opts.allSessions) {

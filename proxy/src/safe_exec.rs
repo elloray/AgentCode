@@ -685,7 +685,16 @@ fn parse_safe_search(program: &str, args: &[String], workspace_root: &Path) -> C
         }
         if !after_dd && a.starts_with('-') {
             // Hard-block flags that bypass `.gitignore` (could leak `.env`), invoke preprocessors,
-            // or read arbitrary pattern files (`-f`).
+            // or read arbitrary pattern files (`-f`). Also block `grep -r`/`--recursive` because
+            // GNU/BSD grep ignores `.gitignore` and silently reads `.env` / private keys!
+            let is_grep_recursive = program == "grep"
+                && (a == "--recursive"
+                    || (!a.starts_with("--") && a.len() >= 2 && a[1..].contains('r')));
+            if is_grep_recursive {
+                return CanonicalAction::Unknown {
+                    tool_name: "bash:grep:recursive_blocked_use_rg".to_string(),
+                };
+            }
             let combined_short_forbidden = !a.starts_with("--")
                 && a.len() >= 2
                 && a[1..]
@@ -1453,6 +1462,19 @@ mod tests {
         ));
         assert!(matches!(
             canonicalize_shell_command("rg --hidden SECRET .", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+        // grep -r / --recursive blocked (ignores .gitignore and can leak .env!); rg stays allowed!
+        assert!(matches!(
+            canonicalize_shell_command("grep -r SECRET .", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+        assert!(matches!(
+            canonicalize_shell_command("grep -rn SECRET .", ws),
+            CanonicalAction::Unknown { .. }
+        ));
+        assert!(matches!(
+            canonicalize_shell_command("grep --recursive SECRET .", ws),
             CanonicalAction::Unknown { .. }
         ));
         // grep on .env projects to FsRead(.env) so Lean 4 taints session!

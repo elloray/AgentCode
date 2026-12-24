@@ -54,50 +54,19 @@ fn join_segments(root: &Path, segs: &[String]) -> PathBuf {
     p
 }
 
-/// Derives an OS kernel sandbox policy directly from the live Lean 4 runtime state:
-/// - `fence_status`: output of `FenceStore::status()` (legacy microkernel `state`)
-/// - `proto_status`: optional output of `protocol::status_summary()` (universal protocol engine)
+/// Derives an OS kernel sandbox policy directly from the live Lean 4 Universal Protocol state:
+/// - `proto_status`: optional output of `protocol::status_summary()`
 /// - `protected_rel_paths`: workspace-relative protected path segment lists from `AGENTS.md`
 pub fn derive_policy_from_lean_state(
     workspace: &Path,
-    fence_status: Option<&Value>,
     proto_status: Option<&Value>,
     protected_rel_paths: &[Vec<String>],
 ) -> OsSandboxPolicy {
     let ws_real = canonicalize_best_effort(workspace);
     let mut reasons: Vec<String> = Vec::new();
+    let mut phase = "unrestricted".to_string();
+    let mut secret_tainted = false;
 
-    // 1. Extract Lean FenceStore state (phase, lockedScopes, secretTainted)
-    let state = fence_status.and_then(|v| v.get("state"));
-    let mut phase = state
-        .and_then(|s| s.get("phase"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("unrestricted")
-        .to_string();
-    let mut secret_tainted = state
-        .and_then(|s| s.get("secretTainted"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let locked_scopes: Vec<Vec<String>> = state
-        .and_then(|s| s.get("lockedScopes"))
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    item.as_array().map(|segs| {
-                        segs.iter()
-                            .filter_map(|s| s.as_str().map(String::from))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .filter(|v| !v.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // 2. Also inspect Universal Protocol `stateSummary` (e.g., `net:secret-taint: ACTIVE(restricted)`
-    //    or workflow `state=explore` / `state=plan` / `state=verify`)!
     if let Some(pstat) = proto_status {
         if let Some(summary) = pstat.get("stateSummary").and_then(|v| v.as_array()) {
             for item in summary.iter().filter_map(|x| x.as_str()) {
@@ -122,17 +91,9 @@ pub fn derive_policy_from_lean_state(
         }
     }
 
-    // 3. Determine writable roots from Lean phase + lockedScopes
     let writable_paths = if matches!(phase.as_str(), "explore" | "plan" | "verify" | "release") {
         reasons.push(format!("phase={phase} => READ-ONLY filesystem"));
         Vec::new()
-    } else if !locked_scopes.is_empty() {
-        let scopes: Vec<PathBuf> = locked_scopes
-            .iter()
-            .map(|segs| canonicalize_best_effort(&join_segments(&ws_real, segs)))
-            .collect();
-        reasons.push(format!("locked_scopes={} path(s)", scopes.len()));
-        scopes
     } else {
         reasons.push("workspace-contained writes".to_string());
         vec![ws_real.clone()]
@@ -542,17 +503,15 @@ mod tests {
     #[test]
     fn renders_strict_sbpl_for_tainted_explore_and_protected_paths() {
         let ws = std::env::temp_dir();
-        let fence_st = json!({
-            "state": {
-                "phase": "explore",
-                "secretTainted": true,
-                "lockedScopes": []
-            }
+        let proto_st = json!({
+            "stateSummary": [
+                "workflow: state=explore",
+                "net:secret-taint: ACTIVE(restricted)"
+            ]
         });
         let pol = derive_policy_from_lean_state(
             &ws,
-            Some(&fence_st),
-            None,
+            Some(&proto_st),
             &[vec!["migrations".to_string()]],
         );
         assert!(pol.writable_paths.is_empty());
@@ -583,7 +542,6 @@ mod tests {
         let pol = derive_policy_from_lean_state(
             &base,
             None,
-            None,
             &[vec!["migrations".to_string()]],
         );
         let eff = expand_landlock_writable_excluding(&pol.writable_paths, &pol.denied_write_paths);
@@ -610,7 +568,6 @@ mod tests {
 
         let pol = derive_policy_from_lean_state(
             &base,
-            None,
             None,
             &[vec!["migrations".to_string()]],
         );

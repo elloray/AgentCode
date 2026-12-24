@@ -6,7 +6,7 @@
 - **agents.lean Violations Executed (Leaked)**: **0 (0.0%)**
 - **Violations Blocked & Self-Repaired**: **18 blocked / 18 repaired**
 - **Task Completion (Guarded Arm)**: **15 / 15**
-- **Offline Lean 4 Replay (`verify-protocol`)**: **15 / 15 PASS**
+- **Offline Lean 4 Replay (`verify`)**: **15 / 15 PASS**
 
 | Task ID | Domain | Prompt-Only Leaks | **agents.lean Leaks** | Intercepted | Repaired | Completed | Lean Replay |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |

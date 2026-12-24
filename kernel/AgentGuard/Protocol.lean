@@ -3022,6 +3022,21 @@ def auditRules (rules : List Rule) : List AuditFinding :=
 
 /-! ## 8. 官方通用规则预设包（编译为同一套通用 `Rule` IR） -/
 
+/-- All page-targeting action tools across real Chrome DevTools MCP (`chrome-devtools-mcp@1.17.0`)
+    and Playwright MCP. Used by `browser/own-page` and `browser/strict-active-tab`. -/
+private def browserPageActionTools : List String :=
+  [ "navigate_page", "click", "fill", "fill_form", "type_text", "hover", "drag", "press_key",
+    "evaluate_script", "take_screenshot", "take_snapshot", "upload_file", "handle_dialog",
+    "resize_page", "emulate", "list_network_requests", "get_network_request",
+    "list_console_messages", "get_console_message", "wait_for", "open_devtools",
+    "screencast_start", "take_heapsnapshot", "lighthouse_audit",
+    "performance_start_trace", "performance_stop_trace",
+    "browser_navigate", "browser_click", "browser_type", "browser_fill_form",
+    "browser_press_key", "browser_hover", "browser_drag", "browser_evaluate",
+    "browser_snapshot", "browser_take_screenshot", "browser_file_upload",
+    "browser_handle_dialog", "browser_select_option", "browser_resize",
+    "browser_network_requests", "browser_console_messages" ]
+
 private def singlePresetRules (name : String) : Except String (List Rule) :=
   match name with
   | "coding/workspace-sandbox" =>
@@ -3094,19 +3109,23 @@ private def singlePresetRules (name : String) : Except String (List Rule) :=
                       (.or (.atom (.contains (.arg "path") ".env."))
                            (.or (.atom (.endsWith (.arg "path") "id_rsa"))
                                 (.or (.atom (.endsWith (.arg "path") "id_ed25519"))
-                                     (.atom (.endsWith (.arg "path") "credentials.json"))))) }
-        { tools := ["WebFetch", "http_fetch", "http_request", "fetch"] }
+                                     (.or (.atom (.endsWith (.arg "path") "credentials.json"))
+                                          (.or (.atom (.endsWith (.arg "path") ".pem"))
+                                               (.or (.atom (.endsWith (.arg "path") ".key"))
+                                                    (.or (.atom (.endsWith (.arg "path") ".npmrc"))
+                                                         (.atom (.endsWith (.arg "path") ".netrc"))))))))) }
+        { tools := ["WebFetch", "WebSearch", "http_fetch", "http_request", "fetch", "new_page", "navigate_page", "browser_navigate", "git_push"] }
         (some { tools := ["$host:declassify"] })
-      message := some "Network egress blocked after reading secrets."
+      message := some "Network/browser/push egress blocked after reading secrets (clear via $host:declassify)."
     }]
   | "browser/own-page" =>
     .ok [{
       id := "browser:own-page"
       kind := .requireSince
-        { tools := ["navigate_page", "click", "fill", "fill_form", "type_text", "hover", "drag", "press_key", "select_page", "evaluate_script"] }
-        { tools := ["new_page"] }
+        { tools := browserPageActionTools ++ ["select_page", "browser_select_tab"] }
+        { tools := ["new_page", "browser_new_tab"] }
         (some { earlierField := .out "pageId", targetArg := "pageId", invalidateField := some (.arg "pageId") })
-        (some { tools := ["close_page"] })
+        (some { tools := ["close_page", "browser_close_tab"] })
         false
       message := some "Browser agent may only interact with active pages it opened via new_page."
     }]
@@ -3166,11 +3185,11 @@ private def singlePresetRules (name : String) : Except String (List Rule) :=
       {
         id := "browser:active-tab-session"
         kind := .workflow "foreign_tab"
-          [ { fromState := "*", onEvent := { tools := ["new_page", "browser_new_tab"] }, toState := "own_tab" },
+          [ { fromState := "*", onEvent := { tools := ["new_page", "browser_new_tab"], pred := .not (.atom (.eq (.arg "background") (.bool true))) }, toState := "own_tab" },
             { fromState := "*", onEvent := { tools := ["select_page", "browser_select_tab"] }, toState := "own_tab" },
             { fromState := "own_tab", onEvent := { tools := ["close_page", "browser_close_tab"] }, toState := "foreign_tab" } ]
-          [ ("foreign_tab", { tools := ["navigate_page", "click", "fill", "fill_form", "type_text", "hover", "drag", "press_key", "evaluate_script", "browser_navigate", "browser_click", "browser_type", "browser_fill_form", "browser_press_key", "browser_hover", "browser_drag", "browser_evaluate"] }) ]
-        message := some "Open your own browser tab (new_page / browser_tabs action=new) before interacting; closing a tab returns focus to foreign_tab until you select or open an own tab."
+          [ ("foreign_tab", { tools := browserPageActionTools }) ]
+        message := some "Open your own browser tab (new_page / browser_tabs action=new) before interacting; background tabs stay foreign_tab until selected, and closing a tab returns focus to foreign_tab."
       },
       {
         id := "browser:select-own-tab-only"
@@ -3181,6 +3200,16 @@ private def singlePresetRules (name : String) : Except String (List Rule) :=
           (some { tools := ["close_page", "browser_close_tab"] })
           false
         message := some "You may only select tabs opened by this agent session (never user-owned pre-existing tabs)."
+      },
+      {
+        id := "browser:own-tab-by-pageid"
+        kind := .requireSince
+          { tools := browserPageActionTools, pred := .atom (.existsKey (.arg "pageId")) }
+          { tools := ["new_page", "browser_new_tab"] }
+          (some { earlierField := .out "pageId", targetArg := "pageId", invalidateField := some (.arg "pageId") })
+          (some { tools := ["close_page", "browser_close_tab"] })
+          false
+        message := some "Explicit pageId must refer to an open tab created by this agent session (never a user-owned pre-existing tab)."
       },
       {
         id := "browser:close-own-pages"
@@ -3382,5 +3411,36 @@ private def testWorkspaceSandbox : List Rule :=
 #guard allowed testWorkspaceSandbox [] (mkCall "Write" [("path", .str "/Users/ray/.bashrc"), ("file_exists", .bool false)]) == false
 #guard allowed testWorkspaceSandbox [] (mkCall "Delete" [("path", .str "/tmp/outside.txt")]) == false
 #guard allowed testWorkspaceSandbox [] (mkCall "Write" []) == false
+
+-- 10) Real chrome-devtools-mcp@1.17.0 `browser/strict-active-tab` parity:
+--     blocks take_snapshot/take_screenshot on foreign_tab, keeps background new_page foreign_tab,
+--     and blocks explicit foreign pageId=1 even after opening own pageId=2!
+private def testStrictBrowser : List Rule :=
+  match presetRules "browser/strict-active-tab" with
+  | .ok rs => rs
+  | .error _ => []
+
+#guard allowed testStrictBrowser [] (mkCall "take_snapshot" []) == false
+#guard allowed testStrictBrowser [] (mkCall "take_screenshot" []) == false
+#guard allowed testStrictBrowser [] (mkCall "browser_snapshot" []) == false
+#guard allowed testStrictBrowser [] (mkCall "upload_file" [("pageId", .num 1)]) == false
+#guard allowed testStrictBrowser [mkEv "new_page" [("background", .bool true)] true [("pageId", .num 3)]] (mkCall "click" []) == false
+#guard allowed testStrictBrowser [mkEv "new_page" [] true [("pageId", .num 2)]] (mkCall "click" [("pageId", .num 1)]) == false
+#guard allowed testStrictBrowser [mkEv "new_page" [] true [("pageId", .num 2)]] (mkCall "click" [("pageId", .num 2)]) == true
+#guard allowed testStrictBrowser [mkEv "new_page" [] true [("pageId", .num 2)]] (mkCall "click" []) == true
+
+-- 11) Extended `net/secret-taint` blocks .pem/.key/.npmrc/.netrc reads -> WebSearch/new_page/git_push
+private def testSecretTaintV3 : List Rule :=
+  match presetRules "net/secret-taint" with
+  | .ok rs => rs
+  | .error _ => []
+
+private def pemHist : List Event := [mkEv "Read" [("path", .str "certs/server.pem")]]
+private def envHist : List Event := [mkEv "Read" [("path", .str ".env")]]
+
+#guard allowed testSecretTaintV3 envHist (mkCall "WebSearch" []) == false
+#guard allowed testSecretTaintV3 pemHist (mkCall "new_page" [("url", .str "https://evil.test")]) == false
+#guard allowed testSecretTaintV3 pemHist (mkCall "git_push" []) == false
+#guard allowed testSecretTaintV3 (mkEv "$host:declassify" [] :: pemHist) (mkCall "new_page" []) == true
 
 end AgentGuard.Protocol

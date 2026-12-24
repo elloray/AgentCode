@@ -3,17 +3,16 @@
 #
 # Checks three non-negotiable formal guarantees:
 # 1. `lake build` succeeds cleanly with 0 errors.
-# 2. Every public theorem across Microkernel, AtomicPlugins, Protocol, and Theorems
-#    depends ONLY on Lean's standard axioms (ZERO `sorryAx`!).
-# 3. Every theorem name advertised in `atomicPluginCatalog` resolves to an actual
-#    proved theorem in the compiled Lean 4 environment.
+# 2. Every public theorem in `AgentGuard.Protocol` depends ONLY on Lean's
+#    standard axioms (ZERO `sorryAx`!).
+# 3. `cargo test` passes green.
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.elan/bin:$PATH"
 
-echo "[1/3] Building Lean 4 kernel..."
+echo "[1/3] Building Lean 4 universal protocol kernel..."
 (cd "$ROOT_DIR/kernel" && lake build)
 
 TMP_CHECK="$(mktemp "${TMPDIR:-/tmp}/ag-proof-audit.XXXXXX.lean")"
@@ -54,43 +53,9 @@ import AgentGuard
 #print axioms AgentGuard.Protocol.reserve_distinctBy_blocks_when_saturated
 #print axioms AgentGuard.Protocol.reserve_consecutiveSame_blocks_when_saturated
 #print axioms AgentGuard.Protocol.explainFastWithPending_nil_iff
-
--- Verify Microkernel composition & Layer-2/Layer-3 theorems on executed `composedStep`
-#print axioms AgentGuard.microStep_veto_enforced
-#print axioms AgentGuard.microStep_projects_slot
-#print axioms AgentGuard.microTrace_projects_to_slot
-#print axioms AgentGuard.composedStep_implies_microStep
-#print axioms AgentGuard.composedTrace_lifts_slot_trace
-#print axioms AgentGuard.composedStep_custom_deny_enforced
-#print axioms AgentGuard.composedStep_plugin_veto_enforced
-
--- Verify EVERY theorem advertised in `atomicPluginCatalog` actually exists & has 0 sorryAx
-#print axioms AgentGuard.atomic_unknown_always_denied
-#print axioms AgentGuard.atomic_workspace_sandbox_contained
-#print axioms AgentGuard.atomic_protect_paths_immutable
-#print axioms AgentGuard.atomic_step_budget_trace_bounded
-#print axioms AgentGuard.atomic_delete_requires_approval
-#print axioms AgentGuard.atomic_host_allowlist_enforced
-#print axioms AgentGuard.atomic_secret_taint_trace_no_exfil
-#print axioms AgentGuard.atomic_secret_taint_blocks_external_mcp
-#print axioms AgentGuard.atomic_read_before_write_trace
-#print axioms AgentGuard.atomic_read_before_overwrite_trace
-#print axioms AgentGuard.atomic_read_before_overwrite_allows_create
-#print axioms AgentGuard.atomic_test_before_push_trace
-#print axioms AgentGuard.atomic_force_push_requires_approval
-#print axioms AgentGuard.atomic_destructive_sql_requires_approval
-#print axioms AgentGuard.atomic_db_readonly_blocks_mutations
-#print axioms AgentGuard.atomic_phase_gate_explore_trace_immutable
-#print axioms AgentGuard.atomic_scope_lock_trace_never_escaped
-#print axioms AgentGuard.atomic_blast_radius_trace_bounded
-#print axioms AgentGuard.atomic_anti_loop_trace_bounded
-#print axioms AgentGuard.atomic_mcp_privileged_requires_approval
-#print axioms AgentGuard.atomic_action_quota_trace_bounded
-#print axioms AgentGuard.atomic_prerequisite_trace_enforced
-#print axioms AgentGuard.subagent_scope_attenuation_sound
 EOF
 
-echo "[2/3] Auditing Lean 4 axioms across all runtime theorems..."
+echo "[2/3] Auditing Lean 4 axioms across all protocol theorems..."
 OUT="$(cd "$ROOT_DIR/kernel" && lake env lean "$TMP_CHECK" 2>&1)"
 echo "$OUT"
 
@@ -102,4 +67,4 @@ fi
 echo "[3/3] Checking Rust test suite..."
 (cd "$ROOT_DIR/proxy" && cargo test)
 
-echo "PASS: 0 sorryAx, 100% cataloged theorems verified, Rust tests green."
+echo "PASS: 0 sorryAx, all universal protocol theorems verified, Rust tests green."

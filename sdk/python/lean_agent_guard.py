@@ -308,8 +308,8 @@ class LeanAgentGuard:
         require_sig: bool = False,
         all_sessions: bool = False,
     ) -> str:
-        """Run offline cryptographic + Lean 4 replay verification (`verify-protocol`)."""
-        cmd = [self.proxy_bin, "verify-protocol", "--workspace", self.workspace]
+        """Run offline cryptographic + Lean 4 replay verification (`verify`)."""
+        cmd = [self.proxy_bin, "verify", "--workspace", self.workspace]
         if self.agents_md:
             cmd.extend(["--agents-md", self.agents_md])
         if self.kernel_bin:

@@ -275,7 +275,7 @@ pub fn merge_claude_settings_json(
     };
 
     let guard_entry = json!({
-        "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|WebFetch|LS|Glob|Grep|mcp__.*",
+        "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|WebFetch|WebSearch|LS|Glob|Grep|mcp__.*",
         "hooks": [
             {
                 "type": "command",
@@ -324,7 +324,7 @@ pub fn merge_claude_settings_json(
         hook_command.replacen(" hook ", " post-hook ", 1)
     };
     let post_entry = json!({
-        "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|WebFetch|LS|Glob|Grep|mcp__.*",
+        "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|WebFetch|WebSearch|LS|Glob|Grep|mcp__.*",
         "hooks": [
             {
                 "type": "command",
@@ -538,6 +538,8 @@ pub fn merge_cursor_hooks_json(
         .ok_or("'hooks' in .cursor/hooks.json is not a JSON object")?;
 
     for event in [
+        "sessionStart",
+        "preCompact",
         "beforeShellExecution",
         "beforeMCPExecution",
         "beforeReadFile",
@@ -880,8 +882,8 @@ pub fn merge_codex_hooks_json(
         }
     }
 
-    // Stop + SessionStart hooks: Stop-Gate obligations + Turn-0 anti-compaction memory anchor!
-    for ev in ["Stop", "SessionStart"] {
+    // Stop + SessionStart + PreCompact hooks: Stop-Gate obligations + Turn-0 & post-compaction memory anchor!
+    for ev in ["Stop", "SessionStart", "PreCompact"] {
         let ev_arr = hooks_obj
             .entry(ev)
             .or_insert_with(|| json!([]))
@@ -1249,12 +1251,167 @@ pub fn run_doctor(
     Ok(())
 }
 
+/// One-command onboarding (`agents-lean setup [--write]`):
+/// 1) Ensures `AGENTS.md` exists with pure `agent-protocol` (+ auto-detected protected paths & `safe_commands`),
+/// 2) Auto-scans project & optional user MCP configs to discover real tools,
+/// 3) Wraps unwrapped stdio MCP servers & wires detected IDE/CLI harnesses (Claude / Codex / Cursor / Gemini),
+/// 4) Runs Lean 4 static audit + tool-name mismatch check.
+#[allow(clippy::too_many_arguments)]
+pub fn run_one_command_setup(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+    profile: &str,
+    write: bool,
+    portable: bool,
+    include_user: bool,
+) -> Result<(), String> {
+    println!("=== agents.lean One-Command Setup ===");
+    println!("Workspace : {}", workspace.display());
+    println!("Mode      : {}\n", if write { "WRITE" } else { "DRY-RUN (pass --write to apply)" });
+
+    // [1/4] AGENTS.md protocol contract
+    println!("[1/4] AGENTS.md protocol contract");
+    match crate::protocol::load_spec(workspace, agents_md)? {
+        Some(spec) => {
+            println!(
+                "  [OK  ] Found existing ```agent-protocol``` in '{}' (presets={:?}, custom_rules={}).",
+                spec.source.display(),
+                spec.presets,
+                spec.raw_rules.len()
+            );
+        }
+        None => {
+            if write {
+                run_init(workspace, profile, agents_md, false)?;
+            } else {
+                let paths = detect_workspace_protect_paths(workspace);
+                let cmds = detect_workspace_safe_commands(workspace);
+                println!(
+                    "  [PLAN] Would create AGENTS.md (profile='{profile}', protected_paths={paths:?}, safe_commands={cmds:?})."
+                );
+            }
+        }
+    }
+
+    // [2/4] Real MCP tool auto-discovery
+    println!("\n[2/4] Discovering real MCP tools");
+    let (sources, _tools, errors) =
+        crate::tool_discovery::inspect_all_workspace_mcp_configs(workspace, include_user);
+    if sources.is_empty() {
+        println!("  [INFO] No reachable MCP servers discovered yet.");
+    } else {
+        for s in &sources {
+            println!("  [SCAN] {s}");
+        }
+    }
+    for e in &errors {
+        println!("  [WARN] {e}");
+    }
+
+    // [3/4] Wrap stdio MCP servers + wire detected IDE/CLI harnesses
+    println!("\n[3/4] Wrapping MCP servers & wiring detected Agents");
+    let wrap_rep = crate::tool_discovery::wrap_workspace_mcp_configs(
+        workspace,
+        kernel_bin,
+        portable,
+        write,
+        include_user,
+    )?;
+    for s in &wrap_rep.wrapped {
+        println!("  [{}] MCP {s}", if write { "WRAP" } else { "PLAN" });
+    }
+    for s in &wrap_rep.already_wrapped {
+        println!("  [OK  ] MCP {s} (already guarded)");
+    }
+    for s in &wrap_rep.skipped_http {
+        println!("  [INFO] MCP {s}");
+    }
+
+    let user_home = crate::tool_discovery::user_home_dir();
+    let detect_dir = |name: &str| -> bool {
+        workspace.join(name).exists()
+            || (include_user
+                && user_home
+                    .as_ref()
+                    .map(|h| h.join(name).exists())
+                    .unwrap_or(false))
+    };
+    let mut detected_any = false;
+    if detect_dir(".claude") {
+        detected_any = true;
+        if write {
+            write_claude_settings(workspace, kernel_bin, portable)?;
+        } else {
+            println!("  [PLAN] Would wire Claude Code hooks (.claude/settings.json).");
+        }
+    }
+    if detect_dir(".codex") {
+        detected_any = true;
+        if write {
+            write_codex_settings(workspace, kernel_bin, portable)?;
+        } else {
+            println!("  [PLAN] Would wire OpenAI Codex CLI hooks (.codex/hooks.json + config.toml).");
+        }
+    }
+    if detect_dir(".cursor") {
+        detected_any = true;
+        if write {
+            write_cursor_settings(workspace, kernel_bin, portable)?;
+        } else {
+            println!("  [PLAN] Would wire Cursor hooks (.cursor/hooks.json + mcp.json).");
+        }
+    }
+    if detect_dir(".gemini") {
+        detected_any = true;
+        if write {
+            write_gemini_settings(workspace, kernel_bin, portable)?;
+        } else {
+            println!("  [PLAN] Would wire Gemini CLI hooks (.gemini/settings.json).");
+        }
+    }
+    if !detected_any {
+        println!("  [INFO] No IDE/CLI directory detected yet (wire manually via setup-claude / setup-codex / setup-cursor / setup-gemini --write).");
+    }
+
+    // [4/4] Lean 4 static audit + tool-name mismatch check
+    println!("\n[4/4] Lean 4 static audit & tool check");
+    if let Ok(Some(_spec)) = crate::protocol::load_spec(workspace, agents_md) {
+        let audit_v = crate::protocol::audit_spec(workspace, kernel_bin, agents_md)?;
+        let findings = audit_v["findings"].as_array().map(|a| a.len()).unwrap_or(0);
+        let rule_cnt = audit_v["rules"].as_array().map(|a| a.len()).unwrap_or(0);
+        if audit_v["ok"] == true && findings == 0 {
+            println!("  [OK  ] Lean 4 audit PASS ({rule_cnt} rule(s), 0 findings).");
+        } else {
+            println!("  [WARN] Lean 4 audit reported {findings} finding(s) — run 'agents-lean check'.");
+        }
+        let cat = crate::tool_discovery::load_catalog(workspace);
+        if !cat.tools.is_empty() {
+            let warns = crate::tool_discovery::check_rules_against_catalog(
+                workspace, kernel_bin, agents_md, &cat,
+            );
+            if warns.is_empty() {
+                println!("  [OK  ] Tool check PASS ({} discovered tool(s), 0 mismatches).", cat.tools.len());
+            } else {
+                for w in warns {
+                    println!("  [WARN] {w}");
+                }
+            }
+        }
+    } else if !write {
+        println!("  [INFO] Re-run with '--write' to create AGENTS.md and apply wiring, then verify with 'agents-lean doctor'.");
+    }
+
+    Ok(())
+}
+
 /// Prints a concise terminal cheat sheet for `AGENTS.md` ```agent-protocol``` syntax & daily commands.
 pub fn print_syntax_cheatsheet() {
     println!(
         r#"=== agents.lean Quick Syntax & Command Cheat Sheet ===
 
 1) ZERO-FRICTION START (Coding / Browser / WorkAgent)
+   agents-lean setup --write                 # 1 command: AGENTS.md + inspect-tools + wrap-mcp + IDE hooks + Lean audit
    agents-lean init [--profile coding|browser|work|minimal]
                                              # Generates pure ```agent-protocol``` AGENTS.md
    agents-lean inspect-tools                 # Auto-scans project + user MCP configs (~/.claude.json, ~/.cursor, ~/.codex, ~/.gemini)

@@ -120,6 +120,5 @@ esac
 
 echo ""
 echo "30-second Quick Start in any project:"
-echo "  agents-lean draft --protocol \"浏览器必须新开页面并在结束前关闭；改代码先读后写、结束前跑测试\" --out AGENTS.md"
-echo "  agents-lean setup-claude --write   # or: setup-codex / setup-cursor / setup-gemini --write"
+echo "  agents-lean setup --write"
 echo "  agents-lean doctor"
