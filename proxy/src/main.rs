@@ -16,6 +16,7 @@ mod report;
 mod safe_exec;
 mod sim;
 mod store;
+mod tool_discovery;
 mod watch;
 
 use agents_md::{compile_agents_md_str, load_policy_for_workspace};
@@ -34,74 +35,40 @@ use std::process::Command;
 use std::time::Instant;
 
 fn usage() -> &'static str {
-    "Usage:
-  Zero-Config Setup, Natural-Language Auto-Formalizer & Help:
-    agent-guard-proxy draft        [--workspace <DIR>] [--kernel <BIN>] [--from-file <FILE>] [--llm-prompt] [--out <FILE>] [--append] [\"<RULES_TEXT>\"]
-    agent-guard-proxy init         [--workspace <DIR>] [--profile <protocol|browser|work|coding|research|db-readonly|ops-strict|minimal>] [--global] [--out <FILE>] [--append]
-    agent-guard-proxy setup-claude [--workspace <DIR>] [--kernel <BIN>] [--write] [--portable]
-    agent-guard-proxy setup-codex  [--workspace <DIR>] [--kernel <BIN>] [--write] [--portable]
-    agent-guard-proxy setup-cursor [--workspace <DIR>] [--kernel <BIN>] [--write] [--portable]
-    agent-guard-proxy setup-gemini [--workspace <DIR>] [--kernel <BIN>] [--write] [--portable]
-    agent-guard-proxy doctor       [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
-    agent-guard-proxy syntax
+    "Usage (agents-lean / agent-guard-proxy — Universal Lean 4 Protocol for Any Agent):
 
-  Runtime Fence, Microkernel Plugins & Human Checkpoints (Zero-Daemon flock Store + Multi-Agent Hooks + MCP):
-    agent-guard-proxy hook         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--exit-code-on-deny]
-    agent-guard-proxy post-hook    [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>]
-    agent-guard-proxy stop-hook    [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--observe] [--exit-code-on-deny]
-    agent-guard-proxy session-anchor [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>]
-    agent-guard-proxy codex-hook   [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--exit-code-on-deny]
-    agent-guard-proxy cursor-hook  [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--exit-code-on-deny]
-    agent-guard-proxy gemini-hook  [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--exit-code-on-deny]
-    agent-guard-proxy exec         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--os-sandbox] [--observe] -- <CMD...>
-    agent-guard-proxy sandbox-profile [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>]
-    agent-guard-proxy watch        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--once]
-    agent-guard-proxy proxy        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--os-sandbox] [--observe] [--standalone] -- <MCP_CMD...>
-    agent-guard-proxy proxy-http   --listen <HOST:PORT> --upstream <HTTP(S)_URL> [--header <K:V>] [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe]
-    agent-guard-proxy keygen       [--out <KEY_FILE>] [--force]
-    agent-guard-proxy phase        [--workspace <DIR>] [--session <ID>] <unrestricted|explore|implement|verify|release>
-    agent-guard-proxy lock-scope   [--workspace <DIR>] [--session <ID>] <PATH...>
-    agent-guard-proxy unlock-scope [--workspace <DIR>] [--session <ID>]
-    agent-guard-proxy approve      [--workspace <DIR>] [--session <ID>] <APPROVAL_TAG>
-    agent-guard-proxy run-test     [--workspace <DIR>] [--session <ID>] -- <TEST_CMD...>
-    agent-guard-proxy record-milestone [--workspace <DIR>] [--session <ID>] <MILESTONE>
-    agent-guard-proxy run-milestone    [--workspace <DIR>] [--session <ID>] <MILESTONE> -- <CMD...>
-    agent-guard-proxy spawn-session    [--workspace <DIR>] --parent <PARENT_ID> --child <CHILD_ID> [<SCOPE_PATH...>]
-    agent-guard-proxy declassify   [--workspace <DIR>] [--session <ID>]
-    agent-guard-proxy continue-loop [--workspace <DIR>] [--session <ID>]
-    agent-guard-proxy extend-files [--workspace <DIR>] [--session <ID>] <EXTRA_FILES>
-    agent-guard-proxy status       [--workspace <DIR>] [--session <ID>]
-    agent-guard-proxy sessions     [--workspace <DIR>]
-    agent-guard-proxy reset        [--workspace <DIR>] [--session <ID>] [--clear-audit]
-    agent-guard-proxy verify-audit [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--agents-md <FILE>] [--audit-log <FILE>]
-    agent-guard-proxy verify-protocol [--workspace <DIR>] [--session <ID>] [--all-sessions] [--kernel <BIN>] [--agents-md <FILE>] [--audit-log <PROTOCOL_LOG>] [--any-policy] [--signing-key-file <FILE>] [--require-sig]
-    agent-guard-proxy check-protocol  [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
-    agent-guard-proxy preview-protocol [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
-    agent-guard-proxy suggest-rules   [--workspace <DIR>] [--session <ID>] [--audit-log <PROTOCOL_LOG>]
-    agent-guard-proxy anchor-git      [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--audit-log <PROTOCOL_LOG>] [--verify-trailer <TEXT>] [--signing-key-file <FILE>] [--require-sig]
-    agent-guard-proxy protocol-status [--workspace <DIR>] [--session <ID>] [--agents-md <FILE>] [--kernel <BIN>]
-    agent-guard-proxy protocol-signal [--workspace <DIR>] [--session <ID>] [--agent <ID>] [--agents-md <FILE>] [--kernel <BIN>] <SIGNAL> [key=val ...]
-    agent-guard-proxy protocol-spawn  [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>] --parent <P> --child <C>
-    agent-guard-proxy protocol-report [--workspace <DIR>] [--session <ID>] [--all-sessions] [--kernel <BIN>] [--format <md|html>] [--out <FILE>] [--audit-log <LOG>] [--signing-key-file <FILE>] [--require-sig]
-    agent-guard-proxy protocol-serve  [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
-    agent-guard-proxy protocol-presets [--kernel <BIN>]
-    agent-guard-proxy report       [--workspace <DIR>] [--session <ID>] [--format <md|html>] [--out <FILE>] [--agents-md <FILE>] [--audit-log <FILE>]
-    agent-guard-proxy daemon <status|start|stop> [--workspace <DIR>]   (zero-daemon compatibility helper)
+  Setup, Tool Discovery & Natural-Language Compiler:
+    agents-lean init          [--workspace <DIR>] [--profile <coding|browser|work|minimal>] [--out <FILE>] [--append]
+    agents-lean inspect-tools [--workspace <DIR>] [--url <HTTP(S)_URL>] [--header <K:V>] [-- <STDIO_MCP_CMD...>]
+    agents-lean draft         [--workspace <DIR>] [--llm] [--provider <ollama|openai|gemini|anthropic>] [--model <M>] [--from-file <FILE>] [--out <FILE>] [--append] [\"<RULES_TEXT>\"]
+    agents-lean check         [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
+    agents-lean presets       [--kernel <BIN>]
+    agents-lean setup-claude  [--workspace <DIR>] [--write] [--portable]
+    agents-lean setup-codex   [--workspace <DIR>] [--write] [--portable]
+    agents-lean setup-cursor  [--workspace <DIR>] [--write] [--portable]
+    agents-lean setup-gemini  [--workspace <DIR>] [--write] [--portable]
+    agents-lean doctor        [--workspace <DIR>] [--agents-md <FILE>]
+    agents-lean syntax
 
-  Policy Inspection, Simulation, Regression Gate & Demos:
-    agent-guard-proxy list-plugins      [--kernel <BIN>]
-    agent-guard-proxy list-presets      [--kernel <BIN>]
-    agent-guard-proxy check-policy      [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
-    agent-guard-proxy policy-diff       [--workspace <DIR>] [--kernel <BIN>] --base <OLD.md> --head <NEW.md>
-    agent-guard-proxy simulate          [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>] --trace <SCENARIO.json>
-    agent-guard-proxy repl              [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
-    agent-guard-proxy demo              [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
-    agent-guard-proxy demo-layers       [--workspace <DIR>] [--kernel <BIN>] --agents-md <FILE>
-    agent-guard-proxy demo-fence        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>]
-    agent-guard-proxy demo-long-horizon [--workspace <DIR>] [--kernel <BIN>]
-    agent-guard-proxy demo-microkernel  [--workspace <DIR>] [--kernel <BIN>]
-    agent-guard-proxy demo-v1           [--workspace <DIR>] [--kernel <BIN>]
-    agent-guard-proxy mock-mcp"
+  Runtime Enforcement (MCP Proxy, HTTP/SSE MCP Proxy, IDE/CLI Hooks & Shell Exec):
+    agents-lean proxy         [--workspace <DIR>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--os-sandbox] [--observe] -- <MCP_CMD...>
+    agents-lean proxy-http    --listen <HOST:PORT> --upstream <HTTP(S)_URL> [--header <K:V>] [--workspace <DIR>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe]
+    agents-lean exec          [--workspace <DIR>] [--session <ID>] [--agent <ID>] [--os-sandbox] [--observe] -- <CMD...>
+    agents-lean hook | post-hook | stop-hook | session-anchor | codex-hook | cursor-hook | gemini-hook
+
+  Daily Operations, Audit Replay & Proof Certificates:
+    agents-lean status        [--workspace <DIR>] [--session <ID>]
+    agents-lean sessions      [--workspace <DIR>]
+    agents-lean watch         [--workspace <DIR>] [--session <ID>] [--once]
+    agents-lean signal        [--workspace <DIR>] [--session <ID>] <SIGNAL> [key=val ...]
+    agents-lean reset         [--workspace <DIR>] [--session <ID>]
+    agents-lean verify        [--workspace <DIR>] [--session <ID>] [--all-sessions] [--require-sig] [--signing-key-file <FILE>]
+    agents-lean report        [--workspace <DIR>] [--session <ID>] [--all-sessions] [--format <md|html>] [--out <FILE>] [--require-sig]
+    agents-lean keygen        [--out <KEY_FILE>] [--force]
+    agents-lean simulate      [--workspace <DIR>] [--agents-md <FILE>] --trace <SCENARIO.json>
+    agents-lean policy-diff   [--workspace <DIR>] --base <OLD.md> --head <NEW.md>
+    agents-lean suggest-rules [--workspace <DIR>] [--session <ID>]
+    agents-lean anchor-git    [--workspace <DIR>] [--session <ID>] [--verify-trailer <TEXT>] [--require-sig]"
 }
 
 fn main() {
@@ -269,6 +236,11 @@ fn main() {
     let result = match args[0].as_str() {
         "draft" => cmd_draft(&args[1..]),
         "init" => cmd_init(&args[1..]),
+        "inspect-tools" => cmd_inspect_tools(&args[1..]),
+        "check" => cmd_check(&args[1..]),
+        "verify" => cmd_verify_protocol(&args[1..]),
+        "signal" => cmd_protocol_signal(&args[1..]),
+        "presets" => cmd_protocol_presets(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
         "syntax" => {
             cli_ux::print_syntax_cheatsheet();
@@ -367,12 +339,15 @@ struct CommonFlags {
     exit_code_on_deny: bool,
     write: bool,
     append: bool,
+    llm: bool,
     llm_prompt: bool,
+    provider: Option<String>,
+    model: Option<String>,
+    url: Option<String>,
     protocol_mode: bool,
     os_sandbox: bool,
     observe: bool,
     once: bool,
-    global: bool,
     portable: bool,
     any_policy: bool,
     all_sessions: bool,
@@ -412,12 +387,15 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
     let mut exit_code_on_deny = false;
     let mut write = false;
     let mut append = false;
+    let mut llm = false;
     let mut llm_prompt = false;
+    let mut provider: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut url: Option<String> = None;
     let mut protocol_mode = false;
     let mut os_sandbox = false;
     let mut observe = false;
     let mut once = false;
-    let mut global = false;
     let mut portable = false;
     let mut any_policy = false;
     let mut all_sessions = false;
@@ -576,12 +554,36 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
             "--exit-code-on-deny" => exit_code_on_deny = true,
             "--write" => write = true,
             "--append" => append = true,
+            "--llm" => llm = true,
             "--llm-prompt" => llm_prompt = true,
+            "--provider" => {
+                i += 1;
+                provider = Some(
+                    args.get(i)
+                        .ok_or("missing value for --provider")?
+                        .to_string(),
+                );
+            }
+            "--model" => {
+                i += 1;
+                model = Some(
+                    args.get(i)
+                        .ok_or("missing value for --model")?
+                        .to_string(),
+                );
+            }
+            "--url" => {
+                i += 1;
+                url = Some(
+                    args.get(i)
+                        .ok_or("missing value for --url")?
+                        .to_string(),
+                );
+            }
             "--protocol" => protocol_mode = true,
             "--os-sandbox" => os_sandbox = true,
             "--observe" => observe = true,
             "--once" => once = true,
-            "--global" => global = true,
             "--portable" => portable = true,
             "--any-policy" => any_policy = true,
             "--all-sessions" => all_sessions = true,
@@ -657,12 +659,15 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
         exit_code_on_deny,
         write,
         append,
+        llm,
         llm_prompt,
+        provider,
+        model,
+        url,
         protocol_mode,
         os_sandbox,
         observe,
         once,
-        global,
         portable,
         any_policy,
         all_sessions,
@@ -797,18 +802,27 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
         );
     };
 
-    let use_protocol = flags.protocol_mode || nl_draft::should_auto_protocol(&input_text);
     if flags.llm_prompt {
-        if use_protocol {
-            protocol::print_protocol_llm_prompt(&input_text);
-        } else {
-            nl_draft::print_llm_draft_prompt(&input_text);
+        protocol::print_protocol_llm_prompt(&input_text);
+        let cat = tool_discovery::load_catalog(&flags.workspace);
+        if !cat.tools.is_empty() {
+            println!("\n{}", tool_discovery::format_catalog_for_prompt(&cat));
         }
         return Ok(());
     }
 
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
-    if use_protocol {
+    if flags.llm {
+        nl_draft::run_llm_protocol_draft_and_verify(
+            &input_text,
+            &flags.workspace,
+            &kernel_bin,
+            flags.provider.as_deref(),
+            flags.model.as_deref(),
+            flags.out_file.as_deref(),
+            flags.append,
+        )
+    } else {
         nl_draft::run_protocol_draft_and_verify(
             &input_text,
             &flags.workspace,
@@ -816,15 +830,108 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
             flags.out_file.as_deref(),
             flags.append,
         )
+    }
+}
+
+/// Active/cached real agent tool inspector (`agents-lean inspect-tools`).
+fn cmd_inspect_tools(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let discovered = if let Some(ref url) = flags.url {
+        let tools = tool_discovery::inspect_http_mcp_tools(&flags.workspace, url, &flags.headers)?;
+        println!(
+            "=== agents.lean Discovered Real Tools (HTTP MCP: {url}) ==="
+        );
+        tools
+    } else if !flags.upstream.is_empty() {
+        let tools = tool_discovery::inspect_stdio_mcp_tools(&flags.workspace, &flags.upstream)?;
+        println!(
+            "=== agents.lean Discovered Real Tools (stdio MCP: {}) ===",
+            flags.upstream.join(" ")
+        );
+        tools
     } else {
-        nl_draft::run_draft_and_verify(
-            &input_text,
+        let cat = tool_discovery::load_catalog(&flags.workspace);
+        println!(
+            "=== agents.lean Cached Real Agent Tools ({}) ===",
+            flags.workspace.display()
+        );
+        cat.tools.into_values().collect()
+    };
+
+    if discovered.is_empty() {
+        println!("No tools discovered/cached yet.");
+        println!("Usage:");
+        println!("  agents-lean inspect-tools -- <STDIO_MCP_CMD...>");
+        println!("  agents-lean inspect-tools --url <HTTP_MCP_URL>");
+        return Ok(());
+    }
+
+    for t in &discovered {
+        let args_str = if t.arg_keys.is_empty() {
+            "()".to_string()
+        } else {
+            format!("({})", t.arg_keys.join(", "))
+        };
+        if t.description.is_empty() {
+            println!("  - {}{args_str}", t.name);
+        } else {
+            println!("  - {}{args_str}  -- {}", t.name, t.description);
+        }
+    }
+    println!("\nCached {} tool(s) for workspace '{}'.", discovered.len(), flags.workspace.display());
+
+    // Automatically check AGENTS.md rules against the discovered tool catalog!
+    if let Ok(kb) = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace) {
+        let cat = tool_discovery::load_catalog(&flags.workspace);
+        let warns = tool_discovery::check_rules_against_catalog(
+            &flags.workspace,
+            &kb,
+            flags.agents_md.as_deref(),
+            &cat,
+        );
+        if warns.is_empty() {
+            println!("[OK  ] AGENTS.md rule check: 0 tool-name mismatches against discovered tools.");
+        } else {
+            println!("\n[WARN] AGENTS.md tool-name mismatch(es) detected:");
+            for w in warns {
+                println!("  - {w}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Unified single-command check (`agents-lean check`):
+/// 1. Lean 4 static audit (`protocolAudit`),
+/// 2. Live counterexample preview (`preview-protocol`),
+/// 3. Discovered real agent tool-name mismatch check!
+fn cmd_check(args: &[String]) -> Result<(), String> {
+    cmd_check_protocol(args)?;
+    let flags = parse_common_flags(args)?;
+    let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
+
+    let cat = tool_discovery::load_catalog(&flags.workspace);
+    if !cat.tools.is_empty() {
+        let warns = tool_discovery::check_rules_against_catalog(
             &flags.workspace,
             &kernel_bin,
-            flags.out_file.as_deref(),
-            flags.append,
-        )
+            flags.agents_md.as_deref(),
+            &cat,
+        );
+        if warns.is_empty() {
+            println!(
+                "Tool Match    : OK (checked against {} discovered real agent tool(s))",
+                cat.tools.len()
+            );
+        } else {
+            println!("Tool Match    : WARNING ({} mismatch(es) against discovered real tools):", warns.len());
+            for w in warns {
+                println!("  [WARN] {w}");
+            }
+        }
     }
+    println!();
+    cmd_preview_protocol(args)
 }
 
 fn cmd_phase(args: &[String]) -> Result<(), String> {
@@ -1010,6 +1117,11 @@ fn cmd_spawn_session(args: &[String]) -> Result<(), String> {
 
 fn cmd_report(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
+    if flags.all_sessions
+        || protocol::load_spec(&flags.workspace, flags.agents_md.as_deref())?.is_some()
+    {
+        return cmd_protocol_report(args);
+    }
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
     let audit_path = resolve_audit(&flags)?;
     let compiled = load_policy_for_workspace(&flags.workspace, flags.agents_md.as_deref())?;
@@ -1167,6 +1279,9 @@ fn cmd_extend_files(args: &[String]) -> Result<(), String> {
 
 fn cmd_status(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
+    if protocol::load_spec(&flags.workspace, flags.agents_md.as_deref())?.is_some() {
+        return cmd_protocol_status(args);
+    }
     let mut store = open_store(&flags)?;
     let st = store.status()?;
     println!(
@@ -1178,6 +1293,33 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
 
 fn cmd_sessions(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
+    let proto_logs = protocol::list_workspace_protocol_logs(&flags.workspace)?;
+    if !proto_logs.is_empty()
+        || protocol::load_spec(&flags.workspace, flags.agents_md.as_deref())?.is_some()
+    {
+        let items: Vec<Value> = proto_logs
+            .into_iter()
+            .map(|(sid, path)| {
+                let entries = protocol::read_protocol_entries(&path)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                json!({
+                    "session": sid,
+                    "entries": entries,
+                    "log": path.display().to_string(),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "workspace": flags.workspace.display().to_string(),
+                "sessions": items,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
     let mut store = open_store(&flags)?;
     let resp = store.list_sessions()?;
     println!(
@@ -1189,9 +1331,15 @@ fn cmd_sessions(args: &[String]) -> Result<(), String> {
 
 fn cmd_reset(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
-    let mut store = open_store(&flags)?;
-    let resp = store.reset(flags.clear_audit)?;
-    println!("Reset fence session:\n{resp}");
+    let proto_res = protocol::reset_session(&flags.workspace, flags.session.as_deref())?;
+    // Also clean legacy FenceStore silently if present so nothing stale ever remains.
+    if let Ok(mut store) = open_store(&flags) {
+        let _ = store.reset(flags.clear_audit);
+    }
+    println!(
+        "Reset session cleanly:\n{}",
+        serde_json::to_string_pretty(&proto_res).map_err(|e| e.to_string())?
+    );
     Ok(())
 }
 
@@ -1633,7 +1781,6 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
         &flags.profile,
         flags.out_file.as_deref(),
         flags.append,
-        flags.global,
     )
 }
 
@@ -1643,8 +1790,6 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
         &flags.workspace,
         flags.kernel.as_deref(),
         flags.agents_md.as_deref(),
-        flags.socket.as_deref(),
-        flags.audit_log.as_deref(),
     )
 }
 

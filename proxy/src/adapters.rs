@@ -176,7 +176,20 @@ pub fn normalize_tool_name(raw: &str, aliases: &BTreeMap<String, String>) -> Str
     if let Some(mapped) = aliases.get(stripped) {
         return mapped.clone();
     }
-    stripped.to_string()
+    // Canonicalize ubiquitous cross-agent file/web tool names (user `alias:` always wins above!)
+    match stripped {
+        "read_file" | "read_text_file" | "view_file" | "ReadFile" => "Read".to_string(),
+        "edit_file"
+        | "replace"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "str_replace_editor"
+        | "EditFile" => "Edit".to_string(),
+        "write_file" | "write_to_file" | "create_file" | "WriteFile" => "Write".to_string(),
+        "delete_file" | "remove_file" | "DeleteFile" => "Delete".to_string(),
+        "web_fetch" | "fetch_url" => "WebFetch".to_string(),
+        _ => stripped.to_string(),
+    }
 }
 
 pub fn normalize_arg_key(key: &str) -> String {
@@ -246,10 +259,14 @@ pub fn build_canonical_call(
 ) -> Value {
     let mut args = Map::new();
     flatten_scalars(input, "", 0, &mut args);
+    // Security: NEVER trust LLM-supplied `file_exists`; only the host filesystem sets it!
+    args.remove("file_exists");
 
+    let mut raw_target_path: Option<String> = None;
     if let Some(obj) = input.as_object() {
         for key in PATH_KEYS {
             if let Some(raw) = obj.get(key).and_then(|v| v.as_str()) {
+                raw_target_path = Some(raw.to_string());
                 match normalize_path_value(raw, base, workspace) {
                     Ok(p) => {
                         args.insert("path".to_string(), json!(p));
@@ -264,6 +281,22 @@ pub fn build_canonical_call(
     }
 
     let mut tool = normalize_tool_name(tool_name, &adapter.aliases);
+
+    // Host ground-truth existence check for `Write`: distinguishes brand-new file creation
+    // (`file_exists = false`) from overwriting an existing file/symlink (`file_exists = true`)
+    // so `coding/read-before-edit` never deadlocks new-file creation while failing closed on overwrites!
+    if tool == "Write" {
+        if let Some(ref raw_p) = raw_target_path {
+            let p = Path::new(raw_p);
+            let resolved = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base.join(p)
+            };
+            let exists = resolved.exists() || resolved.symlink_metadata().is_ok();
+            args.insert("file_exists".to_string(), json!(exists));
+        }
+    }
 
     // Playwright MCP canonicalization: split overloaded `browser_tabs(action=new|select|close, index=N)`
     // into explicit lifecycle tools matching Lean 4 `browser/strict-active-tab` rules!
@@ -666,6 +699,35 @@ mod tests {
         assert_eq!(edit_call["tool"], "Edit");
         assert_eq!(read_call["args"]["path"], edit_call["args"]["path"]);
         assert_eq!(read_call["args"]["path"], "src/auth/login.rs");
+
+        // Brand-new Write sets host-derived `file_exists = false` and strips any LLM spoofing!
+        let existing_file = ws.join(format!("ag-exists-test-{}.txt", std::process::id()));
+        std::fs::write(&existing_file, "hi").unwrap();
+        let w_exist = build_canonical_call(
+            "write_file",
+            &json!({"file_path": existing_file.to_string_lossy(), "file_exists": false}),
+            &ws,
+            &ws,
+            &cfg,
+        );
+        assert_eq!(w_exist["tool"], "Write");
+        assert_eq!(w_exist["args"]["file_exists"], true);
+        let _ = std::fs::remove_file(&existing_file);
+
+        let w_new = build_canonical_call(
+            "write_file",
+            &json!({"file_path": existing_file.to_string_lossy()}),
+            &ws,
+            &ws,
+            &cfg,
+        );
+        assert_eq!(w_new["tool"], "Write");
+        assert_eq!(w_new["args"]["file_exists"], false);
+
+        // Cross-agent file tool canonicalization (Gemini/Cursor/MCP FS)
+        assert_eq!(normalize_tool_name("read_text_file", &cfg.aliases), "Read");
+        assert_eq!(normalize_tool_name("replace_file_content", &cfg.aliases), "Edit");
+        assert_eq!(normalize_tool_name("view_file", &cfg.aliases), "Read");
     }
 
     #[test]

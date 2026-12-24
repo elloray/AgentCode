@@ -29,18 +29,18 @@ System prompts and plain `AGENTS.md` files are soft suggestions. After 20–50 t
 
 **agents.lean** moves deterministic rules **out of the prompt and into a compiled Lean 4 runtime engine** sitting on the tool boundary (Claude Code / Codex CLI / Cursor / Gemini CLI hooks, bidirectional MCP proxy, CLI wrapper, or Python / TypeScript SDK):
 
-- **100% Domain-Independent 6-Primitive Universal Protocol Algebra + Tool Globs & Composite Bindings** ([`Protocol.lean`](kernel/AgentGuard/Protocol.lean)): Express rules for **any** agent with 6 orthogonal primitives — `requireSince` (with **single or multi-field composite bindings**, invalidation, `consume_once`, & `valid_for_secs` TTL), `forbidAfter` (global & composite entity-scoped taint isolation), `workflow`, `limit` (`total` / `distinct_by` / `consecutive_same` / `sum_of` budgets), `deny`, and **`obligate` (Stop-Gate)** — plus native **tool-name globs** (`slack_*`, `*_delete`) and **`browser/strict-active-tab`** for real Chrome DevTools & Playwright MCP implicit active-tab safety.
+- **100% Domain-Independent 6-Primitive Universal Protocol Algebra + Tool Globs & Composite Bindings** ([`Protocol.lean`](kernel/AgentGuard/Protocol.lean)): Express rules for **any** agent with 6 orthogonal primitives — `requireSince` (with **single or multi-field composite bindings**, invalidation, `consume_once`, & `valid_for_secs` TTL), `forbidAfter` (global & composite entity-scoped taint isolation), `workflow`, `limit` (`total` / `distinct_by` / `consecutive_same` / `sum_of` budgets), `deny`, and **`obligate` (Stop-Gate)** — plus native **tool-name globs** (`slack_*`, `*_delete`), host-verified **new-file creation support** in `coding/read-before-edit` (brand-new `Write` succeeds without deadlock while overwriting existing files remains 100% Lean-gated, with anti-spoofing and automatic `read_file`/`edit_file`/`write_file` normalization), and **`browser/strict-active-tab`** for real Chrome DevTools & Playwright MCP active-tab safety.
+- **Automatic Real Agent Tool Discovery + Closed-Loop NL Compiler (`inspect-tools` & `draft --llm`)**:
+  - Stop guessing tool names in the dark: passively captures real MCP `tools/list` schemas through `proxy` / `proxy-http` or actively inspects any stdio/HTTP MCP server via `agents-lean inspect-tools`; immediately flags mismatched tool names in `AGENTS.md` with `did you mean:` suggestions.
+  - `agents-lean draft` compiles arbitrary-domain CN/EN prose directly into ```` ```agent-protocol ```` offline (e.g., `before deploy_k8s require helm_diff; deny slack_*; limit run_migration to 2`); add `--llm` (`ollama` / `openai` / `gemini` / `anthropic`) to inject discovered real tools and run a **3-round Lean 4 error-feedback self-repair loop** (fail-closed — refuses to write until Lean 4 passes).
 - **Turn-0 Anti-Compaction Anchors + stdio & Streamable HTTP/SSE MCP Proxies + OS Sandboxing**:
   - `setup-claude` / `setup-codex` / `setup-gemini` automatically wire **`SessionStart` / `PreCompact` / `PreCompress` (`session-anchor`)** AND **`Stop` / `AfterAgent`** hooks — injecting the Lean 4 Ground-Truth State Snapshot on Turn 0 right after compaction so the agent never wakes up amnesiac.
   - Guard local stdio MCP (`proxy`, with optional `--os-sandbox` isolating untrusted local MCP servers inside macOS Seatbelt / Linux Landlock) AND remote HTTP/HTTPS/SSE MCP servers (`proxy-http`, zero new dependencies, auto-injecting `guard_status` / `guard_checklist`).
 - **One-Command Host Keygen + Multi-Agent Cross-Session Lineage Verification**:
   - `agents-lean keygen` creates a `0600` local signing key (`~/.agent-guard/signing.key`) automatically signing every log entry (`sig`) and operator `$host:*` signal (`hostSig`) with RFC 2104 HMAC-SHA256.
-  - `verify-protocol --all-sessions` and `protocol-report --all-sessions` verify every session log AND cryptographically check parent → child `inheritedFrom` prefixes across multi-agent swarms, with Git commit anchoring (`anchor-git`).
-- **Lean-Driven OS-Level Sandbox Enforcement (`--os-sandbox`)** ([`os_sandbox.rs`](proxy/src/os_sandbox.rs)): Compiles live Lean 4 state (`phase`, `lockedScopes`, `protectedPaths`, `secretTainted`) directly into **macOS Seatbelt (`/usr/bin/sandbox-exec`)** or **Linux Landlock LSM** (with protected-path directory subtraction and strict fail-closed network isolation) so child processes launched via `exec --os-sandbox` cannot bypass Lean decisions even through raw Python/C syscalls.
-- **Unified `agent-protocol` Developer Workflows + Anti-Compaction + World-Sync**:
-  - `draft --protocol` (CN/EN auto-formalizer for browser/work/obligation contracts), `policy-diff` (CI regression gate for `agent-protocol` & `agent-guard`), `watch` (live cockpit tailing protocol logs & hot-unblocking paused approvals with `y`), `simulate` (JSON trace + Stop-Gate dry-run simulator), `preview-protocol` (live Lean 4 counterexamples), and `suggest-rules`.
-  - **Deterministic Working-Memory Anchor (`context_anchor: true`)** + **World-Sync File SHA-256 Probe** + **Virtual MCP Introspection (`guard_status` / `guard_checklist`)**.
-- **Full Coding Security Microkernel Preserved**: Continues to support all 20 composable `agent-guard` OS/Safe-Exec plugins (workspace sandbox, protected paths, secret taint across Bash/HTTP/MCP, phase gates, scope locks, subagent attenuation).
+  - `verify --all-sessions` and `report --all-sessions` verify every session log AND cryptographically check parent → child `inheritedFrom` prefixes across multi-agent swarms, with Git commit anchoring (`anchor-git`).
+- **Streamlined Single-Surface `agent-protocol` CLI**:
+  - One unified command set (`init`, `inspect-tools`, `draft [--llm]`, `check`, `status`, `sessions`, `signal`, `reset`, `verify`, `report`, `watch`, `simulate`, `policy-diff`, `doctor`) backed by **World-Sync file SHA-256 drift detection** and **Lean-driven macOS Seatbelt / Linux Landlock OS sandboxing**.
 
 | | Prompt-Only `AGENTS.md` | Regex / Single-Step Filters | **agents.lean** |
 | :--- | :--- | :--- | :--- |
@@ -90,12 +90,19 @@ git clone https://github.com/elloray/agents.lean.git && cd agents.lean
 Start from ready-made bilingual templates ([`examples/AGENTS.protocol.md`](examples/AGENTS.protocol.md) / [`examples/AGENTS.protocol.zh-CN.md`](examples/AGENTS.protocol.zh-CN.md)), or preview rules immediately:
 
 ```sh
-# After install, use the concise `agents-lean` alias (symlink to `agent-guard-proxy`)
-agents-lean draft --protocol "Open own browser page and close tabs before stopping; read before edit and test before stop" --out AGENTS.md
-agents-lean init --profile protocol # Or --profile browser / work to scaffold agent-protocol
-agents-lean protocol-presets        # List all 14 universal presets (incl. Stop-Gate & browser/strict-active-tab)
-agents-lean check-protocol          # Lean 4 static audit (catches deadlocks/duplicates)
-agents-lean preview-protocol        # Run live Lean 4 [WILL BLOCK] / [WILL ALLOW] examples!
+# 1) Optional: inspect your Agent / MCP server's REAL tools & parameter schemas
+agents-lean inspect-tools -- npx -y chrome-devtools-mcp@latest
+# Or remote HTTP MCP: agents-lean inspect-tools --url https://mcp.example.com/mcp
+
+# 2) Compile arbitrary-domain natural language into ```agent-protocol``` + Lean 4 audit
+agents-lean draft "Before deploy_k8s require helm_diff; deny slack_*; open own browser page and close tabs before stopping" --out AGENTS.md
+# Or use closed-loop LLM + discovered tools + 3-round Lean 4 error self-repair:
+agents-lean draft --llm --provider ollama "Complex custom workflow rules..." --out AGENTS.md
+
+# Or scaffold directly (coding | browser | work | minimal — all pure agent-protocol)
+agents-lean init                    # Default: coding (auto-protects detected lockfiles/migrations/CI)
+agents-lean presets                 # List all 14 universal presets
+agents-lean check                   # All-in-one: Lean 4 static audit + real tool match + live counterexamples!
 ```
 
 ### 3. Connect Any Agent Runtime (with `Stop` Hooks & Remote HTTP/SSE MCP)
@@ -233,18 +240,19 @@ guard.close();
 ## Live Controls, Git Anchoring & Audit
 
 ```sh
-# 1. Live cockpit (tails protocol logs + pending wait_approval_secs; press `y` to hot-unblock, `t` for test_pass)
+# 1. Live cockpit, state inspection, host signals & clean session reset
 agents-lean watch --session s1
-agents-lean protocol-status --session s1
-agents-lean protocol-signal --session s1 --agent operator approve
-agents-lean protocol-spawn --parent s1 --child sub-1         # Child inherits parent taint/state
+agents-lean status --session s1
+agents-lean sessions
+agents-lean signal --session s1 approve                      # Record trusted $host:approve signal
+agents-lean reset --session s1                               # Cleanly clears protocol log, FastState & pending approvals
 
 # 2. One-command keygen + HMAC-SHA256 verification + multi-agent cross-session lineage + CI gate + simulator
 agents-lean keygen                                           # Creates ~/.agent-guard/signing.key (auto-loaded)
-agents-lean verify-protocol --session s1 --require-sig       # Single-session chain + HMAC + 100% Lean 4 replay
-agents-lean verify-protocol --all-sessions --require-sig     # Multi-agent cross-session + parent->child lineage check!
-agents-lean protocol-report --all-sessions --format html --out team-cert.html
-agents-lean policy-diff --base old.md --head AGENTS.md       # CI gate blocking agent-protocol / agent-guard regressions
+agents-lean verify --session s1 --require-sig                # Single-session chain + HMAC + 100% Lean 4 replay
+agents-lean verify --all-sessions --require-sig              # Multi-agent cross-session + parent->child lineage check!
+agents-lean report --all-sessions --format html --out team-cert.html
+agents-lean policy-diff --base old.md --head AGENTS.md       # CI gate blocking agent-protocol regressions
 agents-lean simulate --trace scenario.json                   # Offline scenario + Stop-Gate dry-run simulator
 agents-lean suggest-rules --session s1
 

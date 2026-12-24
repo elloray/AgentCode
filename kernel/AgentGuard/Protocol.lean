@@ -3028,12 +3028,13 @@ private def singlePresetRules (name : String) : Except String (List Rule) :=
     .ok [{
       id := "coding:read-before-edit"
       kind := .requireSince
-        { tools := ["Edit", "MultiEdit", "Write"] }
+        { tools := ["Edit", "MultiEdit", "Write"],
+          pred := .not (.atom (.eq (.arg "file_exists") (.bool false))) }
         { tools := ["Read"] }
         (some { earlierField := .arg "path", targetArg := "path", invalidateField := some (.arg "path") })
         (some { tools := ["$host:file_changed"] })
         false
-      message := some "Read existing files before editing them (re-read if modified externally)."
+      message := some "Read existing files before editing or overwriting them (brand-new files do not require a prior Read; re-read if modified externally)."
     }]
   | "work/verifier-gate" =>
     .ok [{
@@ -3347,5 +3348,16 @@ private def cHist : List Event :=
 #guard allowed [testCompositeBind] cHist (mkCall "edit_doc" [("tenantId", .str "other"), ("docId", .str "d1")]) == false
 #guard allowed [testCompositeBind] cHist (mkCall "edit_doc" [("tenantId", .str "acme"), ("docId", .str "d2")]) == false
 #guard checkFast [testCompositeBind] (replayFast [testCompositeBind] cHist) (mkCall "edit_doc" [("tenantId", .str "other"), ("docId", .str "d1")]) == false
+
+-- 8) New-file creation (`file_exists = false`) allowed without prior Read, while existing overwrite blocked!
+private def testReadBeforeOverwrite : List Rule :=
+  match presetRules "coding/read-before-edit" with
+  | .ok rs => rs
+  | .error _ => []
+
+#guard allowed testReadBeforeOverwrite [] (mkCall "Write" [("path", .str "src/new.rs"), ("file_exists", .bool false)]) == true
+#guard allowed testReadBeforeOverwrite [] (mkCall "Write" [("path", .str "src/old.rs"), ("file_exists", .bool true)]) == false
+#guard allowed testReadBeforeOverwrite [] (mkCall "Write" [("path", .str "src/unknown.rs")]) == false
+#guard allowed testReadBeforeOverwrite [mkEv "Read" [("path", .str "src/old.rs")]] (mkCall "Write" [("path", .str "src/old.rs"), ("file_exists", .bool true)]) == true
 
 end AgentGuard.Protocol

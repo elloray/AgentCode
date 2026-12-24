@@ -1,11 +1,18 @@
 use crate::agents_md::compile_agents_md_str;
 use crate::canonicalizer::extract_http_host;
 use crate::cli_ux::detect_workspace_protect_paths;
+use crate::http_mcp::parse_raw_http_response;
 use crate::kernel_client::KernelClient;
 use crate::protocol;
 use crate::safe_exec::validate_safe_command_prefix;
+use crate::tool_discovery;
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Traceability entry mapping a user's natural-language clause to the generated rule and Lean 4 theorem.
 #[derive(Debug, Clone)]
@@ -453,6 +460,7 @@ fn push_unique(vec: &mut Vec<String>, item: String) {
 /// Deterministically analyze natural-language rules (Chinese and/or English) and compile
 /// them into a structured, human-readable `AGENTS.md` ```agent-guard``` contract with
 /// full intent → rule → Lean 4 theorem traceability.
+#[allow(dead_code)]
 pub fn draft_policy_from_nl(text: &str, workspace: &Path) -> DraftResult {
     let clauses = split_clauses(text);
     let full_lower = text.to_ascii_lowercase();
@@ -1383,6 +1391,7 @@ pub fn draft_policy_from_nl(text: &str, workspace: &Path) -> DraftResult {
 /// Prints a precision-crafted prompt for any external LLM (Claude / GPT / Gemini) to translate
 /// arbitrarily complex business requirements into an `AGENTS.md` ```agent-guard``` contract,
 /// which the user then verifies fail-closed with `agent-guard-proxy check-policy`.
+#[allow(dead_code)]
 pub fn print_llm_draft_prompt(requirements: &str) {
     println!(
         r#"=== Copy this prompt to Claude / GPT / Gemini, then verify with `agent-guard-proxy check-policy` ===
@@ -1430,6 +1439,7 @@ so the compiled Lean 4 kernel mathematically checks syntax, monotonic hardening,
 }
 
 /// Full natural-language drafting + automatic 2-stage Fail-Closed Rust & Lean 4 self-check pipeline!
+#[allow(dead_code)]
 pub fn run_draft_and_verify(
     input_text: &str,
     workspace: &Path,
@@ -1555,6 +1565,7 @@ pub fn run_draft_and_verify(
 
 /// Returns true when natural-language input references universal protocol / browser / WorkAgent /
 /// obligation / spend-budget / TTL concepts that map directly to ```` ```agent-protocol ````.
+#[allow(dead_code)]
 pub fn should_auto_protocol(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     contains_any(
@@ -1963,15 +1974,179 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                 }
             }
         }
+
+        // 14. Arbitrary-domain generic tool rules (works for ANY MCP / Coding / Browser / WorkAgent tool!)
+        let tool_toks = extract_tool_tokens(clause);
+
+        // 14a. Generic prerequisite: `调用 A 前必须先调用 B` / `before A require B` / `require B before A`
+        if tool_toks.len() >= 2
+            && !contains_any(&low, &["改", "编辑", "before editing", "before modifying"])
+        {
+            if let Some((target_tool, need_tool)) = split_generic_before_require(clause) {
+                let id = format!(
+                    "require-{}-before-{}",
+                    slugify(&need_tool),
+                    slugify(&target_tool)
+                );
+                if seen_ids.insert(id.clone()) {
+                    custom_blocks.push(format!(
+                        "- id: {id}\n  before: {target_tool}\n  require: {need_tool}\n  message: \"Must call '{need_tool}' before '{target_tool}'.\""
+                    ));
+                    explanations.push(DraftExplanation {
+                        intent: clause.clone(),
+                        rule: format!("requireSince[{id}]: {need_tool} before {target_tool}"),
+                        theorem: "requireSince_blocks_without_evidence".to_string(),
+                    });
+                }
+            }
+        }
+
+        // 14b. Generic causal prohibition: `调用 A 后禁止调用 B` / `after A forbid B`
+        if tool_toks.len() >= 2 {
+            if let Some((trig_tool, forb_tool)) = split_generic_after_forbid(clause) {
+                let id = format!(
+                    "forbid-{}-after-{}",
+                    slugify(&forb_tool),
+                    slugify(&trig_tool)
+                );
+                if seen_ids.insert(id.clone()) {
+                    custom_blocks.push(format!(
+                        "- id: {id}\n  after: {trig_tool}\n  forbid: {forb_tool}\n  message: \"Calling '{forb_tool}' is forbidden after '{trig_tool}'.\""
+                    ));
+                    explanations.push(DraftExplanation {
+                        intent: clause.clone(),
+                        rule: format!("forbidAfter[{id}]: after {trig_tool} forbid {forb_tool}"),
+                        theorem: "forbidAfter_blocks_while_tainted".to_string(),
+                    });
+                }
+            }
+        }
+
+        // 14c. Generic Stop-Gate obligation: `调用 A 后结束前必须调用 B` / `obligate A fulfill B` / `结束前必须调用 B`
+        if !tool_toks.is_empty()
+            && !contains_any(&low, &["关闭页面", "关掉页面", "跑测试", "test-before-stop", "close-own-pages"])
+            && contains_any(
+                &low,
+                &[
+                    "结束前必须",
+                    "停止前必须",
+                    "结束前须",
+                    "before stop",
+                    "before stopping",
+                    "before finishing",
+                    "obligate",
+                ],
+            )
+        {
+            let (trig, ful) = if tool_toks.len() >= 2
+                && contains_any(&low, &["后", "after", "obligate"])
+            {
+                (tool_toks[0].clone(), tool_toks[1].clone())
+            } else {
+                ("*".to_string(), tool_toks[0].clone())
+            };
+            let id = format!("obligate-{}-before-stop", slugify(&ful));
+            if !slugify(&ful).is_empty() && seen_ids.insert(id.clone()) {
+                custom_blocks.push(format!(
+                    "- id: {id}\n  obligate: {trig}\n  fulfill: {ful}\n  before_gate: $lifecycle:stop\n  message: \"Must call '{ful}' before ending the session.\""
+                ));
+                explanations.push(DraftExplanation {
+                    intent: clause.clone(),
+                    rule: format!("obligate[{id}]: after {trig} fulfill {ful} before $lifecycle:stop"),
+                    theorem: "obligate_blocks_unfulfilled".to_string(),
+                });
+            }
+        }
+
+        // 14d. Generic tool call quota: `最多调用 A N 次` / `limit A to N` / `at most N A`
+        if !tool_toks.is_empty()
+            && !contains_any(
+                &low,
+                &["文件", "files", "消费", "花费", "预算", "spend", "budget", "连续", "consecutive"],
+            )
+            && contains_any(
+                &low,
+                &["最多调用", "最多执行", "最多运行", "不超过", "limit ", "at most ", "max "],
+            )
+        {
+            if let Some(n) = extract_first_positive_int(clause) {
+                let target_tool = &tool_toks[0];
+                let id = format!("limit-{}", slugify(target_tool));
+                if !slugify(target_tool).is_empty() && seen_ids.insert(id.clone()) {
+                    custom_blocks.push(format!(
+                        "- id: {id}\n  limit: {target_tool}\n  max: {n}\n  mode: total\n  message: \"Tool '{target_tool}' can be called at most {n} time(s) per session.\""
+                    ));
+                    explanations.push(DraftExplanation {
+                        intent: clause.clone(),
+                        rule: format!("limit[{id}]: {target_tool} <= {n} (total)"),
+                        theorem: "limit_blocks_at_cap".to_string(),
+                    });
+                }
+            }
+        }
+
+        // 14e. Generic direct tool deny (supports tool globs like `slack_*`, `*_delete`!)
+        if !tool_toks.is_empty()
+            && !contains_any(&low, &["后禁止", "after "])
+            && contains_any(
+                &low,
+                &[
+                    "禁止调用",
+                    "禁止执行",
+                    "禁止运行",
+                    "禁止使用",
+                    "严禁调用",
+                    "不能调用",
+                    "不可调用",
+                    "不得调用",
+                    "不要调用",
+                    "deny ",
+                    "forbid ",
+                    "disallow ",
+                    "never call ",
+                    "never run ",
+                    "block tool ",
+                ],
+            )
+        {
+            let filtered: Vec<String> = tool_toks
+                .iter()
+                .filter(|t| !looks_like_path(t) || t.contains('*'))
+                .cloned()
+                .collect();
+            if !filtered.is_empty() {
+                let id = format!("deny-{}", slugify(&filtered[0]));
+                let list = filtered.join(", ");
+                if !slugify(&filtered[0]).is_empty() && seen_ids.insert(id.clone()) {
+                    custom_blocks.push(format!(
+                        "- id: {id}\n  deny: {list}\n  message: \"Tool(s) '{list}' are forbidden by AGENTS.md.\""
+                    ));
+                    explanations.push(DraftExplanation {
+                        intent: clause.clone(),
+                        rule: format!("deny[{id}]: block tool(s) [{list}]"),
+                        theorem: "deny_blocks_matching".to_string(),
+                    });
+                }
+            }
+        }
     }
 
     if presets.is_empty() && custom_blocks.is_empty() {
         presets.push("coding/read-before-edit".to_string());
         presets.push("coding/test-before-stop".to_string());
         notes.push(
-            "No domain-specific protocol keywords matched; defaulted to coding/read-before-edit + coding/test-before-stop."
+            "No specific protocol keywords matched; defaulted to coding/read-before-edit + coding/test-before-stop. Use `--llm` for complex arbitrary-domain prose."
                 .to_string(),
         );
+    }
+
+    // Check against cached discovered agent tools (if any) to give instant visibility!
+    let catalog = tool_discovery::load_catalog(workspace);
+    if !catalog.tools.is_empty() {
+        notes.push(format!(
+            "Workspace has {} discovered real agent tool(s) cached; mismatch check will run automatically.",
+            catalog.tools.len()
+        ));
     }
 
     let mut lines = Vec::new();
@@ -1990,10 +2165,9 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
     lines.push("```".to_string());
     let guard_block = format!("{}\n", lines.join("\n"));
 
-    let _ = workspace;
     let markdown = format!(
         "# Project Agent Protocol (`AGENTS.md`)\n\n\
-> Auto-formalized by `agent-guard-proxy draft --protocol` and verified by the Lean 4 universal protocol kernel.\n\n\
+> Auto-formalized by `agents-lean draft` and verified by the Lean 4 universal protocol kernel.\n\n\
 {guard_block}"
     );
 
@@ -2005,7 +2179,119 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
     }
 }
 
-/// Natural-language drafting + automatic Lean 4 static audit (`protocolAudit`) + live preview check
+/// Extract ASCII tool-name / glob tokens (`deploy_k8s`, `slack_*`, `$host:approve`, `Read`)
+/// while ignoring English glue words and bare numbers.
+fn extract_tool_tokens(clause: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "a", "an", "the", "to", "of", "in", "on", "at", "by", "for", "from", "with", "and", "or",
+        "not", "no", "is", "are", "be", "do", "does", "don't", "dont", "must", "should", "can",
+        "cannot", "never", "always", "only", "before", "after", "then", "first", "require",
+        "requires", "requiring", "need", "needs", "forbid", "forbids", "deny", "denies", "block",
+        "blocks", "disallow", "obligate", "fulfill", "limit", "max", "most", "times", "time",
+        "once", "stop", "stopping", "finish", "finishing", "end", "session", "tool", "tools",
+        "call", "calling", "run", "running", "use", "using", "execute", "executing", "invoke",
+        "all", "any", "per", "rule", "rules", "agent", "agents", "please",
+    ];
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        let cleaned = cur.trim_matches(|c: char| matches!(c, ':' | '`' | '.' | '-'));
+        if !cleaned.is_empty() {
+            let low = cleaned.to_ascii_lowercase();
+            let is_num = cleaned.chars().all(|c| c.is_ascii_digit());
+            let has_alpha = cleaned.chars().any(|c| c.is_ascii_alphabetic()) || cleaned == "*";
+            if !is_num
+                && has_alpha
+                && !STOP.contains(&low.as_str())
+                && !cleaned.contains('/')
+            {
+                out.push(cleaned.to_string());
+            }
+        }
+        cur.clear();
+    };
+    for ch in clause.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '*' | ':' | '$' | '.') {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            flush(&mut cur, &mut tokens);
+        }
+    }
+    if !cur.is_empty() {
+        flush(&mut cur, &mut tokens);
+    }
+    tokens
+}
+
+fn split_generic_before_require(clause: &str) -> Option<(String, String)> {
+    let low = clause.to_ascii_lowercase();
+    if let Some(pos) = clause.find('前') {
+        let lhs = extract_tool_tokens(&clause[..pos]);
+        let rhs = extract_tool_tokens(&clause[pos + '前'.len_utf8()..]);
+        if !lhs.is_empty()
+            && !rhs.is_empty()
+            && contains_any(&low, &["先", "必须", "须", "require", "call"])
+        {
+            return Some((lhs[0].clone(), rhs[0].clone()));
+        }
+    }
+    if let Some(bi) = low.find("before ") {
+        let rest = &clause[bi + "before ".len()..];
+        let rest_low = rest.to_ascii_lowercase();
+        for sep in [" require ", " must call ", " must run ", " must ", " call ", " run "] {
+            if let Some(si) = rest_low.find(sep) {
+                let lhs = extract_tool_tokens(&rest[..si]);
+                let rhs = extract_tool_tokens(&rest[si + sep.len()..]);
+                if !lhs.is_empty() && !rhs.is_empty() {
+                    return Some((lhs[0].clone(), rhs[0].clone()));
+                }
+            }
+        }
+    }
+    if let Some(ri) = low.find("require ") {
+        let rest = &clause[ri + "require ".len()..];
+        let rest_low = rest.to_ascii_lowercase();
+        if let Some(bi) = rest_low.find(" before ") {
+            let need = extract_tool_tokens(&rest[..bi]);
+            let target = extract_tool_tokens(&rest[bi + " before ".len()..]);
+            if !need.is_empty() && !target.is_empty() {
+                return Some((target[0].clone(), need[0].clone()));
+            }
+        }
+    }
+    None
+}
+
+fn split_generic_after_forbid(clause: &str) -> Option<(String, String)> {
+    let low = clause.to_ascii_lowercase();
+    if let Some(pos) = clause.find('后') {
+        let after_part = &clause[pos + '后'.len_utf8()..];
+        let after_low = after_part.to_ascii_lowercase();
+        if contains_any(&after_low, &["禁止", "严禁", "不能", "不可", "不得", "不要", "forbid", "deny", "block"]) {
+            let lhs = extract_tool_tokens(&clause[..pos]);
+            let rhs = extract_tool_tokens(after_part);
+            if !lhs.is_empty() && !rhs.is_empty() {
+                return Some((lhs[0].clone(), rhs[0].clone()));
+            }
+        }
+    }
+    if let Some(ai) = low.find("after ") {
+        let rest = &clause[ai + "after ".len()..];
+        let rest_low = rest.to_ascii_lowercase();
+        for sep in [" forbid ", " deny ", " block ", " never call ", " never run "] {
+            if let Some(si) = rest_low.find(sep) {
+                let lhs = extract_tool_tokens(&rest[..si]);
+                let rhs = extract_tool_tokens(&rest[si + sep.len()..]);
+                if !lhs.is_empty() && !rhs.is_empty() {
+                    return Some((lhs[0].clone(), rhs[0].clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Natural-language drafting + automatic Lean 4 static audit (`protocolAudit`) + tool-catalog check
 /// for Universal Formal Protocol (```` ```agent-protocol ````) contracts!
 pub fn run_protocol_draft_and_verify(
     input_text: &str,
@@ -2017,7 +2303,7 @@ pub fn run_protocol_draft_and_verify(
     if input_text.trim().is_empty() {
         return Err(
             "empty natural-language input. Example:\n  \
-             agent-guard-proxy draft --protocol \"浏览器必须新开页面操作，结束前必须关闭页面；改代码先读后写，改完结束前必须跑测试\""
+             agents-lean draft \"调用 deploy_k8s 前必须先调用 helm_diff，禁止调用 slack_*，浏览器必须新开页面操作\""
                 .to_string(),
         );
     }
@@ -2039,12 +2325,30 @@ pub fn run_protocol_draft_and_verify(
 
     println!("\n--- 2. Generated ```agent-protocol``` Contract ---\n{}", draft.guard_block);
 
+    verify_and_optionally_write_protocol(
+        &draft.markdown,
+        &draft.guard_block,
+        workspace,
+        kernel_bin,
+        out_path,
+        append,
+    )
+}
+
+fn verify_and_optionally_write_protocol(
+    markdown: &str,
+    guard_block: &str,
+    workspace: &Path,
+    kernel_bin: &Path,
+    out_path: Option<&Path>,
+    append: bool,
+) -> Result<(), String> {
     // Stage 1: Fail-closed Rust protocol compiler verification
-    let spec = protocol::compile_protocol_md(&draft.markdown, workspace, Path::new("AGENTS.md"))
+    let spec = protocol::compile_protocol_md(markdown, workspace, Path::new("AGENTS.md"))
         .map_err(|e| format!("self-check Stage 1 (agent-protocol parser) FAILED: {e}"))?
         .ok_or_else(|| "self-check Stage 1 produced empty agent-protocol block".to_string())?;
 
-    // Stage 2: Compiled Lean 4 kernel static audit (`protocolAudit`) + expansion (`protocolInitFast`)!
+    // Stage 2: Compiled Lean 4 kernel static audit (`protocolAudit`)
     let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
     let audit = kernel.protocol_audit(&spec.presets, &spec.raw_rules)?;
     let ok = audit["ok"].as_bool().unwrap_or(false);
@@ -2103,18 +2407,413 @@ pub fn run_protocol_draft_and_verify(
                 existing.push('\n');
             }
             existing.push('\n');
-            existing.push_str(&draft.guard_block);
+            existing.push_str(guard_block);
             std::fs::write(&target, existing)
                 .map_err(|e| format!("failed appending '{}': {e}", target.display()))?;
             println!("\nAppended Lean-verified agent-protocol block to '{}'.", target.display());
         } else {
-            std::fs::write(&target, &draft.markdown)
+            std::fs::write(&target, markdown)
                 .map_err(|e| format!("failed writing '{}': {e}", target.display()))?;
             println!("\nWrote Lean-verified AGENTS.md to '{}'.", target.display());
         }
     }
 
     Ok(())
+}
+
+/// Extracts the first fenced ```` ```agent-protocol ... ``` ```` block from an LLM response.
+pub fn extract_fenced_protocol_block(raw: &str) -> Option<String> {
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut start: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if start.is_none() {
+            if t == "```agent-protocol" || t.starts_with("```agent-protocol ") {
+                start = Some(i);
+            }
+        } else if t == "```" {
+            let s = start.unwrap();
+            let block = lines[s..=i].join("\n");
+            return Some(format!("{block}\n"));
+        }
+    }
+    None
+}
+
+fn post_json_http_or_https(
+    url: &str,
+    headers: &[(&str, String)],
+    payload: &Value,
+) -> Result<Value, String> {
+    let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let resp = if url.starts_with("http://") {
+        let rest = url.strip_prefix("http://").unwrap();
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        let addr = if authority.contains(':') {
+            authority.to_string()
+        } else {
+            format!("{authority}:80")
+        };
+        let mut stream = TcpStream::connect(&addr)
+            .map_err(|e| format!("failed connecting to LLM endpoint '{addr}': {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
+        let mut req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        stream.write_all(&body).map_err(|e| e.to_string())?;
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        parse_raw_http_response(&raw)?
+    } else if url.starts_with("https://") {
+        let mut c = Command::new("curl");
+        c.args([
+            "-sS",
+            "-i",
+            "--http1.1",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+        ]);
+        for (k, v) in headers {
+            c.arg("-H").arg(format!("{k}: {v}"));
+        }
+        c.arg(url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut ch = c.spawn().map_err(|e| format!("curl spawn error: {e}"))?;
+        if let Some(mut sin) = ch.stdin.take() {
+            let _ = sin.write_all(&body);
+        }
+        let out = ch.wait_with_output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "HTTPS LLM request failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        parse_raw_http_response(&out.stdout)?
+    } else {
+        return Err(format!("invalid LLM URL '{url}' (expected http:// or https://)"));
+    };
+
+    if resp.status_code >= 400 {
+        let snippet = String::from_utf8_lossy(&resp.body);
+        return Err(format!(
+            "LLM endpoint '{url}' returned HTTP {}: {}",
+            resp.status_code,
+            snippet.chars().take(400).collect::<String>()
+        ));
+    }
+    serde_json::from_slice::<Value>(&resp.body)
+        .map_err(|e| format!("invalid JSON from LLM endpoint '{url}': {e}"))
+}
+
+fn call_llm_chat(
+    provider: &str,
+    model: &str,
+    system_prompt: &str,
+    messages: &[(String, String)],
+) -> Result<String, String> {
+    match provider {
+        "ollama" | "openai" => {
+            let (url, api_key) = if provider == "ollama" {
+                let base = std::env::var("OLLAMA_BASE_URL")
+                    .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+                let trimmed = base.trim_end_matches('/');
+                let ep = if trimmed.ends_with("/v1/chat/completions") {
+                    trimmed.to_string()
+                } else if trimmed.ends_with("/v1") {
+                    format!("{trimmed}/chat/completions")
+                } else {
+                    format!("{trimmed}/v1/chat/completions")
+                };
+                (ep, std::env::var("OLLAMA_API_KEY").ok())
+            } else {
+                let base = std::env::var("OPENAI_BASE_URL")
+                    .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
+                let trimmed = base.trim_end_matches('/');
+                let ep = if trimmed.ends_with("/chat/completions") {
+                    trimmed.to_string()
+                } else {
+                    format!("{trimmed}/chat/completions")
+                };
+                let key = std::env::var("OPENAI_API_KEY").ok();
+                if key.is_none() && ep.starts_with("https://api.openai.com") {
+                    return Err("OPENAI_API_KEY environment variable is not set".to_string());
+                }
+                (ep, key)
+            };
+            let mut msg_arr = vec![json!({"role": "system", "content": system_prompt})];
+            for (role, content) in messages {
+                msg_arr.push(json!({"role": role, "content": content}));
+            }
+            let payload = json!({
+                "model": model,
+                "temperature": 0.0,
+                "messages": msg_arr,
+            });
+            let mut hdrs: Vec<(&str, String)> = Vec::new();
+            if let Some(k) = api_key {
+                hdrs.push(("Authorization", format!("Bearer {k}")));
+            }
+            let resp = post_json_http_or_https(&url, &hdrs, &payload)?;
+            resp["choices"][0]["message"]["content"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("LLM response missing choices[0].message.content: {resp}"))
+        }
+        "gemini" => {
+            let key = std::env::var("GEMINI_API_KEY")
+                .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+                .map_err(|_| "GEMINI_API_KEY (or GOOGLE_API_KEY) is not set".to_string())?;
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+            );
+            let contents: Vec<Value> = messages
+                .iter()
+                .map(|(role, content)| {
+                    let grole = if role == "assistant" { "model" } else { "user" };
+                    json!({"role": grole, "parts": [{"text": content}]})
+                })
+                .collect();
+            let payload = json!({
+                "system_instruction": {"parts": [{"text": system_prompt}]},
+                "contents": contents,
+                "generationConfig": {"temperature": 0.0}
+            });
+            let resp = post_json_http_or_https(&url, &[], &payload)?;
+            resp["candidates"][0]["content"]["parts"][0]["text"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("Gemini response missing candidates[0].content.parts[0].text: {resp}"))
+        }
+        "anthropic" => {
+            let key = std::env::var("ANTHROPIC_API_KEY")
+                .map_err(|_| "ANTHROPIC_API_KEY is not set".to_string())?;
+            let url = "https://api.anthropic.com/v1/messages";
+            let msg_arr: Vec<Value> = messages
+                .iter()
+                .map(|(role, content)| json!({"role": role, "content": content}))
+                .collect();
+            let payload = json!({
+                "model": model,
+                "max_tokens": 2048,
+                "temperature": 0.0,
+                "system": system_prompt,
+                "messages": msg_arr,
+            });
+            let hdrs = vec![
+                ("x-api-key", key),
+                ("anthropic-version", "2023-06-01".to_string()),
+            ];
+            let resp = post_json_http_or_https(url, &hdrs, &payload)?;
+            resp["content"][0]["text"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("Anthropic response missing content[0].text: {resp}"))
+        }
+        other => Err(format!(
+            "unsupported --provider '{other}' (supported: ollama, openai, gemini, anthropic)"
+        )),
+    }
+}
+
+/// Closed-loop LLM -> Lean 4 self-verifying rule compiler (`agents-lean draft --llm`).
+/// Automatically injects the workspace's real discovered agent tools, calls the LLM,
+/// verifies the output through Rust parser + Lean 4 `protocolAudit` + discovered-tool check,
+/// and feeds exact errors back to the LLM for up to 3 automatic repair rounds!
+pub fn run_llm_protocol_draft_and_verify(
+    input_text: &str,
+    workspace: &Path,
+    kernel_bin: &Path,
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
+    out_path: Option<&Path>,
+    append: bool,
+) -> Result<(), String> {
+    if input_text.trim().is_empty() {
+        return Err("empty natural-language input for 'draft --llm'".to_string());
+    }
+
+    let provider = if let Some(p) = provider_override {
+        p.to_ascii_lowercase()
+    } else if std::env::var("OPENAI_API_KEY").is_ok() || std::env::var("OPENAI_BASE_URL").is_ok() {
+        "openai".to_string()
+    } else if std::env::var("GEMINI_API_KEY").is_ok() || std::env::var("GOOGLE_API_KEY").is_ok() {
+        "gemini".to_string()
+    } else if std::env::var("ANTHROPIC_API_KEY").is_ok() {
+        "anthropic".to_string()
+    } else {
+        "ollama".to_string()
+    };
+
+    let model = if let Some(m) = model_override {
+        m.to_string()
+    } else {
+        match provider.as_str() {
+            "openai" => std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string()),
+            "gemini" => std::env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".to_string()),
+            "anthropic" => std::env::var("ANTHROPIC_MODEL")
+                .unwrap_or_else(|_| "claude-3-5-sonnet-latest".to_string()),
+            _ => std::env::var("OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5-coder:7b".to_string()),
+        }
+    };
+
+    let catalog = tool_discovery::load_catalog(workspace);
+    let tools_section = tool_discovery::format_catalog_for_prompt(&catalog);
+
+    let system_prompt = format!(
+        "You are a formal specification compiler for `agents.lean`.\n\
+         Convert the user's natural-language rules into ONE fenced ```` ```agent-protocol ... ``` ```` block.\n\
+         Output ONLY that fenced block (no extra prose outside the fence).\n\
+         \n\
+         Valid top-level keys:\n\
+         - `context_anchor: true | false`\n\
+         - `wait_approval_secs: <int>`\n\
+         - `presets: [coding/read-before-edit, coding/test-before-push, coding/test-before-stop, coding/strict-pack, browser/own-page, browser/strict-active-tab, browser/close-own-pages, work/draft-before-send, work/verifier-gate, work/spend-limit, net/secret-taint]`\n\
+         - `alias: <raw_tool> -> <canonical_tool>`\n\
+         \n\
+         Valid rule shapes (list items starting with `- id: <kebab-case-id>`):\n\
+         1. Prerequisite: `before: <tools>`, `require: <tools>`, optional `when:`, `where: earlier.arg.<k> == this.arg.<k>`, `invalidated_by:`, `consume_once: true`, `valid_for_secs: <int>`, `message:`\n\
+         2. Causal prohibition: `after: <tools>`, `forbid: <tools>`, optional `when:`, `forbid_when:`, `where:`, `cleared_by:`, `clear_field:`, `message:`\n\
+         3. Obligation (Stop-Gate): `obligate: <tools>`, `fulfill: <tools>`, optional `when:`, `before_gate: $lifecycle:stop`, `where:`, `message:`\n\
+         4. Ordered workflow: `workflow: A -> B -> C`, optional `where:`, `message:`\n\
+         5. Quota / Budget / Loop: `limit: <tools>`, `max: <int>`, `mode: total | distinct_by <k> | consecutive_same <k> | sum_of <k>`, optional `when:`, `reset_by:`, `message:`\n\
+         6. Direct deny: `deny: <tools>` (supports globs like `slack_*` or `*_delete`), optional `when:`, `message:`\n\
+         \n\
+         Predicates in `when:` support `and`, `or`, `not`, `==`, `!=`, `>=`, `<=`, `>`, `<`, `starts_with`, `ends_with`, `contains`, `in [...]`, `exists`.\n\
+         {tools_section}"
+    );
+
+    println!("=== agents.lean Closed-Loop LLM -> Lean 4 Compiler ===");
+    println!("Workspace : {}", workspace.display());
+    println!("Provider  : {provider} (model={model})");
+    if !catalog.tools.is_empty() {
+        println!(
+            "Tools     : injected {} discovered real agent tool(s) into prompt",
+            catalog.tools.len()
+        );
+    }
+    println!();
+
+    let mut messages: Vec<(String, String)> = vec![(
+        "user".to_string(),
+        format!("Formalize these rules into ```agent-protocol:\n\n{input_text}"),
+    )];
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+
+    const MAX_ROUNDS: usize = 3;
+    for round in 1..=MAX_ROUNDS {
+        println!("[Round {round}/{MAX_ROUNDS}] Generating ```agent-protocol``` via {provider}/{model}...");
+        let reply = call_llm_chat(&provider, &model, &system_prompt, &messages)?;
+        messages.push(("assistant".to_string(), reply.clone()));
+
+        let Some(block) = extract_fenced_protocol_block(&reply) else {
+            let err = "Your response did not contain a fenced ```agent-protocol ... ``` block. Output ONLY a single valid ```agent-protocol ... ``` block.";
+            println!("  [RETRY] {err}");
+            messages.push(("user".to_string(), err.to_string()));
+            continue;
+        };
+
+        let markdown = format!(
+            "# Project Agent Protocol (`AGENTS.md`)\n\n\
+> Compiled by `agents-lean draft --llm` ({provider}/{model}) and verified by the Lean 4 kernel.\n\n\
+{block}"
+        );
+
+        let spec = match protocol::compile_protocol_md(&markdown, workspace, Path::new("AGENTS.md")) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                let err = "Parsed empty ```agent-protocol``` block.";
+                println!("  [RETRY] {err}");
+                messages.push(("user".to_string(), format!("Fix this parser error and return ONLY the repaired ```agent-protocol``` block:\n{err}")));
+                continue;
+            }
+            Err(e) => {
+                println!("  [RETRY] Parser rejected round {round}: {e}");
+                messages.push(("user".to_string(), format!("Stage 1 fail-closed parser rejected your rules with:\n{e}\n\nFix the syntax error and output ONLY the corrected ```agent-protocol``` block.")));
+                continue;
+            }
+        };
+
+        let audit = kernel.protocol_audit(&spec.presets, &spec.raw_rules)?;
+        let ok = audit["ok"].as_bool().unwrap_or(false);
+        let err_findings: Vec<String> = audit["findings"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|f| f["severity"].as_str() == Some("error"))
+                    .map(|f| {
+                        format!(
+                            "[{}] {}: {}",
+                            f["code"].as_str().unwrap_or("?"),
+                            f["ruleId"].as_str().unwrap_or(""),
+                            f["message"].as_str().unwrap_or("")
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !ok || !err_findings.is_empty() {
+            let reason = format!(
+                "{} {}",
+                audit["error"].as_str().unwrap_or(""),
+                err_findings.join("; ")
+            )
+            .trim()
+            .to_string();
+            println!("  [RETRY] Lean 4 protocolAudit rejected round {round}: {reason}");
+            messages.push(("user".to_string(), format!("Lean 4 static audit rejected your rules:\n{reason}\n\nFix every finding and output ONLY the corrected ```agent-protocol``` block.")));
+            continue;
+        }
+
+        // If real agent tools are cached and round < MAX_ROUNDS, auto-repair mismatched tool names!
+        if !catalog.tools.is_empty() && round < MAX_ROUNDS {
+            let tmp_md = workspace.join(format!(".agents-lean-draft-check-{}.tmp", std::process::id()));
+            let _ = std::fs::write(&tmp_md, &markdown);
+            let tool_warns = tool_discovery::check_rules_against_catalog(
+                workspace,
+                kernel_bin,
+                Some(&tmp_md),
+                &catalog,
+            );
+            let _ = std::fs::remove_file(&tmp_md);
+            if !tool_warns.is_empty() {
+                let diag = tool_warns.join("\n");
+                println!("  [RETRY] Real agent tool-name mismatch detected:\n  {diag}");
+                messages.push(("user".to_string(), format!("Your rules referenced tool name(s) that do NOT exist in this workspace's discovered agent tools:\n{diag}\n\nReplace them with the exact discovered tool names and output ONLY the corrected ```agent-protocol``` block.")));
+                continue;
+            }
+        }
+
+        println!("\n--- Generated & Lean-4 Verified ```agent-protocol``` (round {round}/{MAX_ROUNDS}) ---\n{block}");
+        return verify_and_optionally_write_protocol(
+            &markdown,
+            &block,
+            workspace,
+            kernel_bin,
+            out_path,
+            append,
+        );
+    }
+
+    Err(format!(
+        "draft --llm FAILED after {MAX_ROUNDS} rounds (refusing to write unverified AGENTS.md; fail-closed)."
+    ))
 }
 
 #[cfg(test)]
@@ -2230,5 +2929,28 @@ mod tests {
         assert!(spec.presets.contains(&"browser/close-own-pages".to_string()));
         assert_eq!(spec.wait_approval_secs, 60);
         assert_eq!(spec.raw_rules.len(), 3);
+    }
+
+    #[test]
+    fn test_generic_arbitrary_domain_protocol_nl_draft() {
+        let prompt = "调用 deploy_k8s 前必须先调用 helm_diff，调用 read_secret 后禁止调用 post_webhook，\
+                      禁止调用 slack_*，最多调用 run_migration 2 次，结束前必须调用 cleanup_env";
+        let draft = draft_protocol_from_nl(prompt, Path::new("/tmp"));
+        assert!(draft.guard_block.contains("before: deploy_k8s"));
+        assert!(draft.guard_block.contains("require: helm_diff"));
+        assert!(draft.guard_block.contains("after: read_secret"));
+        assert!(draft.guard_block.contains("forbid: post_webhook"));
+        assert!(draft.guard_block.contains("deny: slack_*"));
+        assert!(draft.guard_block.contains("limit: run_migration"));
+        assert!(draft.guard_block.contains("max: 2"));
+        assert!(draft.guard_block.contains("fulfill: cleanup_env"));
+
+        let spec = protocol::compile_protocol_md(&draft.markdown, Path::new("/tmp"), Path::new("AGENTS.md"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(spec.raw_rules.len(), 5);
+
+        let extracted = extract_fenced_protocol_block("Here you go:\n```agent-protocol\ncontext_anchor: true\n```\nDone!");
+        assert_eq!(extracted.as_deref(), Some("```agent-protocol\ncontext_anchor: true\n```\n"));
     }
 }

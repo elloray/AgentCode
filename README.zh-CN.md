@@ -29,18 +29,18 @@
 
 **agents.lean** 把规则搬出 Prompt，放进卡在工具调用前的 **Lean 4 形式化运行时引擎**（支持 Claude Code / Codex CLI / Cursor / Gemini CLI、MCP 代理、Shell 沙箱与 Python / TypeScript SDK）：
 
-- **领域无关的 6 原语通用规则代数 + 工具通配符 & 多字段复合绑定**（[`Protocol.lean`](kernel/AgentGuard/Protocol.lean)）：一套数学内核表达**任意领域**的 Agent 规范——`requireSince`（带**单/多字段复合绑定**、事件失效、`consume_once` 与 `valid_for_secs` TTL）、`forbidAfter`（全局与按实体复合绑定隔离）、`workflow`、`limit`（total / distinct_by / consecutive_same / `sum_of` 聚合预算）、`deny` 与 **`obligate`（Stop-Gate 义务收尾门禁）**；所有规则原生支持**工具名通配符**（如 `slack_*`、`*_delete`），并内置真实 Chrome DevTools / Playwright MCP 隐式当前页签预设 **`browser/strict-active-tab`**。
+- **领域无关的 6 原语通用规则代数 + 工具通配符 & 多字段复合绑定**（[`Protocol.lean`](kernel/AgentGuard/Protocol.lean)）：一套数学内核表达**任意领域**的 Agent 规范——`requireSince`（带**单/多字段复合绑定**、事件失效、`consume_once` 与 `valid_for_secs` TTL）、`forbidAfter`（全局与按实体复合绑定隔离）、`workflow`、`limit`（total / distinct_by / consecutive_same / `sum_of` 聚合预算）、`deny` 与 **`obligate`（Stop-Gate 义务收尾门禁）**；所有规则原生支持**工具名通配符**（如 `slack_*`、`*_delete`），`coding/read-before-edit` 基于宿主真实文件状态区分**新建文件放行 vs 改写已有文件先读**（且内置防伪造与 `read_file`/`edit_file`/`write_file` 跨客户端归一化），并内置真实 Chrome DevTools / Playwright MCP 隐式当前页签预设 **`browser/strict-active-tab`**。
+- **自动读取 Agent 真实工具清单 + 闭环自然语言编译器（`inspect-tools` & `draft --llm`）**：
+  - 无需靠猜或手写工具映射表：通过 `proxy` / `proxy-http` 实时捕获或运行 `agents-lean inspect-tools` 主动拉取 MCP Server 的真实工具名与参数 Schema；若 `AGENTS.md` 写了不存在或拼错的工具名，`check` / `doctor` / `proxy` 立即报警并给出 `did you mean:` 建议。
+  - `agents-lean draft` 支持**任意领域**中英文规则离线直出 ```` ```agent-protocol ````（如 `调用 deploy_k8s 前必须先调用 helm_diff，禁止调用 slack_*，最多调用 run_migration 2 次`）；追加 `--llm`（支持 `ollama` / `openai` / `gemini` / `anthropic`）自动注入已发现的真实工具清单并执行**最多 3 轮 Lean 4 报错回灌自修复闭环**，只有通过 Lean 4 静态审计才允许落盘。
 - **抗压缩第 0 步记忆锚点 + 双向 stdio & HTTP/SSE MCP 代理 + OS 沙箱**：
-  - `setup-claude` / `setup-codex` / `setup-gemini` 自动挂载 **`SessionStart` / `PreCompact` / `PreCompress`（`session-anchor`）** 与 **`Stop` / `AfterAgent`** 钩子——不仅在 `PostToolUse` 注入记忆锚点，更在**上下文刚压缩完毕的第 0 步**注入 Lean 4 真实状态快照，彻底消灭压缩失忆空窗期。
+  - `setup-claude` / `setup-codex` / `setup-gemini` 自动挂载 **`SessionStart` / `PreCompact` / `PreCompress`（`session-anchor`）** 与 **`Stop` / `AfterAgent`** 钩子——在**上下文刚压缩完毕的第 0 步**注入 Lean 4 真实状态快照，彻底消灭压缩失忆空窗期。
   - 同时支持 **stdio MCP（`proxy`，支持 `--os-sandbox` 把本地 MCP Server 关进 Seatbelt / Landlock 沙箱）** 与**零依赖 Streamable HTTP / SSE 远程 MCP 反向代理（`proxy-http`）**，自动注入 `guard_status` / `guard_checklist`。
 - **一键密钥托管 + 跨会话多 Agent 联合溯源验真 + 外部 Git 锚定**：
   - `agents-lean keygen` 一键生成 `0600` 权限主机签名密钥（`~/.agent-guard/signing.key`），自动为每条日志签发 RFC 2104 HMAC-SHA256 `sig` 与人工 `$host:*` 信号 `hostSig`。
-  - 支持单会话与**多 Agent 跨会话联合验真（`verify-protocol --all-sessions` / `protocol-report --all-sessions`）**，密码学校验父子会话 `inheritedFrom` 前缀真伪，导出 HTML/Markdown 合规证书并锚定 Git Commit Trailer（`anchor-git`）。
-- **Lean 4 状态驱动的 OS 级沙箱闭环（`--os-sandbox`）**（[`os_sandbox.rs`](proxy/src/os_sandbox.rs)）：直接把实时 Lean 4 状态（阶段、目录锁、保护路径、敏感污点）编译为 **macOS Seatbelt（`/usr/bin/sandbox-exec`）** 或 **Linux Landlock LSM**（含受保护路径目录减法排除与严格 fail-closed 断网）内核态隔离策略，子进程哪怕调用原生 Python/C 系统调用也绕不过 Lean 判决。
-- **全流程工具链统一对齐 `agent-protocol` + 对抗压缩 + World-Sync**：
-  - `draft --protocol`（支持中英文自然语言自动识别浏览器/办公/义务规则生成并经 Lean 4 自检）、`policy-diff`（CI 阻断 `agent-protocol` 规则弱化回归）、`watch`（实时监听 `protocol/*.jsonl` 与等待中的热审批并支持单键 `y` 放行）、`simulate`（直接对 `agent-protocol` 跑 JSON 场景离线推演）、`preview-protocol`（现场跑通 Lean 4 输出反例）与 `suggest-rules`（日志反推规则）。
-  - **确定性工作记忆锚点（`context_anchor: true`）** + **World-Sync 文件 SHA-256 外部变更探针** + **MCP 虚拟只读内省（`guard_status` / `guard_checklist`）**。
-- **完全保留 v1.4 Coding 安全微内核**：原有 ```` ```agent-guard ```` 的 20 个可组合安全插件（沙箱、路径保护、Safe-Exec、跨 Bash/MCP 密钥断网、子 Agent 权限衰减）100% 兼容。
+  - 支持单会话与**多 Agent 跨会话联合验真（`verify --all-sessions` / `report --all-sessions`）**，密码学校验父子会话 `inheritedFrom` 前缀真伪，导出 HTML/Markdown 合规证书并锚定 Git Commit Trailer（`anchor-git`）。
+- **全流程极简统一 CLI（纯 `agent-protocol`，无历史包袱）**：
+  - 统一使用 `init`、`inspect-tools`、`draft [--llm]`、`check`、`status`、`sessions`、`signal`、`reset`、`verify`、`report`、`watch`、`simulate`、`policy-diff`、`doctor`，搭配 **World-Sync 文件 SHA-256 外部变更探针**与 **macOS Seatbelt / Linux Landlock OS 沙箱闭环**。
 
 | 维度 | 纯 Prompt `AGENTS.md` | 正则 / 单步脚本校验 | **agents.lean** |
 | :--- | :--- | :--- | :--- |
@@ -90,12 +90,19 @@ git clone https://github.com/elloray/agents.lean.git && cd agents.lean
 可直接参考中英文开箱示例（[`examples/AGENTS.protocol.zh-CN.md`](examples/AGENTS.protocol.zh-CN.md) / [`examples/AGENTS.protocol.md`](examples/AGENTS.protocol.md)）：
 
 ```sh
-# 安装后支持更简洁的 `agents-lean` 命令别名（等价于 `agent-guard-proxy`）
-agents-lean draft --protocol "浏览器必须新开页面并在结束前关闭；改代码先读后写、结束前必须跑测试" --out AGENTS.md
-agents-lean init --profile protocol # 或 --profile browser / work，一键生成 agent-protocol 模板
-agents-lean protocol-presets        # 查看全部 14 个官方通用预设（含 Stop-Gate 与 browser/strict-active-tab）
-agents-lean check-protocol          # Lean 4 静态审计（查死锁 / 重复 ID / 无效状态）
-agents-lean preview-protocol        # 现场跑通 Lean 4，输出每条规则的 [WILL BLOCK] / [WILL ALLOW] 反例！
+# 1) 可选：先读取你 Agent / MCP Server 暴露的真实工具清单与参数 Schema
+agents-lean inspect-tools -- npx -y chrome-devtools-mcp@latest
+# 或远程 HTTP MCP：agents-lean inspect-tools --url https://mcp.example.com/mcp
+
+# 2) 用自然语言（支持任意领域工具）生成 ```agent-protocol``` 并通过 Lean 4 校验
+agents-lean draft "调用 deploy_k8s 前必须先调用 helm_diff，禁止调用 slack_*，浏览器必须新开页面并在结束前关闭" --out AGENTS.md
+# 或启用 LLM + 真实工具注入 + 最多 3 轮 Lean 4 报错自动修复闭环：
+agents-lean draft --llm --provider ollama "复杂多领域自然语言规范..." --out AGENTS.md
+
+# 或使用官方模板一键初始化（coding | browser | work | minimal，全部为最新 agent-protocol）
+agents-lean init                    # 默认 coding（自动识别锁文件/迁移目录并写入保护规则）
+agents-lean presets                 # 查看全部 14 个官方通用预设
+agents-lean check                   # 一键完成：Lean 4 静态审计 + 真实工具名匹配检查 + 实时反例预览
 ```
 
 ### 3. 一键接入任意 Agent（含 `Stop` 义务门禁与远程 HTTP/SSE MCP）
@@ -234,18 +241,19 @@ guard.close();
 ## 控场、Git 锚定与离线审计
 
 ```sh
-# 1. 实时驾驶舱（同时监控 protocol 日志与等待中的热审批，按 y 一键放行、t 发送 test_pass）
+# 1. 实时驾驶舱、状态查看、人工信号与会话重置
 agents-lean watch --session s1
-agents-lean protocol-status --session s1
-agents-lean protocol-signal --session s1 --agent operator approve
-agents-lean protocol-spawn --parent s1 --child sub-1         # 子会话自动继承父会话污点与约束
+agents-lean status --session s1
+agents-lean sessions
+agents-lean signal --session s1 approve                      # 注入可信宿主信号 $host:approve
+agents-lean reset --session s1                               # 彻底清空该会话日志、FastState 快照与待审批状态
 
 # 2. 一键密钥生成 + HMAC-SHA256 验签 + 多 Agent 跨会话联合溯源 + CI 策略回归门禁 + 场景模拟
 agents-lean keygen                                           # 生成 ~/.agent-guard/signing.key（自动生效）
-agents-lean verify-protocol --session s1 --require-sig       # 单会话哈希链 + HMAC 签名 + 100% Lean 4 重放
-agents-lean verify-protocol --all-sessions --require-sig     # 多 Agent 跨会话联合验真（校验父->子继承前缀真伪！）
-agents-lean protocol-report --all-sessions --format html --out team-cert.html
-agents-lean policy-diff --base old.md --head AGENTS.md       # CI 阻断 agent-protocol / agent-guard 规则弱化
+agents-lean verify --session s1 --require-sig                # 单会话哈希链 + HMAC 签名 + 100% Lean 4 重放
+agents-lean verify --all-sessions --require-sig              # 多 Agent 跨会话联合验真（校验父->子继承前缀真伪！）
+agents-lean report --all-sessions --format html --out team-cert.html
+agents-lean policy-diff --base old.md --head AGENTS.md       # CI 阻断 agent-protocol 规则弱化
 agents-lean simulate --trace scenario.json                   # 直接对 agent-protocol 跑离线场景与 Stop-Gate 断言
 agents-lean suggest-rules --session s1
 

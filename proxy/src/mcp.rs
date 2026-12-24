@@ -264,6 +264,16 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
                                         .and_then(|r| r.get_mut("tools"))
                                         .and_then(|t| t.as_array_mut())
                                     {
+                                        let warns = crate::tool_discovery::record_and_check_mcp_tools(
+                                            &pctx.workspace,
+                                            &pctx.kernel_bin,
+                                            pctx.agents_md.as_deref(),
+                                            "mcp:stdio",
+                                            tools,
+                                        );
+                                        for w in warns {
+                                            eprintln!("[agents.lean WARNING] {w}");
+                                        }
                                         for vdef in virtual_guard_tool_defs() {
                                             let vname = vdef["name"].as_str().unwrap_or("");
                                             if !tools.iter().any(|t| t["name"].as_str() == Some(vname)) {

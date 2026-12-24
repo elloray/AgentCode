@@ -14,45 +14,45 @@
 # 进入你要保护的项目目录
 cd /path/to/your/project
 
-# 第 1 步（方式 A —— 自然语言自动生成 + Lean 4 自动自检，最省心！）：
-agent-guard-proxy draft \
-  "探索阶段只能读代码，锁定只改 src/auth，禁止改 migrations 和 billing，先读后写，禁止删除 .sql 文件，查 prod_ 表需要审批，最多改 10 个文件，同一文件连续改超过 4 次熔断，只允许访问 api.github.com" \
+# 第 1 步（可选）：自动读取你的 Agent / MCP Server 暴露的真实工具名与参数 Schema
+agents-lean inspect-tools -- npx -y chrome-devtools-mcp@latest
+# 或远程 HTTP MCP：agents-lean inspect-tools --url https://mcp.example.com/mcp
+
+# 第 2 步（方式 A —— 任意领域自然语言直出 ```agent-protocol``` + Lean 4 自检）：
+agents-lean draft \
+  "调用 deploy_k8s 前必须先调用 helm_diff，禁止调用 slack_*，最多调用 run_migration 2 次，改代码先读后写，结束前必须跑测试" \
   --out AGENTS.md
 
-# 也可以直接分析已有的大白话规范文件：
-agent-guard-proxy draft --from-file docs/agent-rules.txt --out AGENTS.md
+# 或用 LLM + 真实工具注入 + 最多 3 轮 Lean 4 报错自动修复闭环：
+agents-lean draft --llm --provider ollama --from-file docs/agent-rules.txt --out AGENTS.md
 
-# 第 1 步（方式 B —— 预设模板）：自动扫描锁文件/迁移目录/CI 生成 AGENTS.md
-agent-guard-proxy init --profile coding
+# 第 2 步（方式 B —— 官方模板）：一键生成纯 ```agent-protocol``` 的 AGENTS.md
+agents-lean init                          # 默认 coding（自动检测锁文件/迁移目录并生成保护规则）
+# 或：agents-lean init --profile browser  |  --profile work  |  --profile minimal
 
-# 第 2 步：自动接入你正在用的 Agent（不会覆盖你原有配置）
-agent-guard-proxy setup-claude --write    # Claude Code (.claude/settings.json)
-# 或：
-# agent-guard-proxy setup-codex --write   # OpenAI Codex CLI (.codex/hooks.json + .codex/config.toml；Codex 内执行 /hooks 信任)
-# agent-guard-proxy setup-cursor --write  # Cursor (.cursor/hooks.json + .cursor/mcp.json)
-# agent-guard-proxy setup-gemini --write  # Gemini CLI (.gemini/settings.json)
+# 第 3 步：一键校验（Lean 4 静态审计 + 真实工具名匹配检查 + 实时反例预览）并接入 Agent
+agents-lean check
+agents-lean setup-claude --write          # Claude Code (.claude/settings.json)
+# 或 setup-codex --write | setup-cursor --write | setup-gemini --write
 
-# 第 3 步：一键体检，确认 5 项全绿
-agent-guard-proxy doctor
+# 第 4 步：5 项健康体检
+agents-lean doctor
 ```
 
 到这里就**配置完了**，一行语法都不用背！
 
-> 忘记怎么写规则时，随时在终端运行 `agent-guard-proxy syntax` 查看一屏速查卡。
+> 忘记怎么写规则时，随时在终端运行 `agents-lean syntax` 查看一屏速查卡。
 
-### 四套开箱即用的 `--profile` 模板
+### 四套开箱即用的 `--profile` 模板（全部为最新 `agent-protocol`）
 
 | Profile | 适用场景 | 自动启用的保护 |
 | :--- | :--- | :--- |
-| `protocol` *(推荐通用)* | Coding + Stop-Gate 通用协议 | 生成 ```` ```agent-protocol ````：`coding/strict-pack` + `coding/test-before-stop` + `context_anchor: true` |
-| `browser` | 浏览器 Agent / Chrome DevTools MCP | 生成 ```` ```agent-protocol ````：`browser/own-page` + `browser/close-own-pages`（结束前关标签）+ 单页签隐私隔离 |
-| `work` | 办公 / 业务 WorkAgent | 生成 ```` ```agent-protocol ````：`work/draft-before-send` + `work/verifier-gate` + `work/spend-limit` + 60s 热审批 |
-| `coding` *(旧版默认)* | 日常 Coding Agent 开发（`agent-guard`） | 先读后写、改代码后必须通过测试才能 push `main`、读 `.env` 后断网、自动保护检测到的锁文件/迁移目录 |
-| `db-readonly` | 后端 / 数据分析项目 | 包含 `coding` 全部保护 + **数据库严格只读**（硬拒绝一切 `DROP`/`DELETE`/`UPDATE`/`INSERT`）+ 禁删 `.sql` |
-| `ops-strict` | 生产运维 / 高敏仓库 | 步数上限 30 + 数据库只读 + **每次写文件和 `git push` 都必须人工单次审批** |
-| `minimal` | 轻度防越界、不限制改写习惯 | 仅启用工作区沙箱隔离 + 读敏感文件后断网，不强制先读后写 |
+| `coding` *(默认)* | 日常 Coding Agent 开发 | `coding/strict-pack`（新建文件放行、改写已有文件先读、推前先测、防死循环、爆炸半径、密钥断网）+ `coding/test-before-stop` + 自动保护检测到的锁文件/迁移目录 |
+| `browser` | 浏览器 Agent / Chrome DevTools & Playwright MCP | `browser/strict-active-tab` + `browser/close-own-pages`（结束前关闭自开页）+ 单页签隐私隔离 |
+| `work` | 办公 / 业务 WorkAgent | `work/draft-before-send` + `work/verifier-gate` + `work/spend-limit` + 60s 热审批 |
+| `minimal` | 极简防越界基线 | `coding/read-before-edit` + `net/secret-taint` |
 
-> **v1.7–v1.8 新增**：安装后可直接使用更简洁的 **`agents-lean`** 别名；支持 **`SessionStart`/`PreCompact` 第 0 步抗压缩记忆锚点**、**`browser/strict-active-tab`**（真实 Chrome DevTools / Playwright MCP 隐式当前页签隔离）、**`obligate` Stop-Gate**、**工具名通配符（`slack_*`）与多字段复合绑定**、**`proxy-http`**（Streamable HTTP/SSE 远程 MCP 代理）与 **`proxy --os-sandbox`**、**`agents-lean keygen`** 一键 HMAC-SHA256 密钥托管，以及 **`verify-protocol --all-sessions`** 多 Agent 跨会话联合溯源验真！
+> **v1.9 新增**：新建文件不再被 `coding/read-before-edit` 死锁（宿主真实验证 `file_exists` 且防伪造）；`inspect-tools` 与 `proxy`/`proxy-http` 自动发现真实 Agent 工具并报警拼写错误；全流程统一极简 `agent-protocol` CLI（`check` / `status` / `verify` / `report` / `reset` / `signal`）；`draft --llm` 闭环自动回灌 Lean 4 错误直至通过！
 
 ---
 

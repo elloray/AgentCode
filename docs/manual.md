@@ -13,47 +13,45 @@ After building once via `./scripts/build.sh` (add `agent-guard-proxy` to your `P
 ```sh
 cd /path/to/your/project
 
-# Option A (Natural Language -> Auto-Verified Rules):
-# Describe your boundaries in plain English or Chinese; Agents.lean drafts the rules
-# AND runs automatic Stage-1 Rust + Stage-2 Lean 4 kernel self-check before writing!
-agent-guard-proxy draft \
-  "Start in explore phase. Lock scope to src/auth. Do not modify migrations or billing. Max 10 modified files, max 4 consecutive edits to the same file. Never delete .sql files. Only allow hosts api.github.com." \
+# Step 1 (Optional): Inspect your Agent / MCP server's REAL tool names & parameter schemas
+agents-lean inspect-tools -- npx -y chrome-devtools-mcp@latest
+# Or remote HTTP MCP: agents-lean inspect-tools --url https://mcp.example.com/mcp
+
+# Step 2 (Option A — Arbitrary-Domain Natural Language -> Verified ```agent-protocol```):
+agents-lean draft \
+  "Before deploy_k8s require helm_diff; deny slack_*; limit run_migration to 2; read before edit; run tests before stop" \
   --out AGENTS.md
 
-# Or analyze an existing plain-prose requirements file:
-agent-guard-proxy draft --from-file docs/agent-rules.txt --out AGENTS.md
+# Or closed-loop LLM + discovered real tools + 3-round Lean 4 error self-repair:
+agents-lean draft --llm --provider ollama --from-file docs/agent-rules.txt --out AGENTS.md
 
-# Option B (Preset Template): Auto-detect lockfiles / migrations / CI and generate AGENTS.md
-agent-guard-proxy init --profile coding
+# Step 2 (Option B — Official Preset Template): Auto-detect lockfiles/migrations/CI and emit pure ```agent-protocol```
+agents-lean init                          # Default: coding
+# Or: agents-lean init --profile browser  |  --profile work  |  --profile minimal
 
-# Step 2: Safely wire your Agent CLI / IDE (preserves all existing config)
-agent-guard-proxy setup-claude --write    # Claude Code (.claude/settings.json)
-# Or:
-# agent-guard-proxy setup-codex --write   # OpenAI Codex CLI (.codex/hooks.json + .codex/config.toml; run /hooks to trust)
-# agent-guard-proxy setup-cursor --write  # Cursor (.cursor/hooks.json + .cursor/mcp.json)
-# agent-guard-proxy setup-gemini --write  # Gemini CLI (.gemini/settings.json)
+# Step 3: Verify rules + tool-name alignment + live counterexamples, then wire your Agent
+agents-lean check
+agents-lean setup-claude --write          # Claude Code (.claude/settings.json)
+# Or: setup-codex --write | setup-cursor --write | setup-gemini --write
 
-# Step 3: Run 5-point health check
-agent-guard-proxy doctor
+# Step 4: Run 5-point health check
+agents-lean doctor
 ```
 
 That's it — zero manual JSON editing and zero rule syntax to memorize!
 
-> Need a quick terminal refresher anytime? Run `agent-guard-proxy syntax`.
+> Need a quick terminal refresher anytime? Run `agents-lean syntax`.
 
-### Built-In `--profile` Templates
+### Built-In `--profile` Templates (All Pure `agent-protocol`)
 
 | Profile | Best For | Protections Included |
 | :--- | :--- | :--- |
-| `protocol` *(Recommended)* | Universal Coding + Stop-Gate | Generates ```` ```agent-protocol ````: `coding/strict-pack` + `coding/test-before-stop` + `context_anchor: true` |
-| `browser` | Browser / Chrome DevTools MCP Agents | Generates ```` ```agent-protocol ````: `browser/own-page` + `browser/close-own-pages` (Stop-Gate) + per-tab PII isolation |
-| `work` | Business / Office WorkAgents | Generates ```` ```agent-protocol ````: `work/draft-before-send` + `work/verifier-gate` + `work/spend-limit` + 60s hot approval |
-| `coding` *(legacy default)* | Everyday Coding Agents (`agent-guard`) | Read-before-write, test-before-push on `main`, permanent network isolation after reading `.env`, auto-detected lockfiles/migrations/CI protected |
-| `db-readonly` | Backend & analytics repos | Everything in `coding` + **strict read-only SQL** (all mutations/DDL hard-denied) + block deleting `.sql` files |
-| `ops-strict` | Production & high-risk ops | Step cap `30` + read-only SQL + **human single-use approval required for every file write and git push** |
-| `minimal` | Lightweight boundary only | Workspace sandbox + secret-read anti-exfiltration only (no read-before-write requirement) |
+| `coding` *(Default)* | Everyday Coding Agents | `coding/strict-pack` (allows brand-new files, enforces read-before-overwrite on existing files, test-before-push, anti-loop, blast-radius, secret-taint) + `coding/test-before-stop` + auto-detected protected repo files |
+| `browser` | Browser / Chrome DevTools & Playwright MCP | `browser/strict-active-tab` + `browser/close-own-pages` (Stop-Gate) + per-tab PII isolation |
+| `work` | Business / Office WorkAgents | `work/draft-before-send` + `work/verifier-gate` + `work/spend-limit` + 60s hot approval |
+| `minimal` | Lightweight baseline | `coding/read-before-edit` + `net/secret-taint` |
 
-> **v1.7–v1.8 Highlights**: Use the concise **`agents-lean`** alias after install; enjoy **Turn-0 `SessionStart`/`PreCompact` anti-compaction anchors**, **`browser/strict-active-tab`** (real Chrome DevTools & Playwright MCP implicit active-tab isolation), **`obligate` Stop-Gates**, **tool-name globs (`slack_*`) & multi-field composite bindings**, **`proxy-http`** (Streamable HTTP/SSE) & **`proxy --os-sandbox`**, one-command **`agents-lean keygen`** HMAC-SHA256 signing, and **`verify-protocol --all-sessions`** cross-session multi-agent lineage verification.
+> **v1.9 Highlights**: Host-verified new-file creation in `coding/read-before-edit` (zero deadlock, anti-spoofing, cross-agent file tool canonicalization); real agent tool auto-discovery (`inspect-tools` + passive `tools/list` capture + typo warnings); unified `agent-protocol` CLI (`check` / `status` / `verify` / `report` / `reset` / `signal`); and `draft --llm` closed-loop Lean 4 error-feedback self-repair.
 
 ---
 

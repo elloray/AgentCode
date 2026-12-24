@@ -7,7 +7,7 @@ set -euo pipefail
 # plus docs, examples, and SHA-256 checksums for GitHub Releases distribution.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-v1.8.0}"
+VERSION="${1:-v1.9.0}"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 case "$ARCH" in

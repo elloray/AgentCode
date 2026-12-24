@@ -1546,6 +1546,54 @@ pub fn list_workspace_protocol_logs(workspace: &Path) -> Result<Vec<(String, Pat
     Ok(out)
 }
 
+/// Resets a protocol session cleanly under POSIX flock: removes the session's JSONL trace,
+/// its O(1) FastState snapshot (`.fast.json`), and any pending hot-approval request files.
+pub fn reset_session(workspace: &Path, session: Option<&str>) -> Result<Value, String> {
+    let (path, _lock) = open_log_locked(workspace, session)?;
+    let snap = snapshot_path(&path);
+    let mut removed_log = false;
+    let mut removed_snapshot = false;
+    let mut removed_pending = 0u64;
+
+    if path.exists() {
+        std::fs::remove_file(&path)
+            .map_err(|e| format!("failed removing protocol log '{}': {e}", path.display()))?;
+        removed_log = true;
+    }
+    if snap.exists() {
+        std::fs::remove_file(&snap)
+            .map_err(|e| format!("failed removing protocol snapshot '{}': {e}", snap.display()))?;
+        removed_snapshot = true;
+    }
+    if let (Some(dir), Some(stem)) = (
+        path.parent(),
+        path.file_stem().and_then(|s| s.to_str()),
+    ) {
+        let prefix = format!("{stem}.pending-approval-");
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with(&prefix) && name.ends_with(".json") {
+                        if std::fs::remove_file(&p).is_ok() {
+                            removed_pending += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "session": session.unwrap_or(DEFAULT_SESSION_ID),
+        "log": path.display().to_string(),
+        "removedLog": removed_log,
+        "removedSnapshot": removed_snapshot,
+        "removedPendingApprovals": removed_pending,
+    }))
+}
+
 /// Public helper for `watch.rs` to discover active blocking `wait_approval_secs` requests.
 pub fn list_workspace_pending_approvals(workspace: &Path) -> Vec<Value> {
     let Ok(ws) = workspace_id(workspace) else {

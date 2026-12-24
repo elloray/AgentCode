@@ -181,6 +181,32 @@ fn handle_single_jsonrpc(
     if method == "tools/list" {
         return match forward_to_upstream(req, &req.body, cfg) {
             Ok(mut up_resp) => {
+                // Passively capture real remote MCP tool schemas & check AGENTS.md rules!
+                let is_sse = header_value(&up_resp.headers, "content-type")
+                    .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+                    .unwrap_or(false);
+                let list_val = if is_sse {
+                    extract_sse_jsonrpc_message(&up_resp.body, Some(&id))
+                } else {
+                    serde_json::from_slice::<Value>(&up_resp.body).ok()
+                };
+                if let Some(tools) = list_val
+                    .as_ref()
+                    .and_then(|m| m.get("result"))
+                    .and_then(|r| r.get("tools"))
+                    .and_then(|t| t.as_array())
+                {
+                    let warns = crate::tool_discovery::record_and_check_mcp_tools(
+                        &cfg.proto_ctx.workspace,
+                        &cfg.proto_ctx.kernel_bin,
+                        cfg.proto_ctx.agents_md.as_deref(),
+                        &format!("mcp:{}", cfg.upstream_url),
+                        tools,
+                    );
+                    for w in warns {
+                        eprintln!("[agents.lean WARNING] {w}");
+                    }
+                }
                 up_resp.body = inject_virtual_tools_into_response(&up_resp.headers, &up_resp.body);
                 up_resp
             }
