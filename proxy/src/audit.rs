@@ -3,7 +3,7 @@ use crate::kernel_client::KernelClient;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -562,8 +562,62 @@ pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// Default host-managed signing key path (`~/.agent-guard/signing.key`, mode `0600`).
+pub fn default_signing_key_path() -> PathBuf {
+    crate::daemon::runtime_base_dir().join("signing.key")
+}
+
+/// Generates a 256-bit cryptographically random HMAC-SHA256 signing key from `/dev/urandom`,
+/// writes it with owner-only `0600` permissions, and returns `(path, key_fingerprint_hex_16)`.
+pub fn generate_signing_key_file(
+    explicit_out: Option<&Path>,
+    force: bool,
+) -> Result<(PathBuf, String), String> {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+
+    let target = explicit_out
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_signing_key_path);
+    if target.exists() && !force {
+        return Err(format!(
+            "signing key '{}' already exists (pass --force to rotate/overwrite)",
+            target.display()
+        ));
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating '{}': {e}", parent.display()))?;
+    }
+    let mut rng = File::open("/dev/urandom")
+        .map_err(|e| format!("failed opening /dev/urandom for keygen: {e}"))?;
+    let mut raw_bytes = [0u8; 32];
+    rng.read_exact(&mut raw_bytes)
+        .map_err(|e| format!("failed reading 32 random bytes from /dev/urandom: {e}"))?;
+    let mut hex_key = String::with_capacity(64);
+    for b in raw_bytes {
+        hex_key.push_str(&format!("{b:02x}"));
+    }
+    let fingerprint = sha256_hex(hex_key.as_bytes())[..16].to_string();
+
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&target)
+        .map_err(|e| format!("failed creating signing key '{}': {e}", target.display()))?;
+    let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
+    f.write_all(format!("{hex_key}\n").as_bytes())
+        .map_err(|e| format!("failed writing signing key: {e}"))?;
+    f.sync_data()
+        .map_err(|e| format!("failed syncing signing key: {e}"))?;
+
+    Ok((target, fingerprint))
+}
+
 /// Resolves an optional out-of-band HMAC-SHA256 signing key from `--signing-key-file`,
-/// `AGENT_GUARD_SIGNING_KEY_FILE`, or `AGENT_GUARD_SIGNING_KEY` (trimmed non-empty bytes).
+/// `AGENT_GUARD_SIGNING_KEY_FILE`, `AGENT_GUARD_SIGNING_KEY`, or auto-discovered
+/// `~/.agent-guard/signing.key` (set `AGENT_GUARD_SIGNING_KEY=off` to opt out).
 pub fn load_signing_key(explicit_file: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
     if let Some(p) = explicit_file {
         let raw = std::fs::read_to_string(p)
@@ -588,6 +642,18 @@ pub fn load_signing_key(explicit_file: Option<&Path>) -> Result<Option<Vec<u8>>,
     }
     if let Ok(env_k) = std::env::var("AGENT_GUARD_SIGNING_KEY") {
         let trimmed = env_k.trim();
+        if matches!(trimmed, "off" | "none" | "OFF" | "NONE") {
+            return Ok(None);
+        }
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.as_bytes().to_vec()));
+        }
+    }
+    let default_p = default_signing_key_path();
+    if default_p.exists() {
+        let raw = std::fs::read_to_string(&default_p)
+            .map_err(|e| format!("failed reading default signing key '{}': {e}", default_p.display()))?;
+        let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return Ok(Some(trimmed.as_bytes().to_vec()));
         }
@@ -630,5 +696,19 @@ mod tests {
             hmac_sha256_hex(&k6, b"Test Using Larger Than Block-Size Key - Hash Key First"),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
+    }
+
+    #[test]
+    fn test_keygen_creates_600_key_and_loads() {
+        let p = std::env::temp_dir().join(format!("ag-keygen-test-{}.key", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let (path, fp) = generate_signing_key_file(Some(&p), false).unwrap();
+        assert_eq!(path, p);
+        assert_eq!(fp.len(), 16);
+        // Second call without --force must fail-closed
+        assert!(generate_signing_key_file(Some(&p), false).is_err());
+        let loaded = load_signing_key(Some(&p)).unwrap().unwrap();
+        assert_eq!(loaded.len(), 64);
+        let _ = std::fs::remove_file(&p);
     }
 }

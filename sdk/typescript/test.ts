@@ -72,21 +72,23 @@ try {
   const dep = await deploy({ env: "prod" });
   assert.equal(dep.deployed, "prod");
 
-  // 4. Introspection checklist
+  // 4. Introspection checklist, contextAnchor & stopGate
   const chk = (await guard.checklist()) as { ok: boolean; rules: unknown[] };
   assert.equal(chk.ok, true);
   assert.equal(chk.rules.length, 2);
 
+  const anchor = await guard.contextAnchor({ source: "compact" });
+  assert.ok(anchor.includes("Ground-Truth Memory Anchor (compact)"), anchor);
+
+  const sg = await guard.stopGate({ throwOnBlock: true });
+  assert.equal(sg.allow, true);
+
   guard.close();
 
-  // 5. Offline Lean 4 replay verification
-  const out = execFileSync(
-    proxyBin,
-    ["verify-protocol", "--workspace", tmpDir, "--kernel", kernelBin, "--session", "ts-sdk-1"],
-    { encoding: "utf-8" }
-  );
+  // 5. Offline Lean 4 replay verification (via built-in SDK verify() helper)
+  const out = guard.verify();
   assert.ok(out.includes("VERDICT        : PASS"), out);
-  console.log("PASS: TypeScript SDK live test + Lean 4 offline replay verified.");
+  console.log("PASS: TypeScript SDK live test (incl. stopGate + contextAnchor + verify) verified.");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

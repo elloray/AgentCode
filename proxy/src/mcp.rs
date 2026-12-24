@@ -70,6 +70,7 @@ pub struct ProtocolMcpContext {
     pub pure_protocol_mode: bool,
     pub agent_id: Option<String>,
     pub wait_approval_secs: Option<u64>,
+    pub os_sandbox: bool,
 }
 
 pub fn virtual_guard_tool_defs_pub() -> Vec<Value> {
@@ -179,13 +180,46 @@ pub fn run_mcp_proxy_with_protocol<G: ToolGate>(
         return Err("upstream MCP server command cannot be empty".to_string());
     }
 
-    let mut upstream = Command::new(&upstream_cmd[0])
-        .args(&upstream_cmd[1..])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("failed to spawn upstream MCP server '{}': {e}", upstream_cmd[0]))?;
+    let use_sandbox = proto_ctx.as_ref().map(|c| c.os_sandbox).unwrap_or(false);
+    let mut upstream = if use_sandbox {
+        let pctx = proto_ctx.as_ref().unwrap();
+        let compiled_opt =
+            crate::agents_md::load_policy_for_workspace(&pctx.workspace, pctx.agents_md.as_deref())
+                .ok();
+        let protected = compiled_opt
+            .as_ref()
+            .map(|c| c.policy.protected_paths.as_slice())
+            .unwrap_or(&[]);
+        let proto_st = protocol::status_summary(
+            &pctx.workspace,
+            &pctx.kernel_bin,
+            pctx.agents_md.as_deref(),
+            pctx.session.as_deref(),
+        )
+        .ok();
+        let sb_pol = crate::os_sandbox::derive_policy_from_lean_state(
+            &pctx.workspace,
+            None,
+            proto_st.as_ref(),
+            protected,
+        );
+        eprintln!(
+            "[agents.lean MCP OS-Sandbox] backend={} | {} | denied_writes={} | network={}",
+            crate::os_sandbox::backend_name(),
+            sb_pol.reason_summary,
+            sb_pol.denied_write_paths.len(),
+            if sb_pol.allow_network { "allow" } else { "BLOCKED" }
+        );
+        crate::os_sandbox::spawn_command_sandboxed(upstream_cmd, workspace_root, &sb_pol)?
+    } else {
+        Command::new(&upstream_cmd[0])
+            .args(&upstream_cmd[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("failed to spawn upstream MCP server '{}': {e}", upstream_cmd[0]))?
+    };
 
     let mut up_stdin = upstream
         .stdin

@@ -56,19 +56,46 @@ structure Event where
   ts   : Nat := 0
   deriving DecidableEq, Repr
 
-/-- 引用调用参数或执行返回值字段。 -/
+/-- 单个原子字段引用（用于组成复合绑定）。 -/
+inductive AtomicField where
+  | arg (key : String)
+  | out (key : String)
+  deriving DecidableEq, Repr
+
+def AtomicField.render : AtomicField → String
+  | .arg k => s!"argument '{k}'"
+  | .out k => s!"result field '{k}'"
+
+/-- 引用调用参数、执行返回值字段，或多字段复合键（如 `(tenantId, docId)`）。 -/
 inductive Field where
   | arg (key : String)
   | out (key : String)
+  | composite (fields : List AtomicField)
   deriving DecidableEq, Repr
 
 def Field.render : Field → String
   | .arg k => s!"argument '{k}'"
   | .out k => s!"result field '{k}'"
+  | .composite fs => "(" ++ String.intercalate ", " (fs.map AtomicField.render) ++ ")"
+
+/-- 无碰撞复合标量编码：将多字段值列表单射编码为 `Val`（单值退化为自身）。 -/
+def encodeValTag : Val → String
+  | .str s => s!"s:{s.length}:{s}"
+  | .num n => s!"n:{n}"
+  | .bool b => if b then "b:1" else "b:0"
+
+def encodeCompositeVal : List Val → Val
+  | [v] => v
+  | vs => .str ("⟨" ++ String.intercalate "," (vs.map encodeValTag) ++ "⟩")
+
+def Event.getAtomic (e : Event) : AtomicField → Option Val
+  | .arg k => e.call.args.lookup k
+  | .out k => e.out.lookup k
 
 def Event.get (e : Event) : Field → Option Val
   | .arg k => e.call.args.lookup k
   | .out k => e.out.lookup k
+  | .composite fs => (fs.mapM e.getAtomic).map encodeCompositeVal
 
 def Call.asEvent (c : Call) : Event :=
   { call := c, ok := true, out := [], ts := c.ts }
@@ -165,8 +192,53 @@ structure Pattern where
   requireOk : Bool := true
   deriving DecidableEq, Repr
 
+/-- 零回溯工具名通配符匹配：支持精确匹配、`*`、`prefix*`、`*suffix` 及 `prefix*suffix`。 -/
+def globMatchChars : List Char → List Char → Bool
+  | [], [] => true
+  | [], _ :: _ => false
+  | c :: ps, s =>
+    if c == '*' then
+      if ps.isEmpty then true
+      else s.length >= ps.length && (s.drop (s.length - ps.length)) == ps
+    else
+      match s with
+      | [] => false
+      | sc :: ss => c == sc && globMatchChars ps ss
+
+def matchesToolPat (pat tool : String) : Bool :=
+  if pat == "*" then true
+  else globMatchChars pat.toList tool.toList
+
 def matchesTool (tools : List String) (tool : String) : Bool :=
-  tools.isEmpty || tools.contains tool
+  tools.isEmpty || tools.any (fun p => matchesToolPat p tool)
+
+theorem globMatchChars_self (cs : List Char) : globMatchChars cs cs = true := by
+  induction cs with
+  | nil => rfl
+  | cons c rest ih =>
+    unfold globMatchChars
+    by_cases hc : (c == '*') = true
+    · simp only [hc, ↓reduceIte]
+      cases rest with
+      | nil => rfl
+      | cons r rs => simp
+    · simp only [hc, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, Bool.true_and]
+      exact ih
+
+theorem matchesTool_wildcard (tool : String) : matchesTool ["*"] tool = true := by
+  simp [matchesTool, matchesToolPat]
+
+theorem globMatchChars_prefix_star (pfx suf : List Char) (hno : '*' ∉ pfx) :
+    globMatchChars (pfx ++ ['*']) (pfx ++ suf) = true := by
+  induction pfx with
+  | nil => simp [globMatchChars]
+  | cons c rest ih =>
+    have hcNe : c ≠ '*' := fun h => hno (h ▸ List.mem_cons_self)
+    have hc : (c == '*') = false := beq_false_of_ne hcNe
+    have hr : '*' ∉ rest := fun h => hno (List.mem_cons_of_mem c h)
+    simp only [List.cons_append, globMatchChars, hc, Bool.false_eq_true, ↓reduceIte,
+      beq_self_eq_true, Bool.true_and]
+    exact ih hr
 
 def matchesEvent (pat : Pattern) (e : Event) : Bool :=
   (!pat.requireOk || e.ok) && matchesTool pat.tools e.call.tool && evalPred e pat.pred
@@ -174,15 +246,27 @@ def matchesEvent (pat : Pattern) (e : Event) : Bool :=
 def matchesCall (pat : Pattern) (c : Call) : Bool :=
   matchesTool pat.tools c.tool && evalPred c.asEvent pat.pred
 
-/-! ## 2. 五类通用规则代数 (Universal Rule Algebra) -/
+/-! ## 2. 六类通用规则代数 (Universal Rule Algebra) -/
 
-/-- 参数/返回值绑定：把前置事件的 `earlierField` 与目标调用的参数 `targetArg` 绑定为同一值。
+/-- 参数/返回值绑定：把前置事件的 `earlierField` 与目标调用的参数 `targetArg`（或复合 `targetFields`）绑定为同一值。
     若配置了 `invalidatedBy`，`invalidateField` 指定失效事件里提取绑定值的字段（留空则按全局失效）。 -/
 structure Binding where
   earlierField    : Field
   targetArg       : String
   invalidateField : Option Field := none
+  targetFields    : List String := []
   deriving DecidableEq, Repr
+
+/-- 从目标调用提取绑定值（单字段时退化为 `c.args.lookup b.targetArg`，复合绑定时单射编码全部字段）。 -/
+def Binding.getTarget (b : Binding) (c : Call) : Option Val :=
+  match b.targetFields with
+  | [] => c.args.lookup b.targetArg
+  | ks => (ks.mapM (fun k => c.args.lookup k)).map encodeCompositeVal
+
+def Binding.renderTarget (b : Binding) : String :=
+  match b.targetFields with
+  | [] => b.targetArg
+  | ks => "(" ++ String.intercalate ", " ks ++ ")"
 
 /-- `limit` 规则的计数 / 聚合模式。 -/
 inductive LimitMode where
@@ -286,7 +370,7 @@ def isBoundWitness (need : Pattern) (b : Binding) (v : Val) (e : Event) : Bool :
 
 /-- 辅助：事件 `e` 是否消费了某个绑定值 `v` 的一次单次额度。 -/
 def isBoundConsume (target : Pattern) (b : Binding) (v : Val) (e : Event) : Bool :=
-  matchesEvent target e && e.call.args.lookup b.targetArg == some v
+  matchesEvent target e && b.getTarget e.call == some v
 
 /-- 规范语义 1a：无绑定、非消费 `requireSince`（Past-LTL `Since`）。 -/
 def specSinceFlag (need : Pattern) (invOpt : Option Pattern) : List Event → Bool
@@ -392,7 +476,7 @@ def stepTimedValTsBag (target need : Pattern) (b : Binding) (invOpt : Option Pat
           | none => afterInv
         else afterInv
       if matchesEvent target e then
-        match e.call.args.lookup b.targetArg with
+        match b.getTarget e.call with
         | some w => if isBoundInvalid invOpt b w e then afterAdd else removeOneFreshValTs ttl e.ts w afterAdd
         | none => afterAdd
       else afterAdd
@@ -404,7 +488,7 @@ def stepTimedValTsBag (target need : Pattern) (b : Binding) (invOpt : Option Pat
         | none => prev
       else prev
     if matchesEvent target e then
-      match e.call.args.lookup b.targetArg with
+      match b.getTarget e.call with
       | some w => removeOneFreshValTs ttl e.ts w afterAdd
       | none => afterAdd
     else afterAdd
@@ -536,7 +620,7 @@ def check (r : Rule) (hist : List Event) (c : Call) : Bool :=
           if consumeOnce then specSinceCount target need invOpt hist > 0
           else specSinceFlag need invOpt hist
         | some b =>
-          match c.args.lookup b.targetArg with
+          match b.getTarget c with
           | none => false
           | some v =>
             if consumeOnce then specSinceBoundCount target need b invOpt v hist > 0
@@ -551,7 +635,7 @@ def check (r : Rule) (hist : List Event) (c : Call) : Bool :=
             | some t => isFresh (some ttl) t c.ts
             | none => false
         | some b =>
-          match c.args.lookup b.targetArg with
+          match b.getTarget c with
           | none => false
           | some v =>
             if consumeOnce then
@@ -567,7 +651,7 @@ def check (r : Rule) (hist : List Event) (c : Call) : Bool :=
       match bindOpt with
       | none => !specForbidActive trigger clearedBy hist
       | some b =>
-        match c.args.lookup b.targetArg with
+        match b.getTarget c with
         | none => false
         | some v => !specForbidBoundActive trigger b clearedBy v hist
   | .workflow initial transitions forbidInState =>
@@ -759,7 +843,7 @@ theorem forbidAfter_bound_blocks_after_trigger (id : String) (msg : Option Strin
     (hnotClearTrig : isBoundInvalid clearedBy b v trig = false)
     (hnoClear : ∀ x ∈ pre, isBoundInvalid clearedBy b v x = false)
     (hforb : matchesCall forbidden c = true)
-    (hcarg : c.args.lookup b.targetArg = some v) :
+    (hcarg : b.getTarget c = some v) :
     check ⟨id, .forbidAfter trigger forbidden clearedBy (some b), msg⟩ (pre ++ trig :: post) c = false := by
   have hact : specForbidBoundActive trigger b clearedBy v (pre ++ trig :: post) = true := by
     induction pre with
@@ -997,7 +1081,7 @@ def stepRuleState (r : Rule) (st : RuleState) (e : Event) : RuleState :=
                 else afterInv
               let afterCons :=
                 if matchesEvent target e then
-                  match e.call.args.lookup b.targetArg with
+                  match b.getTarget e.call with
                   | some w => if isBoundInvalid invOpt b w e then afterAdd else removeOne w afterAdd
                   | none => afterAdd
                 else afterAdd
@@ -1011,7 +1095,7 @@ def stepRuleState (r : Rule) (st : RuleState) (e : Event) : RuleState :=
               else prev
             let afterCons :=
               if matchesEvent target e then
-                match e.call.args.lookup b.targetArg with
+                match b.getTarget e.call with
                 | some w => removeOne w afterAdd
                 | none => afterAdd
               else afterAdd
@@ -1164,7 +1248,7 @@ def checkRuleFast (r : Rule) (st : RuleState) (c : Call) : Bool :=
           else
             match st with | .flag b => b | _ => false
         | some b =>
-          match c.args.lookup b.targetArg with
+          match b.getTarget c with
           | none => false
           | some v =>
             if consumeOnce then
@@ -1183,7 +1267,7 @@ def checkRuleFast (r : Rule) (st : RuleState) (c : Call) : Bool :=
             | .optTs (some t) => isFresh (some ttl) t c.ts
             | _ => false
         | some b =>
-          match c.args.lookup b.targetArg with
+          match b.getTarget c with
           | none => false
           | some v =>
             if consumeOnce then
@@ -1203,7 +1287,7 @@ def checkRuleFast (r : Rule) (st : RuleState) (c : Call) : Bool :=
       match bindOpt with
       | none => match st with | .flag b => !b | _ => true
       | some b =>
-        match c.args.lookup b.targetArg with
+        match b.getTarget c with
         | none => false
         | some v => match st with | .valSet xs => !xs.contains v | _ => true
   | .workflow initial _ forbidInState =>
@@ -1659,7 +1743,7 @@ theorem replay_checkRuleFast_eq_check (r : Rule) (hist : List Event) (c : Call) 
       | false => rfl
       | true =>
         simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-        cases c.args.lookup b.targetArg with
+        cases b.getTarget c with
         | none => rfl
         | some v => dsimp only; rw [heq v]
   | workflow initial transitions forbidInState =>
@@ -1829,7 +1913,7 @@ theorem replay_checkRuleFast_eq_check (r : Rule) (hist : List Event) (c : Call) 
           simp only [checkRuleFast, check, Bool.false_eq_true, ↓reduceIte]
           split
           · rfl
-          · cases c.args.lookup b.targetArg with
+          · cases b.getTarget c with
             | none => rfl
             | some v => exact heq v
         | true =>
@@ -1864,7 +1948,7 @@ theorem replay_checkRuleFast_eq_check (r : Rule) (hist : List Event) (c : Call) 
                       · simp [countEq, beq_false_of_ne hwv]
                 have hcons : ∀ (base : List Val),
                     countEq v (if matchesEvent target e = true then
-                      match e.call.args.lookup b.targetArg with
+                      match b.getTarget e.call with
                       | some w => removeOne w base
                       | none => base
                     else base) = if isBoundConsume target b v e = true then countEq v base - 1 else countEq v base := by
@@ -1874,7 +1958,7 @@ theorem replay_checkRuleFast_eq_check (r : Rule) (hist : List Event) (c : Call) 
                   | false => simp
                   | true =>
                     simp only [↓reduceIte, Bool.true_and]
-                    cases hl : e.call.args.lookup b.targetArg with
+                    cases hl : b.getTarget e.call with
                     | none => simp
                     | some w =>
                       by_cases hwv : w = v
@@ -1957,7 +2041,7 @@ theorem replay_checkRuleFast_eq_check (r : Rule) (hist : List Event) (c : Call) 
                           simp [hbiw, hne, countEq]
                   have hcons : ∀ (base : List Val),
                       countEq v (if matchesEvent target e = true then
-                        match e.call.args.lookup b.targetArg with
+                        match b.getTarget e.call with
                         | some w => if isBoundInvalid (some inv) b w e = true then base else removeOne w base
                         | none => base
                       else base) =
@@ -1971,7 +2055,7 @@ theorem replay_checkRuleFast_eq_check (r : Rule) (hist : List Event) (c : Call) 
                       cases isBoundInvalid (some inv) b v e <;> simp
                     | true =>
                       simp only [↓reduceIte, Bool.true_and]
-                      cases hl : e.call.args.lookup b.targetArg with
+                      cases hl : b.getTarget e.call with
                       | none =>
                         cases isBoundInvalid (some inv) b v e <;> simp
                       | some w =>
@@ -1991,7 +2075,7 @@ theorem replay_checkRuleFast_eq_check (r : Rule) (hist : List Event) (c : Call) 
           simp only [checkRuleFast, check, ↓reduceIte]
           split
           · rfl
-          · cases c.args.lookup b.targetArg with
+          · cases b.getTarget c with
             | none => rfl
             | some v => simp [heq v]
     | some ttl =>
@@ -2104,7 +2188,7 @@ theorem replay_checkRuleFast_eq_check (r : Rule) (hist : List Event) (c : Call) 
           simp only [checkRuleFast, check, Bool.false_eq_true, ↓reduceIte]
           split
           · rfl
-          · cases c.args.lookup b.targetArg with
+          · cases b.getTarget c with
             | none => rfl
             | some v => simp [heq v]
         | true =>
@@ -2174,14 +2258,14 @@ def reserveRuleState (r : Rule) (st : RuleState) (p : Call) : RuleState :=
   | .requireSince target _ (some b) _ true none =>
     let cur := match st with | .valBag xs => xs | _ => []
     if matchesCall target p then
-      match p.args.lookup b.targetArg with
+      match b.getTarget p with
       | some w => .valBag (removeOne w cur)
       | none => .valBag cur
     else .valBag cur
   | .requireSince target _ (some b) _ true (some ttl) =>
     let cur := match st with | .valTsBag xs => xs | _ => []
     if matchesCall target p then
-      match p.args.lookup b.targetArg with
+      match b.getTarget p with
       | some w => .valTsBag (removeOneFreshValTs ttl p.ts w cur)
       | none => .valTsBag cur
     else .valTsBag cur
@@ -2342,17 +2426,17 @@ theorem reserve_limitTotal_blocks_when_saturated (id : String) (msg : Option Str
   simp only [checkRuleFast, hmatch, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
   simp [Nat.not_lt.mpr hsat]
 
-private def countBoundMatchingCalls (pat : Pattern) (argKey : String) (v : Val) : List Call → Nat
+private def countBoundMatchingCalls (pat : Pattern) (b : Binding) (v : Val) : List Call → Nat
   | [] => 0
   | p :: rest =>
-    (if matchesCall pat p && p.args.lookup argKey == some v then 1 else 0) +
-    countBoundMatchingCalls pat argKey v rest
+    (if matchesCall pat p && b.getTarget p == some v then 1 else 0) +
+    countBoundMatchingCalls pat b v rest
 
 private theorem applyPending_boundConsume (id : String) (msg : Option String)
     (target need : Pattern) (b : Binding) (invOpt : Option Pattern)
     (v : Val) (xs : List Val) (pending : List Call) :
     ∃ ys, applyPending ⟨id, .requireSince target need (some b) invOpt true none, msg⟩ (.valBag xs) pending = .valBag ys ∧
-      countEq v ys = countEq v xs - countBoundMatchingCalls target b.targetArg v pending := by
+      countEq v ys = countEq v xs - countBoundMatchingCalls target b v pending := by
   induction pending generalizing xs with
   | nil => exact ⟨xs, rfl, by simp [countBoundMatchingCalls]⟩
   | cons p rest ih =>
@@ -2363,7 +2447,7 @@ private theorem applyPending_boundConsume (id : String) (msg : Option String)
       exact ih xs
     | true =>
       simp only [Bool.true_and, ↓reduceIte]
-      cases hlu : p.args.lookup b.targetArg with
+      cases hlu : b.getTarget p with
       | none =>
         have h0 : (Option.none == some v) = false := rfl
         simp only [h0, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
@@ -2380,16 +2464,16 @@ private theorem applyPending_boundConsume (id : String) (msg : Option String)
           rw [hcnt, countEq_removeOne_ne v w hvw]
           simp only [hne, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
 
-/-- 定理 R5（带字段绑定的单次消费并发防双花，零 `sorry`）：
-    若实体 `v`（如 `draftId="dr-1"`）当前剩余 `countEq v xs` 份单次凭证，
+/-- 定理 R5（带字段/复合绑定的单次消费并发防双花，零 `sorry`）：
+    若实体 `v`（如 `draftId="dr-1"` 或复合键 `(tenantId, docId)`）当前剩余 `countEq v xs` 份单次凭证，
     且并发队列中已有至少 `countEq v xs` 个针对同一实体 `v` 的在途调用，
     则新的针对 `v` 的匹配调用 `c` 数学上必然被拦截（彻底杜绝并行双发同一草稿）。 -/
 theorem reserve_consumeOnce_bound_blocks_when_exhausted (id : String) (msg : Option String)
     (target need : Pattern) (b : Binding) (invOpt : Option Pattern)
     (v : Val) (xs : List Val) (pending : List Call) (c : Call)
     (hmatch : matchesCall target c = true)
-    (hcarg : c.args.lookup b.targetArg = some v)
-    (hexh : countEq v xs ≤ countBoundMatchingCalls target b.targetArg v pending) :
+    (hcarg : b.getTarget c = some v)
+    (hexh : countEq v xs ≤ countBoundMatchingCalls target b v pending) :
     checkRuleWithPending ⟨id, .requireSince target need (some b) invOpt true none, msg⟩ (.valBag xs) pending c = false := by
   obtain ⟨ys, hys, hcnt⟩ := applyPending_boundConsume id msg target need b invOpt v xs pending
   unfold checkRuleWithPending
@@ -2523,7 +2607,7 @@ private theorem applyPending_boundTtlConsume (id : String) (msg : Option String)
     (hsameTs : ∀ p ∈ pending, p.ts = nowTs) :
     ∃ ys, applyPending ⟨id, .requireSince target need (some b) invOpt true (some ttl), msg⟩ (.valTsBag xs) pending = .valTsBag ys ∧
       countFreshValTs ttl nowTs v ys =
-        countFreshValTs ttl nowTs v xs - countBoundMatchingCalls target b.targetArg v pending := by
+        countFreshValTs ttl nowTs v xs - countBoundMatchingCalls target b v pending := by
   induction pending generalizing xs with
   | nil => exact ⟨xs, rfl, by simp [countBoundMatchingCalls]⟩
   | cons p rest ih =>
@@ -2536,7 +2620,7 @@ private theorem applyPending_boundTtlConsume (id : String) (msg : Option String)
       exact ih xs hrestTs
     | true =>
       simp only [Bool.true_and, ↓reduceIte, hpTs]
-      cases hlu : p.args.lookup b.targetArg with
+      cases hlu : b.getTarget p with
       | none =>
         have h0 : (Option.none == some v) = false := rfl
         simp only [h0, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
@@ -2553,15 +2637,15 @@ private theorem applyPending_boundTtlConsume (id : String) (msg : Option String)
           rw [hcnt, countFreshValTs_removeOneFreshValTs_ne ttl nowTs v w hvw]
           simp only [hne, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
 
-/-- 定理 R7（带字段绑定 + TTL 时效的单次消费并发防双花，零 `sorry`）：
+/-- 定理 R7（带字段/复合绑定 + TTL 时效的单次消费并发防双花，零 `sorry`）：
     同一实体 `v` 的全部新鲜单次凭证被同刻并发调用占满时，新的针对 `v` 的调用必然被拦。 -/
 theorem reserve_consumeOnce_bound_ttl_blocks_when_exhausted (id : String) (msg : Option String)
     (target need : Pattern) (b : Binding) (invOpt : Option Pattern) (ttl : Nat)
     (v : Val) (xs : List (Val × Nat)) (pending : List Call) (c : Call)
     (hmatch : matchesCall target c = true)
-    (hcarg : c.args.lookup b.targetArg = some v)
+    (hcarg : b.getTarget c = some v)
     (hsameTs : ∀ p ∈ pending, p.ts = c.ts)
-    (hexh : countFreshValTs ttl c.ts v xs ≤ countBoundMatchingCalls target b.targetArg v pending) :
+    (hexh : countFreshValTs ttl c.ts v xs ≤ countBoundMatchingCalls target b v pending) :
     checkRuleWithPending ⟨id, .requireSince target need (some b) invOpt true (some ttl), msg⟩ (.valTsBag xs) pending c = false := by
   obtain ⟨ys, hys, hcnt⟩ := applyPending_boundTtlConsume id msg target need b invOpt ttl c.ts v xs pending hsameTs
   unfold checkRuleWithPending
@@ -2729,12 +2813,12 @@ def hintFast (r : Rule) (st : RuleState) (c : Call) : String :=
         let availNote :=
           if validList.isEmpty then " Currently none are active."
           else s!" Currently active valid values: {renderVals validList}."
-        match c.args.lookup b.targetArg with
+        match b.getTarget c with
         | some v =>
           s!"No active fresh successful '{needDesc}' has {b.earlierField.render} = {v.render}{onceNote}{ttlNote}.{availNote} " ++
-          s!"Call '{needDesc}' first or use an active valid '{b.targetArg}'."
+          s!"Call '{needDesc}' first or use an active valid '{b.renderTarget}'."
         | none =>
-          s!"'{c.tool}' must specify argument '{b.targetArg}' matching {b.earlierField.render} of an active '{needDesc}'{ttlNote}.{availNote}"
+          s!"'{c.tool}' must specify argument '{b.renderTarget}' matching {b.earlierField.render} of an active '{needDesc}'{ttlNote}.{availNote}"
     | .forbidAfter trigger _ clearedBy bindOpt =>
       let trigDesc := renderTools trigger.tools
       let clearNote := match clearedBy with
@@ -2744,11 +2828,11 @@ def hintFast (r : Rule) (st : RuleState) (c : Call) : String :=
       | none =>
         s!"'{c.tool}' is forbidden after '{trigDesc}' occurred.{clearNote}"
       | some b =>
-        match c.args.lookup b.targetArg with
+        match b.getTarget c with
         | some v =>
-          s!"'{c.tool}' with {b.targetArg}={v.render} is forbidden because '{trigDesc}' tainted {b.earlierField.render}={v.render}.{clearNote}"
+          s!"'{c.tool}' with {b.renderTarget}={v.render} is forbidden because '{trigDesc}' tainted {b.earlierField.render}={v.render}.{clearNote}"
         | none =>
-          s!"'{c.tool}' requires '{b.targetArg}' for entity-scoped taint isolation rule '{r.id}' (fail-closed)."
+          s!"'{c.tool}' requires '{b.renderTarget}' for entity-scoped taint isolation rule '{r.id}' (fail-closed)."
     | .workflow initial transitions _ =>
       let cur := match st with | .wf s => s | _ => initial
       let nexts := transitions.filter (fun t => t.fromState == "*" || t.fromState == cur)
@@ -3061,14 +3145,45 @@ private def singlePresetRules (name : String) : Except String (List Rule) :=
     .ok [{
       id := "browser:close-own-pages"
       kind := .obligate
-        { tools := ["new_page"] }
-        { tools := ["close_page"] }
+        { tools := ["new_page", "browser_new_tab"] }
+        { tools := ["close_page", "browser_close_tab"] }
         { tools := ["$lifecycle:stop"] }
         (some { earlierField := .out "pageId", targetArg := "pageId", invalidateField := some (.arg "pageId") })
       message := some "Close every browser tab you opened via new_page before ending the task."
     }]
+  | "browser/strict-active-tab" =>
+    .ok [
+      {
+        id := "browser:active-tab-session"
+        kind := .workflow "foreign_tab"
+          [ { fromState := "*", onEvent := { tools := ["new_page", "browser_new_tab"] }, toState := "own_tab" },
+            { fromState := "*", onEvent := { tools := ["select_page", "browser_select_tab"] }, toState := "own_tab" },
+            { fromState := "own_tab", onEvent := { tools := ["close_page", "browser_close_tab"] }, toState := "foreign_tab" } ]
+          [ ("foreign_tab", { tools := ["navigate_page", "click", "fill", "fill_form", "type_text", "hover", "drag", "press_key", "evaluate_script", "browser_navigate", "browser_click", "browser_type", "browser_fill_form", "browser_press_key", "browser_hover", "browser_drag", "browser_evaluate"] }) ]
+        message := some "Open your own browser tab (new_page / browser_tabs action=new) before interacting; closing a tab returns focus to foreign_tab until you select or open an own tab."
+      },
+      {
+        id := "browser:select-own-tab-only"
+        kind := .requireSince
+          { tools := ["select_page", "browser_select_tab"] }
+          { tools := ["new_page", "browser_new_tab"] }
+          (some { earlierField := .out "pageId", targetArg := "pageId", invalidateField := some (.arg "pageId") })
+          (some { tools := ["close_page", "browser_close_tab"] })
+          false
+        message := some "You may only select tabs opened by this agent session (never user-owned pre-existing tabs)."
+      },
+      {
+        id := "browser:close-own-pages"
+        kind := .obligate
+          { tools := ["new_page", "browser_new_tab"] }
+          { tools := ["close_page", "browser_close_tab"] }
+          { tools := ["$lifecycle:stop"] }
+          (some { earlierField := .out "pageId", targetArg := "pageId", invalidateField := some (.arg "pageId") })
+        message := some "Close every browser tab you opened before finishing."
+      }
+    ]
   | other =>
-    .error s!"Unknown protocol preset '{other}'. Available: coding/read-before-edit, coding/test-before-push, coding/fresh-test-before-push, coding/test-before-stop, coding/anti-loop, coding/blast-radius, coding/strict-pack, net/secret-taint, browser/own-page, browser/close-own-pages, work/draft-before-send, work/verifier-gate, work/spend-limit"
+    .error s!"Unknown protocol preset '{other}'. Available: coding/read-before-edit, coding/test-before-push, coding/fresh-test-before-push, coding/test-before-stop, coding/anti-loop, coding/blast-radius, coding/strict-pack, net/secret-taint, browser/own-page, browser/close-own-pages, browser/strict-active-tab, work/draft-before-send, work/verifier-gate, work/spend-limit"
 
 def presetRules (name : String) : Except String (List Rule) :=
   match name with
@@ -3205,5 +3320,32 @@ private def oHistAllClosed : List Event := mkEv "close_page" [("pageId", .num 11
 #guard allowed [testStopCloseRule] oHistAllClosed (mkCall "$lifecycle:stop" []) == true
 #guard checkFast [testStopCloseRule] (replayFast [testStopCloseRule] oHistOneClosed) (mkCall "$lifecycle:stop" []) == false
 #guard checkFast [testStopCloseRule] (replayFast [testStopCloseRule] oHistAllClosed) (mkCall "$lifecycle:stop" []) == true
+
+-- 7) Tool name glob patterns (`slack_*`, `*_delete`) & multi-field composite bindings!
+private def testGlobDeny : Rule :=
+  { id := "no-slack-or-delete", kind := .deny { tools := ["slack_*", "*_delete"] } }
+
+#guard allowed [testGlobDeny] [] (mkCall "slack_post_message" []) == false
+#guard allowed [testGlobDeny] [] (mkCall "user_delete" []) == false
+#guard allowed [testGlobDeny] [] (mkCall "slack_read" []) == false
+#guard allowed [testGlobDeny] [] (mkCall "github_read" []) == true
+
+private def testCompositeBind : Rule :=
+  { id := "tenant-doc-read",
+    kind := .requireSince
+      { tools := ["edit_doc"] }
+      { tools := ["read_doc"] }
+      (some { earlierField := .composite [.arg "tenantId", .arg "docId"],
+              targetArg := "tenantId",
+              targetFields := ["tenantId", "docId"] })
+      none false }
+
+private def cHist : List Event :=
+  [mkEv "read_doc" [("tenantId", .str "acme"), ("docId", .str "d1")]]
+
+#guard allowed [testCompositeBind] cHist (mkCall "edit_doc" [("tenantId", .str "acme"), ("docId", .str "d1")]) == true
+#guard allowed [testCompositeBind] cHist (mkCall "edit_doc" [("tenantId", .str "other"), ("docId", .str "d1")]) == false
+#guard allowed [testCompositeBind] cHist (mkCall "edit_doc" [("tenantId", .str "acme"), ("docId", .str "d2")]) == false
+#guard checkFast [testCompositeBind] (replayFast [testCompositeBind] cHist) (mkCall "edit_doc" [("tenantId", .str "other"), ("docId", .str "d1")]) == false
 
 end AgentGuard.Protocol

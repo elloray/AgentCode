@@ -17,7 +17,7 @@
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 
 #[derive(Debug, Clone)]
 pub struct OsSandboxPolicy {
@@ -138,8 +138,10 @@ pub fn derive_policy_from_lean_state(
         vec![ws_real.clone()]
     };
 
-    // 4. Protected paths (always includes AGENTS.md + harness configs + user protect_paths)
+    // 4. Protected paths (always includes AGENTS.md + harness configs + ~/.agent-guard + user protect_paths)
     let mut denied_write_paths: Vec<PathBuf> = Vec::new();
+    let rt_dir = canonicalize_best_effort(&crate::daemon::runtime_base_dir());
+    denied_write_paths.push(rt_dir);
     let default_protected = [
         "AGENTS.md",
         ".claude",
@@ -283,6 +285,50 @@ pub fn run_command_sandboxed(
     }
 }
 
+/// Spawns a long-lived child process (e.g. a local stdio MCP server via `proxy --os-sandbox`)
+/// with piped stdin/stdout inside the OS-enforced sandbox derived from Lean 4 state!
+pub fn spawn_command_sandboxed(
+    cmd: &[String],
+    cwd: &Path,
+    policy: &OsSandboxPolicy,
+) -> Result<Child, String> {
+    if cmd.is_empty() {
+        return Err("sandboxed MCP command cannot be empty".to_string());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let sbpl = render_macos_sbpl(policy)?;
+        let sandbox_exec = Path::new("/usr/bin/sandbox-exec");
+        if !sandbox_exec.exists() {
+            return Err("macOS /usr/bin/sandbox-exec unavailable (fail-closed)".to_string());
+        }
+        Command::new(sandbox_exec)
+            .arg("-p")
+            .arg(&sbpl)
+            .arg("--")
+            .arg(&cmd[0])
+            .args(&cmd[1..])
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("failed spawning macOS Seatbelt sandboxed child: {e}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        spawn_linux_landlock_piped(cmd, cwd, policy)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (cwd, policy);
+        Err("OS-level sandboxing is only implemented for macOS (Seatbelt) and Linux (Landlock) (fail-closed)".to_string())
+    }
+}
+
 /// Directory-subtraction expansion for additive-only sandboxes (Linux Landlock LSM):
 /// Given writable roots and `denied_paths` (e.g. `AGENTS.md`, `migrations/`, `.codex/`, `.git/hooks`),
 /// splits any writable directory containing a denied descendant into its non-denied sibling entries
@@ -324,11 +370,11 @@ pub fn expand_landlock_writable_excluding(
 }
 
 #[cfg(target_os = "linux")]
-fn run_linux_landlock(
+fn build_linux_landlock_command(
     cmd: &[String],
     cwd: &Path,
     policy: &OsSandboxPolicy,
-) -> Result<ExitStatus, String> {
+) -> Command {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
@@ -461,8 +507,31 @@ fn run_linux_landlock(
     }
 
     command
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_landlock(
+    cmd: &[String],
+    cwd: &Path,
+    policy: &OsSandboxPolicy,
+) -> Result<ExitStatus, String> {
+    build_linux_landlock_command(cmd, cwd, policy)
         .status()
         .map_err(|e| format!("failed launching Linux Landlock sandbox (fail-closed): {e}"))
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_linux_landlock_piped(
+    cmd: &[String],
+    cwd: &Path,
+    policy: &OsSandboxPolicy,
+) -> Result<Child, String> {
+    build_linux_landlock_command(cmd, cwd, policy)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("failed spawning Linux Landlock sandboxed child (fail-closed): {e}"))
 }
 
 #[cfg(test)]

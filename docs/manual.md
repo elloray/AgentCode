@@ -53,7 +53,7 @@ That's it — zero manual JSON editing and zero rule syntax to memorize!
 | `ops-strict` | Production & high-risk ops | Step cap `30` + read-only SQL + **human single-use approval required for every file write and git push** |
 | `minimal` | Lightweight boundary only | Workspace sandbox + secret-read anti-exfiltration only (no read-before-write requirement) |
 
-> **v1.7 Highlights**: Use the concise **`agents-lean`** CLI alias after install; enjoy **`obligate` Stop-Gates** (auto-wired into Claude Code `Stop`, Codex `Stop`, and Gemini `AfterAgent` hooks), **`proxy-http`** (zero-dependency Streamable HTTP / SSE remote MCP reverse proxy), **RFC 2104 HMAC-SHA256 signing** (`AGENT_GUARD_SIGNING_KEY` + `verify-protocol --require-sig`), and unified `agent-protocol` support across `draft --protocol`, `policy-diff`, `watch`, and `simulate`.
+> **v1.7–v1.8 Highlights**: Use the concise **`agents-lean`** alias after install; enjoy **Turn-0 `SessionStart`/`PreCompact` anti-compaction anchors**, **`browser/strict-active-tab`** (real Chrome DevTools & Playwright MCP implicit active-tab isolation), **`obligate` Stop-Gates**, **tool-name globs (`slack_*`) & multi-field composite bindings**, **`proxy-http`** (Streamable HTTP/SSE) & **`proxy --os-sandbox`**, one-command **`agents-lean keygen`** HMAC-SHA256 signing, and **`verify-protocol --all-sessions`** cross-session multi-agent lineage verification.
 
 ---
 

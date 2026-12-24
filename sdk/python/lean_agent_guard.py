@@ -263,6 +263,72 @@ class LeanAgentGuard:
             req["session"] = sid
         return self._send(req)
 
+    def stop_gate(
+        self,
+        *,
+        session: Optional[str] = None,
+        agent: Optional[str] = None,
+        raise_on_block: bool = False,
+    ) -> Dict[str, Any]:
+        """Evaluate Lean 4 `obligate` Stop-Gate (`$lifecycle:stop`) before ending an agent turn."""
+        req: Dict[str, Any] = {"cmd": "stopGate"}
+        sid = session if session is not None else self.session
+        aid = agent if agent is not None else self.agent
+        if sid:
+            req["session"] = sid
+        if aid:
+            req["agent"] = aid
+        resp = self._send(req)
+        if raise_on_block and not resp.get("allow", False):
+            raise ProtocolBlockedError(
+                tool="$lifecycle:stop",
+                violations=resp.get("violations", []),
+                seq=resp.get("seq"),
+            )
+        return resp
+
+    def context_anchor(
+        self,
+        *,
+        session: Optional[str] = None,
+        source: str = "sdk",
+    ) -> str:
+        """Fetch deterministic Lean 4 Ground-Truth Memory Anchor for anti-compaction prompt injection."""
+        req: Dict[str, Any] = {"cmd": "contextAnchor", "source": source}
+        sid = session if session is not None else self.session
+        if sid:
+            req["session"] = sid
+        resp = self._send(req)
+        return str(resp.get("contextAnchor", ""))
+
+    def verify(
+        self,
+        *,
+        session: Optional[str] = None,
+        require_sig: bool = False,
+        all_sessions: bool = False,
+    ) -> str:
+        """Run offline cryptographic + Lean 4 replay verification (`verify-protocol`)."""
+        cmd = [self.proxy_bin, "verify-protocol", "--workspace", self.workspace]
+        if self.agents_md:
+            cmd.extend(["--agents-md", self.agents_md])
+        if self.kernel_bin:
+            cmd.extend(["--kernel", self.kernel_bin])
+        if all_sessions:
+            cmd.append("--all-sessions")
+        else:
+            sid = session if session is not None else self.session
+            if sid:
+                cmd.extend(["--session", sid])
+        if require_sig:
+            cmd.append("--require-sig")
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"LeanAgentGuard offline verification FAILED (exit {res.returncode}): {res.stderr.strip() or res.stdout.strip()}"
+            )
+        return res.stdout
+
     def tool(
         self,
         name: Optional[str] = None,

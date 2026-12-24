@@ -107,8 +107,7 @@ context_anchor: true\n\
 \n\
 ```agent-protocol\n\
 presets:\n\
-  - browser/own-page\n\
-  - browser/close-own-pages\n\
+  - browser/strict-active-tab\n\
 \n\
 context_anchor: true\n\
 \n\
@@ -428,6 +427,47 @@ pub fn merge_claude_settings_json(
         stop_arr.push(stop_entry);
     }
 
+    // SessionStart + PreCompact hooks: inject Lean 4 Ground-Truth Memory Anchor at Turn 0 & post-compaction!
+    let anchor_cmd = if hook_command.ends_with(" hook") {
+        format!("{} session-anchor", hook_command.trim_end_matches(" hook"))
+    } else {
+        hook_command.replacen(" hook ", " session-anchor ", 1)
+    };
+    for ev in ["SessionStart", "PreCompact"] {
+        let anchor_entry = json!({
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": anchor_cmd
+                }
+            ]
+        });
+        let arr = hooks_obj
+            .entry(ev)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| format!("'hooks.{ev}' in .claude/settings.json is not a JSON array"))?;
+        let idx = arr.iter().position(|entry| {
+            entry
+                .get("hooks")
+                .and_then(|h| h.as_array())
+                .map(|harr| {
+                    harr.iter().any(|item| {
+                        item.get("command")
+                            .and_then(|c| c.as_str())
+                            .map(|s| s.contains("agent-guard-proxy session-anchor"))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false)
+        });
+        if let Some(i) = idx {
+            arr[i] = anchor_entry;
+        } else {
+            arr.push(anchor_entry);
+        }
+    }
+
     Ok(root)
 }
 
@@ -709,7 +749,7 @@ pub fn merge_gemini_settings_json(
     let hooks_obj = hooks_val
         .as_object_mut()
         .ok_or("'hooks' in .gemini/settings.json is not a JSON object")?;
-    for event in ["BeforeTool", "AfterTool", "AfterAgent"] {
+    for event in ["SessionStart", "PreCompress", "BeforeTool", "AfterTool", "AfterAgent"] {
         let arr = hooks_obj
             .entry(event)
             .or_insert_with(|| json!([]))
@@ -872,37 +912,39 @@ pub fn merge_codex_hooks_json(
         }
     }
 
-    // Stop hook: enforces Lean 4 `obligate` Stop-Gate (`$lifecycle:stop`) before Codex ends turn.
-    let stop_arr = hooks_obj
-        .entry("Stop")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or("'hooks.Stop' in .codex/hooks.json is not a JSON array")?;
-    let stop_entry = json!({
-        "hooks": [
-            {
-                "type": "command",
-                "command": codex_hook_cmd
-            }
-        ]
-    });
-    let stop_idx = stop_arr.iter().position(|item| {
-        item.get("hooks")
-            .and_then(|h| h.as_array())
-            .map(|harr| {
-                harr.iter().any(|x| {
-                    x.get("command")
-                        .and_then(|c| c.as_str())
-                        .map(|s| s.contains("agent-guard-proxy codex-hook"))
-                        .unwrap_or(false)
+    // Stop + SessionStart hooks: Stop-Gate obligations + Turn-0 anti-compaction memory anchor!
+    for ev in ["Stop", "SessionStart"] {
+        let ev_arr = hooks_obj
+            .entry(ev)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| format!("'hooks.{ev}' in .codex/hooks.json is not a JSON array"))?;
+        let ev_entry = json!({
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": codex_hook_cmd
+                }
+            ]
+        });
+        let ev_idx = ev_arr.iter().position(|item| {
+            item.get("hooks")
+                .and_then(|h| h.as_array())
+                .map(|harr| {
+                    harr.iter().any(|x| {
+                        x.get("command")
+                            .and_then(|c| c.as_str())
+                            .map(|s| s.contains("agent-guard-proxy codex-hook"))
+                            .unwrap_or(false)
+                    })
                 })
-            })
-            .unwrap_or(false)
-    });
-    if let Some(i) = stop_idx {
-        stop_arr[i] = stop_entry;
-    } else {
-        stop_arr.push(stop_entry);
+                .unwrap_or(false)
+        });
+        if let Some(i) = ev_idx {
+            ev_arr[i] = ev_entry;
+        } else {
+            ev_arr.push(ev_entry);
+        }
     }
 
     Ok(root)
@@ -1485,7 +1527,7 @@ mod tests {
         assert_eq!(h1["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
         assert_eq!(h1["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
         assert_eq!(h1["hooks"]["Stop"].as_array().unwrap().len(), 1);
-        assert_eq!(h1["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+        assert_eq!(h1["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
 
         // Re-merging updates in-place instead of duplicating
         let h2 = merge_codex_hooks_json(

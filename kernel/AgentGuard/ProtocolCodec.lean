@@ -86,17 +86,32 @@ def parseEvent (j : Json) : Except String Event := do
 
 /-! ## Field / AtomPred / Pred / Pattern 编解码 -/
 
-def fieldToJson : Field → Json
+def atomicFieldToJson : AtomicField → Json
   | .arg k => Json.mkObj [("from", .str "arg"), ("key", .str k)]
   | .out k => Json.mkObj [("from", .str "out"), ("key", .str k)]
 
-def parseField (j : Json) : Except String Field := do
+def parseAtomicField (j : Json) : Except String AtomicField := do
   let src ← (← j.getObjVal? "from").getStr?
   let key ← (← j.getObjVal? "key").getStr?
   match src with
   | "arg" => pure (.arg key)
   | "out" => pure (.out key)
-  | other => throw s!"unknown field source '{other}' (expected 'arg' or 'out')"
+  | other => throw s!"unknown atomic field source '{other}' (expected 'arg' or 'out')"
+
+def fieldToJson : Field → Json
+  | .arg k => Json.mkObj [("from", .str "arg"), ("key", .str k)]
+  | .out k => Json.mkObj [("from", .str "out"), ("key", .str k)]
+  | .composite fs => Json.mkObj [("from", .str "composite"), ("fields", .arr (fs.map atomicFieldToJson).toArray)]
+
+def parseField (j : Json) : Except String Field := do
+  let src ← (← j.getObjVal? "from").getStr?
+  match src with
+  | "arg" => .arg <$> (← j.getObjVal? "key").getStr?
+  | "out" => .out <$> (← j.getObjVal? "key").getStr?
+  | "composite" => do
+    let arr ← (← j.getObjVal? "fields").getArr?
+    .composite <$> arr.toList.mapM parseAtomicField
+  | other => throw s!"unknown field source '{other}' (expected 'arg', 'out', or 'composite')"
 
 def atomPredToJson : AtomPred → Json
   | .eq f v => Json.mkObj [("op", .str "eq"), ("field", fieldToJson f), ("val", valToJson v)]
@@ -181,11 +196,13 @@ def parseOptPattern (j : Json) (key : String) : Except String (Option Pattern) :
 /-! ## Binding / RuleKind / Rule 编解码 -/
 
 def bindingToJson (b : Binding) : Json :=
-  Json.mkObj [
+  let base := [
     ("earlierField", fieldToJson b.earlierField),
     ("targetArg", .str b.targetArg),
     ("invalidateField", match b.invalidateField with | some f => fieldToJson f | none => .null)
   ]
+  if b.targetFields.isEmpty then Json.mkObj base
+  else Json.mkObj (base ++ [("targetFields", .arr (b.targetFields.map Json.str).toArray)])
 
 def parseBinding (j : Json) : Except String Binding := do
   let earlierField ← parseField (← j.getObjVal? "earlierField")
@@ -194,7 +211,8 @@ def parseBinding (j : Json) : Except String Binding := do
     | .error _ => pure none
     | .ok Json.null => pure none
     | .ok v => some <$> parseField v
-  pure { earlierField, targetArg, invalidateField }
+  let targetFields ← parseStrListOptP j "targetFields"
+  pure { earlierField, targetArg, invalidateField, targetFields }
 
 def parseOptBinding (j : Json) (key : String) : Except String (Option Binding) :=
   match j.getObjVal? key with
@@ -591,6 +609,7 @@ def handleProtocolPresets : Json :=
     ("net/secret-taint", "Block outbound network fetches after reading secret files (cleared via $host:declassify)."),
     ("browser/own-page", "Browser agent may only interact with active pages it opened via new_page (invalidated on close_page)."),
     ("browser/close-own-pages", "Stop-Gate obligation: require close_page for every tab opened via new_page before ending the task ($lifecycle:stop)."),
+    ("browser/strict-active-tab", "Real Chrome DevTools / Playwright MCP bundle: blocks all implicit active-tab clicks/fills/navigations until new_page/browser_tabs(new), restricts select_page to own tabs, drops back to foreign_tab on close_page, and enforces closing all opened tabs before stopping."),
     ("work/draft-before-send", "Require create_draft before send_email/send_message (each draft sent at most once)."),
     ("work/verifier-gate", "A-class deterministic gate locking B-class verifier: require verify_quality(verdict='pass') after edits before deploy/publish/release."),
     ("work/spend-limit", "Aggregate numeric spend cap (sum_of amount <= 10000) with concurrent non-overcommit reservation.")

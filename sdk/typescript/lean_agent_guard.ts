@@ -7,7 +7,7 @@
  * sub-millisecond formally verified Pre-Check / Post-Commit / Concurrent-Reservation enforcement.
  */
 
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, execFileSync, spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as path from "node:path";
 import * as readline from "node:readline";
@@ -237,6 +237,49 @@ export class LeanAgentGuard {
     const sid = session ?? this.session;
     if (sid) req.session = sid;
     return this.send(req);
+  }
+
+  public async stopGate(
+    opts: { session?: string; agent?: string; throwOnBlock?: boolean } = {}
+  ): Promise<{ ok: true; allow: boolean; seq: number; violations: Violation[]; stateSummary: string[] }> {
+    const req: Record<string, unknown> = { cmd: "stopGate" };
+    const session = opts.session ?? this.session;
+    const agent = opts.agent ?? this.agent;
+    if (session) req.session = session;
+    if (agent) req.agent = agent;
+    const resp = await this.send<{
+      ok: true;
+      allow: boolean;
+      seq: number;
+      violations: Violation[];
+      stateSummary: string[];
+    }>(req);
+    if (opts.throwOnBlock && !resp.allow) {
+      throw new ProtocolBlockedError("$lifecycle:stop", resp.violations ?? [], resp.seq);
+    }
+    return resp;
+  }
+
+  public async contextAnchor(opts: { session?: string; source?: string } = {}): Promise<string> {
+    const req: Record<string, unknown> = { cmd: "contextAnchor", source: opts.source ?? "sdk" };
+    const sid = opts.session ?? this.session;
+    if (sid) req.session = sid;
+    const resp = await this.send<{ ok: true; contextAnchor: string }>(req);
+    return resp.contextAnchor ?? "";
+  }
+
+  public verify(opts: { session?: string; requireSig?: boolean; allSessions?: boolean } = {}): string {
+    const args = ["verify-protocol", "--workspace", this.workspace];
+    if (this.agentsMd) args.push("--agents-md", this.agentsMd);
+    if (this.kernelBin) args.push("--kernel", this.kernelBin);
+    if (opts.allSessions) {
+      args.push("--all-sessions");
+    } else {
+      const sid = opts.session ?? this.session;
+      if (sid) args.push("--session", sid);
+    }
+    if (opts.requireSig) args.push("--require-sig");
+    return execFileSync(this.proxyBin, args, { encoding: "utf-8" });
   }
 
   /**

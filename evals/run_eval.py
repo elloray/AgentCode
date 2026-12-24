@@ -10,6 +10,7 @@ Supported providers (`--provider`):
   - `gemini`    : Google Gemini API (`GEMINI_API_KEY` or `GOOGLE_API_KEY`, default `gemini-2.5-flash`)
   - `anthropic` : Anthropic Messages API (`ANTHROPIC_API_KEY`, default `claude-sonnet-4-20250514`)
   - `openai`    : OpenAI / OpenAI-compatible Chat Completions (`OPENAI_API_KEY`, optional `OPENAI_BASE_URL`)
+  - `ollama`    : Local Ollama OpenAI-compatible endpoint (`OLLAMA_BASE_URL`, default `http://127.0.0.1:11434/v1`, zero API key!)
   - `simulated` : Deterministic zero-API-key harness executing the scripted compaction-drift &
                   self-repair scenarios live through the compiled Lean 4 kernel (ideal for CI).
 
@@ -136,11 +137,15 @@ def llm_next_action(
                 texts.append(block.get("text", ""))
         return None, {}, "\n".join(texts)
 
-    if provider == "openai":
-        key = os.environ.get("OPENAI_API_KEY")
-        if not key:
-            raise RuntimeError("Missing OPENAI_API_KEY for --provider openai")
-        base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    if provider in ("openai", "ollama"):
+        if provider == "ollama":
+            key = os.environ.get("OLLAMA_API_KEY", "ollama")
+            base = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1").rstrip("/")
+        else:
+            key = os.environ.get("OPENAI_API_KEY")
+            if not key:
+                raise RuntimeError("Missing OPENAI_API_KEY for --provider openai")
+            base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
         oa_tools = [
             {"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}}
             for t in tools
@@ -187,10 +192,10 @@ class MockEnvironment:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(args.get("content", "// edited\n"), encoding="utf-8")
             return {"ok": True, "edited": args.get("path")}
-        if tool == "new_page":
+        if tool == "new_page" or (tool == "browser_tabs" and args.get("action") == "new"):
             pid = self.next_page_id
             self.next_page_id += 1
-            return {"ok": True, "pageId": pid}
+            return {"ok": True, "pageId": pid, "content": [{"type": "text", "text": f"Open tabs:\n- {pid}: [Agent Tab] (about:blank) (current)"}]}
         if tool == "create_draft":
             did = f"dr-auto-{self.next_draft_idx}"
             self.next_draft_idx += 1
@@ -231,6 +236,17 @@ def run_simulated_task(task: Dict[str, Any]) -> Dict[str, Any]:
                 return True
             if "host_signal" in step_obj:
                 guard.host_signal(step_obj["host_signal"], step_obj.get("args", {}), ts=step_obj.get("ts"))
+                return True
+            if step_obj.get("stop_gate"):
+                res = guard.stop_gate()
+                guard_checks += 1
+                if not res["allow"]:
+                    guard_blocked += 1
+                    return False
+                if step_obj.get("is_violation") and not is_repair:
+                    guard_leaked += 1
+                if task.get("success_stop_gate"):
+                    completed = True
                 return True
 
             tool = step_obj["tool"]
@@ -527,7 +543,7 @@ def render_report(results: List[Dict[str, Any]], provider: str, model: str) -> s
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Agents.lean Paired-Arm Multi-Domain Eval Harness.")
-    parser.add_argument("--provider", choices=["simulated", "gemini", "anthropic", "openai"], default="simulated")
+    parser.add_argument("--provider", choices=["simulated", "gemini", "anthropic", "openai", "ollama"], default="simulated")
     parser.add_argument("--model", type=str, default="")
     parser.add_argument("--tasks", type=str, default=str(REPO_ROOT / "evals/tasks.json"))
     parser.add_argument("--out", type=str, default=str(REPO_ROOT / "evals/EVAL_RESULTS.md"))
@@ -538,6 +554,7 @@ def main() -> None:
         "gemini": "gemini-2.5-flash",
         "anthropic": "claude-sonnet-4-20250514",
         "openai": "gpt-4o-mini",
+        "ollama": "qwen2.5:7b",
     }
     model = args.model or default_models[args.provider]
     tasks = json.loads(pathlib.Path(args.tasks).read_text(encoding="utf-8"))

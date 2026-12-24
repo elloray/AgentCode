@@ -49,14 +49,16 @@ fn usage() -> &'static str {
     agent-guard-proxy hook         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--exit-code-on-deny]
     agent-guard-proxy post-hook    [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>]
     agent-guard-proxy stop-hook    [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--observe] [--exit-code-on-deny]
+    agent-guard-proxy session-anchor [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>]
     agent-guard-proxy codex-hook   [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--exit-code-on-deny]
     agent-guard-proxy cursor-hook  [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--exit-code-on-deny]
     agent-guard-proxy gemini-hook  [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--exit-code-on-deny]
     agent-guard-proxy exec         [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--os-sandbox] [--observe] -- <CMD...>
     agent-guard-proxy sandbox-profile [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>]
     agent-guard-proxy watch        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--once]
-    agent-guard-proxy proxy        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe] [--standalone] -- <MCP_CMD...>
+    agent-guard-proxy proxy        [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--os-sandbox] [--observe] [--standalone] -- <MCP_CMD...>
     agent-guard-proxy proxy-http   --listen <HOST:PORT> --upstream <HTTP(S)_URL> [--header <K:V>] [--workspace <DIR>] [--kernel <BIN>] [--agents-md <FILE>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe]
+    agent-guard-proxy keygen       [--out <KEY_FILE>] [--force]
     agent-guard-proxy phase        [--workspace <DIR>] [--session <ID>] <unrestricted|explore|implement|verify|release>
     agent-guard-proxy lock-scope   [--workspace <DIR>] [--session <ID>] <PATH...>
     agent-guard-proxy unlock-scope [--workspace <DIR>] [--session <ID>]
@@ -72,7 +74,7 @@ fn usage() -> &'static str {
     agent-guard-proxy sessions     [--workspace <DIR>]
     agent-guard-proxy reset        [--workspace <DIR>] [--session <ID>] [--clear-audit]
     agent-guard-proxy verify-audit [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--agents-md <FILE>] [--audit-log <FILE>]
-    agent-guard-proxy verify-protocol [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--agents-md <FILE>] [--audit-log <PROTOCOL_LOG>] [--any-policy] [--signing-key-file <FILE>] [--require-sig]
+    agent-guard-proxy verify-protocol [--workspace <DIR>] [--session <ID>] [--all-sessions] [--kernel <BIN>] [--agents-md <FILE>] [--audit-log <PROTOCOL_LOG>] [--any-policy] [--signing-key-file <FILE>] [--require-sig]
     agent-guard-proxy check-protocol  [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
     agent-guard-proxy preview-protocol [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
     agent-guard-proxy suggest-rules   [--workspace <DIR>] [--session <ID>] [--audit-log <PROTOCOL_LOG>]
@@ -80,7 +82,7 @@ fn usage() -> &'static str {
     agent-guard-proxy protocol-status [--workspace <DIR>] [--session <ID>] [--agents-md <FILE>] [--kernel <BIN>]
     agent-guard-proxy protocol-signal [--workspace <DIR>] [--session <ID>] [--agent <ID>] [--agents-md <FILE>] [--kernel <BIN>] <SIGNAL> [key=val ...]
     agent-guard-proxy protocol-spawn  [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>] --parent <P> --child <C>
-    agent-guard-proxy protocol-report [--workspace <DIR>] [--session <ID>] [--kernel <BIN>] [--format <md|html>] [--out <FILE>] [--audit-log <LOG>]
+    agent-guard-proxy protocol-report [--workspace <DIR>] [--session <ID>] [--all-sessions] [--kernel <BIN>] [--format <md|html>] [--out <FILE>] [--audit-log <LOG>] [--signing-key-file <FILE>] [--require-sig]
     agent-guard-proxy protocol-serve  [--workspace <DIR>] [--agents-md <FILE>] [--kernel <BIN>]
     agent-guard-proxy protocol-presets [--kernel <BIN>]
     agent-guard-proxy report       [--workspace <DIR>] [--session <ID>] [--format <md|html>] [--out <FILE>] [--agents-md <FILE>] [--audit-log <FILE>]
@@ -173,6 +175,23 @@ fn main() {
         std::process::exit(code);
     }
 
+    if args[0] == "session-anchor" {
+        let flags = match parse_common_flags(&args[1..]) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("session-anchor flag error: {e}");
+                std::process::exit(0);
+            }
+        };
+        let code = hook::run_session_anchor_hook(
+            flags.explicit_workspace.as_deref(),
+            flags.kernel.as_deref(),
+            flags.agents_md.as_deref(),
+            flags.session.as_deref(),
+        );
+        std::process::exit(code);
+    }
+
     if args[0] == "codex-hook" {
         let flags = match parse_common_flags(&args[1..]) {
             Ok(f) => f,
@@ -259,6 +278,7 @@ fn main() {
         "watch" => cmd_watch(&args[1..]),
         "proxy" => cmd_proxy(&args[1..]),
         "proxy-http" => cmd_proxy_http(&args[1..]),
+        "keygen" => cmd_keygen(&args[1..]),
         "phase" => cmd_phase(&args[1..]),
         "lock-scope" => cmd_lock_scope(&args[1..]),
         "unlock-scope" => cmd_unlock_scope(&args[1..]),
@@ -355,6 +375,8 @@ struct CommonFlags {
     global: bool,
     portable: bool,
     any_policy: bool,
+    all_sessions: bool,
+    force: bool,
     require_sig: bool,
     signing_key_file: Option<PathBuf>,
     listen_addr: Option<String>,
@@ -398,6 +420,8 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
     let mut global = false;
     let mut portable = false;
     let mut any_policy = false;
+    let mut all_sessions = false;
+    let mut force = false;
     let mut require_sig = false;
     let mut signing_key_file: Option<PathBuf> = None;
     let mut listen_addr: Option<String> = None;
@@ -560,6 +584,8 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
             "--global" => global = true,
             "--portable" => portable = true,
             "--any-policy" => any_policy = true,
+            "--all-sessions" => all_sessions = true,
+            "--force" => force = true,
             "--require-sig" => require_sig = true,
             "--signing-key-file" => {
                 i += 1;
@@ -639,6 +665,8 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
         global,
         portable,
         any_policy,
+        all_sessions,
+        force,
         require_sig,
         signing_key_file,
         listen_addr,
@@ -1192,10 +1220,6 @@ fn cmd_verify_audit(args: &[String]) -> Result<(), String> {
 fn cmd_verify_protocol(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
-    let log = match &flags.audit_log {
-        Some(p) => p.clone(),
-        None => protocol::log_path(&flags.workspace, flags.session.as_deref())?,
-    };
     let expected_hash = if flags.any_policy {
         None
     } else {
@@ -1203,6 +1227,48 @@ fn cmd_verify_protocol(args: &[String]) -> Result<(), String> {
             .map(|s| s.hash)
     };
     let sig_key = audit::load_signing_key(flags.signing_key_file.as_deref())?;
+    if flags.all_sessions {
+        let mr = protocol::verify_all_sessions(
+            &flags.workspace,
+            &kernel_bin,
+            expected_hash.as_deref(),
+            sig_key.as_deref(),
+            flags.require_sig,
+        )?;
+        println!("=== agents.lean Multi-Agent Cross-Session Replay ===");
+        println!("Workspace      : {}", flags.workspace.display());
+        println!("Sessions       : {} verified", mr.sessions.len());
+        println!("Lineage edges  : {} parent -> child prefixes verified", mr.lineage.len());
+        println!("Total entries  : {}", mr.total_entries);
+        println!("Total checks   : {} (allowed {}, blocked {})", mr.total_checks, mr.total_allowed, mr.total_blocked);
+        println!("Total commits  : {} ({} failed)", mr.total_commits, mr.total_failed_commits);
+        println!("Total signals  : {}", mr.total_signals);
+        if mr.total_signed_entries > 0 || flags.require_sig {
+            println!("HMAC-SHA256 sig: {} signed entries verified", mr.total_signed_entries);
+        }
+        for (sid, _, sr) in &mr.sessions {
+            println!(
+                "  session {:<18} checks={:<4} blocked={:<4} commits={:<4} head={}",
+                sid,
+                sr.checks,
+                sr.blocked,
+                sr.commits,
+                &sr.final_hash[..12.min(sr.final_hash.len())]
+            );
+        }
+        for edge in &mr.lineage {
+            println!(
+                "  lineage {} -> {} ({} inherited events cryptographically matched)",
+                edge.parent, edge.child, edge.inherited_events
+            );
+        }
+        println!("\nVERDICT        : PASS (all sessions & parent->child lineage reproduced by Lean 4)");
+        return Ok(());
+    }
+    let log = match &flags.audit_log {
+        Some(p) => p.clone(),
+        None => protocol::log_path(&flags.workspace, flags.session.as_deref())?,
+    };
     let r = protocol::verify_log_full(
         &log,
         &kernel_bin,
@@ -1450,10 +1516,6 @@ fn cmd_protocol_spawn(args: &[String]) -> Result<(), String> {
 fn cmd_protocol_report(args: &[String]) -> Result<(), String> {
     let flags = parse_common_flags(args)?;
     let kernel_bin = resolve_kernel_binary(flags.kernel.as_deref(), &flags.workspace)?;
-    let log = match &flags.audit_log {
-        Some(p) => p.clone(),
-        None => protocol::log_path(&flags.workspace, flags.session.as_deref())?,
-    };
     let out_resolved = flags.out_file.as_ref().map(|p| {
         if p.is_absolute() {
             p.clone()
@@ -1461,7 +1523,29 @@ fn cmd_protocol_report(args: &[String]) -> Result<(), String> {
             flags.workspace.join(p)
         }
     });
-    let rendered = protocol::generate_report(&log, &kernel_bin, &flags.format, out_resolved.as_deref())?;
+    let rendered = if flags.all_sessions {
+        let expected_hash = if flags.any_policy {
+            None
+        } else {
+            protocol::load_spec(&flags.workspace, flags.agents_md.as_deref())?.map(|s| s.hash)
+        };
+        let sig_key = audit::load_signing_key(flags.signing_key_file.as_deref())?;
+        protocol::generate_all_sessions_report(
+            &flags.workspace,
+            &kernel_bin,
+            expected_hash.as_deref(),
+            sig_key.as_deref(),
+            flags.require_sig,
+            &flags.format,
+            out_resolved.as_deref(),
+        )?
+    } else {
+        let log = match &flags.audit_log {
+            Some(p) => p.clone(),
+            None => protocol::log_path(&flags.workspace, flags.session.as_deref())?,
+        };
+        protocol::generate_report(&log, &kernel_bin, &flags.format, out_resolved.as_deref())?
+    };
     if let Some(ref p) = out_resolved {
         println!(
             "Generated Lean-4 verified Protocol Compliance Certificate ({}) -> {}",
@@ -1471,6 +1555,17 @@ fn cmd_protocol_report(args: &[String]) -> Result<(), String> {
     } else {
         println!("{rendered}");
     }
+    Ok(())
+}
+
+fn cmd_keygen(args: &[String]) -> Result<(), String> {
+    let flags = parse_common_flags(args)?;
+    let (path, fp) = audit::generate_signing_key_file(flags.out_file.as_deref(), flags.force)?;
+    println!("=== agents.lean Host Signing Key Generated ===");
+    println!("Key File    : {} (mode 0600)", path.display());
+    println!("Fingerprint : sha256:{fp}");
+    println!("Usage       : Automatically loaded for HMAC-SHA256 log & $host:* signal signing.");
+    println!("              Verify strictly via: agents-lean verify-protocol --require-sig");
     Ok(())
 }
 
@@ -1961,6 +2056,7 @@ fn cmd_proxy(args: &[String]) -> Result<(), String> {
         pure_protocol_mode: compiled.block_count == 0,
         agent_id: flags.agent_id.clone(),
         wait_approval_secs: flags.wait_approval_secs,
+        os_sandbox: flags.os_sandbox,
     });
 
     if flags.standalone {
@@ -2024,6 +2120,7 @@ fn cmd_proxy_http(args: &[String]) -> Result<(), String> {
             pure_protocol_mode: compiled.block_count == 0,
             agent_id: flags.agent_id.clone(),
             wait_approval_secs: flags.wait_approval_secs,
+            os_sandbox: false,
         },
         plugins,
         base_audit_path: base_audit,

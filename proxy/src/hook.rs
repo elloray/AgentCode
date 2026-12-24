@@ -693,22 +693,44 @@ pub fn print_claude_setup(workspace: &Path, kernel_bin: &Path, portable: bool) -
     let ws_str = workspace.display().to_string();
     let kernel_str = kernel_bin.display().to_string();
 
-    let (pre_cmd, post_cmd, stop_cmd) = if portable {
+    let (pre_cmd, post_cmd, stop_cmd, anchor_cmd) = if portable {
         (
             "agent-guard-proxy hook".to_string(),
             "agent-guard-proxy post-hook".to_string(),
             "agent-guard-proxy stop-hook".to_string(),
+            "agent-guard-proxy session-anchor".to_string(),
         )
     } else {
         (
             format!("{exe_str} hook --workspace {ws_str} --kernel {kernel_str}"),
             format!("{exe_str} post-hook --workspace {ws_str} --kernel {kernel_str}"),
             format!("{exe_str} stop-hook --workspace {ws_str} --kernel {kernel_str}"),
+            format!("{exe_str} session-anchor --workspace {ws_str} --kernel {kernel_str}"),
         )
     };
 
     let settings = json!({
         "hooks": {
+            "SessionStart": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": anchor_cmd
+                        }
+                    ]
+                }
+            ],
+            "PreCompact": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": anchor_cmd
+                        }
+                    ]
+                }
+            ],
             "PreToolUse": [
                 {
                     "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|WebFetch|LS|Glob|Grep|mcp__.*",
@@ -744,7 +766,7 @@ pub fn print_claude_setup(workspace: &Path, kernel_bin: &Path, portable: bool) -
         }
     });
 
-    println!("=== 1. Claude Code PreToolUse + PostToolUse + Stop Hooks (.claude/settings.json) ===");
+    println!("=== 1. Claude Code SessionStart + PreCompact + PreToolUse + PostToolUse + Stop Hooks (.claude/settings.json) ===");
     println!(
         "{}\n",
         serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?
@@ -1285,6 +1307,33 @@ pub fn run_gemini_hook(
         .or_else(|| payload.get("event"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    if matches!(gemini_event, "SessionStart" | "PreCompress") {
+        let source = payload
+            .get("source")
+            .and_then(|v| v.as_str())
+            .unwrap_or(gemini_event);
+        if let Ok(Some(snapshot)) = crate::protocol::build_session_anchor_snapshot(
+            &workspace,
+            &kernel_bin,
+            agents_md,
+            session_id.as_deref(),
+            source,
+        ) {
+            println!(
+                "{}",
+                json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": gemini_event,
+                        "additionalContext": snapshot
+                    },
+                    "systemMessage": snapshot
+                })
+            );
+        } else {
+            println!("{{}}");
+        }
+        return 0;
+    }
     if matches!(gemini_event, "AfterAgent" | "SessionEnd" | "Stop") {
         match crate::protocol::check_stop_gate(
             &workspace,
@@ -1670,6 +1719,88 @@ fn is_codex_shell_tool(tool_name: &str) -> bool {
     )
 }
 
+/// Runs as a Claude Code / Codex / Gemini `SessionStart` / `PreCompact` / `PreCompress` hook.
+/// Injects the deterministic Lean 4 Ground-Truth State Snapshot immediately at startup and
+/// right after context compaction so the model NEVER experiences Turn-0 post-compaction amnesia!
+pub fn run_session_anchor_hook(
+    explicit_workspace: Option<&Path>,
+    explicit_kernel: Option<&Path>,
+    agents_md: Option<&Path>,
+    explicit_session: Option<&str>,
+) -> i32 {
+    let mut raw_stdin = String::new();
+    let _ = std::io::stdin().read_to_string(&mut raw_stdin);
+    let payload: Value = serde_json::from_str(raw_stdin.trim()).unwrap_or_else(|_| json!({}));
+
+    let event_name = payload
+        .get("hook_event_name")
+        .or_else(|| payload.get("event"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("SessionStart");
+    let source = payload
+        .get("source")
+        .or_else(|| payload.get("trigger"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(event_name);
+
+    let session_id: Option<String> = explicit_session
+        .map(|s| s.to_string())
+        .or_else(|| {
+            payload
+                .get("session_id")
+                .or_else(|| payload.get("conversation_id"))
+                .or_else(|| payload.get("thread_id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let hook_cwd: Option<PathBuf> = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let workspace: PathBuf = match explicit_workspace {
+        Some(w) => w.to_path_buf(),
+        None => hook_cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+    };
+
+    let Ok(kernel_bin) = resolve_kernel_binary(explicit_kernel, &workspace) else {
+        println!("{{}}");
+        return 0;
+    };
+
+    match crate::protocol::build_session_anchor_snapshot(
+        &workspace,
+        &kernel_bin,
+        agents_md,
+        session_id.as_deref(),
+        source,
+    ) {
+        Ok(Some(snapshot)) => {
+            if matches!(event_name, "PreCompact" | "PreCompress") {
+                println!("{}", json!({"systemMessage": snapshot}));
+            } else {
+                println!(
+                    "{}",
+                    json!({
+                        "hookSpecificOutput": {
+                            "hookEventName": event_name,
+                            "additionalContext": snapshot
+                        }
+                    })
+                );
+            }
+        }
+        _ => println!("{{}}"),
+    }
+    0
+}
+
 /// Runs as a Claude Code / Codex `Stop` (or `SessionEnd`) Obligation Gate hook (`$lifecycle:stop`).
 ///
 /// Evaluates Lean 4 `obligate` rules (`theorem obligate_blocks_unfulfilled` / `obligate_bound_blocks_unfulfilled`).
@@ -1894,6 +2025,36 @@ pub fn run_codex_hook(
         .map(|c| c.safe_commands.clone())
         .unwrap_or_default();
     let base_dir = hook_cwd.as_deref().unwrap_or(workspace.as_path());
+
+    // === SessionStart / PreCompact: Inject Lean 4 Ground-Truth Anti-Compaction Snapshot ===
+    if matches!(event_name, "SessionStart" | "PreCompact") {
+        let source = payload
+            .get("source")
+            .and_then(|v| v.as_str())
+            .unwrap_or(event_name);
+        if let Ok(kb) = resolve_kernel_binary(explicit_kernel, &workspace) {
+            if let Ok(Some(snapshot)) = crate::protocol::build_session_anchor_snapshot(
+                &workspace,
+                &kb,
+                agents_md,
+                session_id.as_deref(),
+                source,
+            ) {
+                println!(
+                    "{}",
+                    json!({
+                        "hookSpecificOutput": {
+                            "hookEventName": event_name,
+                            "additionalContext": snapshot
+                        }
+                    })
+                );
+                return 0;
+            }
+        }
+        println!("{{}}");
+        return 0;
+    }
 
     // === Stop: Lean 4 Obligation Stop-Gate (`$lifecycle:stop`) ===
     if event_name == "Stop" {

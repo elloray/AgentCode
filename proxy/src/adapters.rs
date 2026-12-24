@@ -99,7 +99,37 @@ pub fn builtin_extractors() -> Vec<Extractor> {
             strategy: ExtractStrategy::KeyValue("pageId".into()),
             as_string: false,
         },
-        // Playwright MCP tab opening
+        // Playwright MCP tab opening (`browser_tabs` with action="new" -> canonical `browser_new_tab`)
+        Extractor {
+            tool: "browser_new_tab".into(),
+            out: "pageId".into(),
+            strategy: ExtractStrategy::JsonPath("structuredContent.pageId".into()),
+            as_string: false,
+        },
+        Extractor {
+            tool: "browser_new_tab".into(),
+            out: "pageId".into(),
+            strategy: ExtractStrategy::JsonPath("pageId".into()),
+            as_string: false,
+        },
+        Extractor {
+            tool: "browser_new_tab".into(),
+            out: "pageId".into(),
+            strategy: ExtractStrategy::LineMarker("(current)".into()),
+            as_string: false,
+        },
+        Extractor {
+            tool: "browser_new_tab".into(),
+            out: "pageId".into(),
+            strategy: ExtractStrategy::LineMarker("[selected]".into()),
+            as_string: false,
+        },
+        Extractor {
+            tool: "browser_new_tab".into(),
+            out: "pageId".into(),
+            strategy: ExtractStrategy::KeyValue("index".into()),
+            as_string: false,
+        },
         Extractor {
             tool: "browser_tabs".into(),
             out: "pageId".into(),
@@ -233,7 +263,62 @@ pub fn build_canonical_call(
         }
     }
 
-    let tool = normalize_tool_name(tool_name, &adapter.aliases);
+    let mut tool = normalize_tool_name(tool_name, &adapter.aliases);
+
+    // Playwright MCP canonicalization: split overloaded `browser_tabs(action=new|select|close, index=N)`
+    // into explicit lifecycle tools matching Lean 4 `browser/strict-active-tab` rules!
+    if tool == "browser_tabs" {
+        if let Some(act) = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_ascii_lowercase())
+        {
+            match act.as_str() {
+                "new" | "create" | "open" => tool = "browser_new_tab".to_string(),
+                "select" | "switch" => tool = "browser_select_tab".to_string(),
+                "close" | "delete" => tool = "browser_close_tab".to_string(),
+                _ => {}
+            }
+        }
+    }
+
+    // Normalize browser tab/page ID key variants (`pageIdx`, `page_id`, `tabId`, `tab_id`, `index`) -> `pageId`
+    let is_browser_tool = matches!(
+        tool.as_str(),
+        "new_page"
+            | "select_page"
+            | "close_page"
+            | "navigate_page"
+            | "click"
+            | "fill"
+            | "fill_form"
+            | "type_text"
+            | "hover"
+            | "drag"
+            | "press_key"
+            | "evaluate_script"
+            | "screenshot"
+            | "take_screenshot"
+            | "take_snapshot"
+            | "browser_tabs"
+            | "browser_new_tab"
+            | "browser_select_tab"
+            | "browser_close_tab"
+            | "browser_navigate"
+            | "browser_click"
+            | "browser_type"
+            | "browser_fill_form"
+            | "browser_evaluate"
+    );
+    if is_browser_tool && !args.contains_key("pageId") {
+        for alt in ["pageIdx", "page_idx", "page_id", "tabId", "tab_id", "index"] {
+            if let Some(val) = args.get(alt).cloned() {
+                args.insert("pageId".to_string(), val);
+                break;
+            }
+        }
+    }
+
     json!({
         "tool": tool,
         "args": Value::Object(args),
@@ -642,11 +727,51 @@ mod tests {
         let (ok3, _) = extract_mcp_jsonrpc_response(&rpc_err);
         assert!(!ok3);
 
-        // Playwright MCP `browser_tabs` with `(current)` marker
+        // Playwright MCP `browser_tabs` with `(current)` marker + action normalization
+        let ws = std::env::temp_dir();
+        let pw_new = build_canonical_call(
+            "mcp__playwright__browser_tabs",
+            &json!({"action": "new"}),
+            &ws,
+            &ws,
+            &cfg,
+        );
+        assert_eq!(pw_new["tool"], "browser_new_tab");
+        let pw_sel = build_canonical_call(
+            "mcp__playwright__browser_tabs",
+            &json!({"action": "select", "index": 3}),
+            &ws,
+            &ws,
+            &cfg,
+        );
+        assert_eq!(pw_sel["tool"], "browser_select_tab");
+        assert_eq!(pw_sel["args"]["pageId"], 3);
+        let pw_cls = build_canonical_call(
+            "mcp__playwright__browser_tabs",
+            &json!({"action": "close", "index": 3}),
+            &ws,
+            &ws,
+            &cfg,
+        );
+        assert_eq!(pw_cls["tool"], "browser_close_tab");
+        assert_eq!(pw_cls["args"]["pageId"], 3);
+
+        // Older Chrome DevTools MCP `pageIdx` alias normalizes to `pageId`
+        let cd_sel = build_canonical_call(
+            "mcp__chrome-devtools__select_page",
+            &json!({"pageIdx": 5}),
+            &ws,
+            &ws,
+            &cfg,
+        );
+        assert_eq!(cd_sel["tool"], "select_page");
+        assert_eq!(cd_sel["args"]["pageId"], 5);
+
         let pw_res = json!({
             "content": [{"type": "text", "text": "Open tabs:\n- 0: [Home] (https://a.test)\n- 3: [Checkout] (https://shop.test) (current)"}]
         });
         assert_eq!(extract_tool_outputs("browser_tabs", Some(&pw_res), &cfg)["pageId"], 3);
+        assert_eq!(extract_tool_outputs("browser_new_tab", Some(&pw_res), &cfg)["pageId"], 3);
     }
 
     #[test]

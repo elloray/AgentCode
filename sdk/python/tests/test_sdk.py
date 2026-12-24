@@ -145,6 +145,50 @@ context_anchor: true
             r3 = guard.pre_check("send_email", {"draftId": "dr-7"}, tool_use_id="s3")
             self.assertTrue(r3["allow"])
 
+    def test_stop_gate_context_anchor_and_verify(self) -> None:
+        (self.ws / "AGENTS.md").write_text(
+            "```agent-protocol\npresets: [browser/strict-active-tab]\ncontext_anchor: true\n```\n",
+            encoding="utf-8",
+        )
+        with LeanAgentGuard(
+            workspace=self.ws,
+            session="py-stop-1",
+            agent="browser-bot",
+            proxy_bin=PROXY_BIN,
+            kernel_bin=KERNEL_BIN,
+        ) as guard:
+            # Implicit active-tab click blocked before new_page
+            with self.assertRaises(ProtocolBlockedError):
+                guard.pre_check("click", {"uid": "btn-1"}, raise_on_block=True)
+
+            # Open own page -> pageId 5
+            guard.pre_check("new_page", {"url": "https://example.com"}, tool_use_id="p1", raise_on_block=True)
+            guard.post_commit("new_page", {"url": "https://example.com"}, response={"pageId": 5}, tool_use_id="p1")
+
+            # Now implicit active-tab click succeeds!
+            self.assertTrue(guard.pre_check("click", {"uid": "btn-1"}, tool_use_id="p2")["allow"])
+            guard.post_commit("click", {"uid": "btn-1"}, response={"ok": True}, tool_use_id="p2")
+
+            # Context anchor includes Lean 4 Ground-Truth state
+            anchor = guard.context_anchor(source="compact")
+            self.assertIn("Ground-Truth Memory Anchor (compact)", anchor)
+            self.assertIn("own_tab", anchor)
+
+            # Stop-Gate blocks while pageId=5 is still open
+            with self.assertRaises(ProtocolBlockedError) as ctx:
+                guard.stop_gate(raise_on_block=True)
+            self.assertIn("browser:close-own-pages", str(ctx.exception))
+
+            # Closing pageId=5 fulfills obligation AND returns state to foreign_tab
+            guard.pre_check("close_page", {"pageId": 5}, tool_use_id="p3", raise_on_block=True)
+            guard.post_commit("close_page", {"pageId": 5}, response={"ok": True}, tool_use_id="p3")
+            self.assertTrue(guard.stop_gate(raise_on_block=True)["allow"])
+            self.assertFalse(guard.pre_check("click", {"uid": "btn-2"})["allow"])
+
+            # Built-in offline verification helper passes
+            ver = guard.verify()
+            self.assertIn("VERDICT        : PASS", ver)
+
 
 if __name__ == "__main__":
     unittest.main()

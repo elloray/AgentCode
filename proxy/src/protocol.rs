@@ -583,6 +583,101 @@ fn parse_extract_item(item: &RawItem, aliases: &BTreeMap<String, String>) -> Res
     })
 }
 
+fn encode_field_or_composite(fields: &[(String, String)]) -> Value {
+    if fields.len() == 1 {
+        json!({"from": fields[0].0, "key": fields[0].1})
+    } else {
+        let arr: Vec<Value> = fields
+            .iter()
+            .map(|(f, k)| json!({"from": f, "key": k}))
+            .collect();
+        json!({"from": "composite", "fields": arr})
+    }
+}
+
+fn parse_field_list_value(raw: &str, ln: usize) -> Result<Value, String> {
+    let mut parsed = Vec::new();
+    for part in raw.split(',') {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        parsed.push(parse_field_ref(t, ln)?);
+    }
+    if parsed.is_empty() {
+        return Err(format!("line {ln}: empty field list '{raw}'"));
+    }
+    Ok(encode_field_or_composite(&parsed))
+}
+
+/// Parses single-field or composite multi-field `where:` clauses such as:
+///   `earlier.arg.path == this.arg.path`
+///   `earlier.arg.tenantId == this.arg.tenantId and earlier.arg.docId == this.arg.docId`
+/// Returns `Ok(Some(binding_json))` for variable bindings, or `Ok(None)` if single literal predicate.
+fn parse_composite_binding_clauses(
+    where_raw: &str,
+    ln: usize,
+    allow_fulfill_rhs: bool,
+    explicit_inv_field: Option<(usize, &str)>,
+) -> Result<Option<Value>, String> {
+    let parts: Vec<&str> = where_raw.split(" and ").map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Err(format!("line {ln}: empty 'where:' clause"));
+    }
+    let mut earlier_fields: Vec<(String, String)> = Vec::new();
+    let mut target_args: Vec<String> = Vec::new();
+    let mut fulfill_fields: Vec<(String, String)> = Vec::new();
+
+    for part in &parts {
+        let (lhs, rhs) = part.split_once("==").ok_or_else(|| {
+            format!("line {ln}: expected 'earlier.<arg|out>.<key> == this.arg.<key>' in '{part}'")
+        })?;
+        let (efrom, ekey) = parse_field_ref(lhs, ln)?;
+        let rhs_trim = rhs.trim();
+        if allow_fulfill_rhs {
+            let (ffrom, fkey) = if let Some(rest) = rhs_trim.strip_prefix("fulfill.") {
+                parse_field_ref(rest, ln)?
+            } else if let Some(rest) = rhs_trim.strip_prefix("this.") {
+                parse_field_ref(rest, ln)?
+            } else {
+                parse_field_ref(rhs_trim, ln)?
+            };
+            earlier_fields.push((efrom, ekey));
+            target_args.push(fkey.clone());
+            fulfill_fields.push((ffrom, fkey));
+        } else if let Some(tk) = rhs_trim.strip_prefix("this.arg.") {
+            if tk.is_empty() {
+                return Err(format!("line {ln}: empty key in '{rhs_trim}'"));
+            }
+            earlier_fields.push((efrom, ekey));
+            target_args.push(normalize_arg_key(tk));
+        } else if parts.len() == 1 {
+            // Single literal comparison (`earlier.arg.path == "docs/spec.md"`) handled by caller
+            return Ok(None);
+        } else {
+            return Err(format!(
+                "line {ln}: composite 'where:' clauses must bind 'earlier.<arg|out>.<k> == this.arg.<k>' (got '{part}')"
+            ));
+        }
+    }
+
+    let inv_field = match explicit_inv_field {
+        Some((iln, raw_iv)) => parse_field_list_value(raw_iv, iln)?,
+        None if allow_fulfill_rhs => encode_field_or_composite(&fulfill_fields),
+        None => Value::Null,
+    };
+
+    let mut obj = json!({
+        "earlierField": encode_field_or_composite(&earlier_fields),
+        "targetArg": target_args[0],
+        "invalidateField": inv_field,
+    });
+    if target_args.len() > 1 {
+        obj["targetFields"] = json!(target_args);
+    }
+    Ok(Some(obj))
+}
+
 fn parse_rule_item(
     item: &RawItem,
     workspace: &Path,
@@ -648,30 +743,11 @@ fn parse_rule_item(
             .map(|(_, _, g)| parse_tool_list(g, aliases))
             .unwrap_or_else(|| vec!["$lifecycle:stop".to_string()]);
         let bind_val = if let Some((ln, _, where_raw)) = item_get(item, "where") {
-            let (lhs, rhs) = where_raw.split_once("==").ok_or_else(|| {
-                format!("line {ln}: expected 'where: earlier.<arg|out>.<key> == fulfill.<arg|out>.<key>'")
-            })?;
-            let (efrom, ekey) = parse_field_ref(lhs, *ln)?;
-            let rhs_clean = rhs.trim();
-            let (ffrom, fkey) = if let Some(rest) = rhs_clean.strip_prefix("fulfill.") {
-                parse_field_ref(rest, *ln)?
-            } else if let Some(rest) = rhs_clean.strip_prefix("this.") {
-                parse_field_ref(rest, *ln)?
-            } else {
-                parse_field_ref(rhs_clean, *ln)?
-            };
-            let inv_field = match item_get(item, "fulfill_field").or_else(|| item_get(item, "clear_field")) {
-                Some((cln, _, cv)) => {
-                    let (cfrom, ckey) = parse_field_ref(cv, *cln)?;
-                    json!({"from": cfrom, "key": ckey})
-                }
-                None => json!({"from": ffrom, "key": fkey}),
-            };
-            json!({
-                "earlierField": {"from": efrom, "key": ekey},
-                "targetArg": fkey,
-                "invalidateField": inv_field,
-            })
+            let explicit_inv = item_get(item, "fulfill_field")
+                .or_else(|| item_get(item, "clear_field"))
+                .map(|(cln, _, cv)| (*cln, cv.as_str()));
+            parse_composite_binding_clauses(where_raw, *ln, true, explicit_inv)?
+                .unwrap_or(Value::Null)
         } else {
             Value::Null
         };
@@ -719,29 +795,11 @@ fn parse_rule_item(
             None => Value::Null,
         };
         let bind_val = if let Some((ln, _, where_raw)) = item_get(item, "where") {
-            let (lhs, rhs) = where_raw.split_once("==").ok_or_else(|| {
-                format!("line {ln}: expected 'where: earlier.<arg|out>.<key> == this.arg.<key>'")
-            })?;
-            let (from, key) = parse_field_ref(lhs, *ln)?;
-            let rhs = rhs.trim();
-            let Some(tk) = rhs.strip_prefix("this.arg.") else {
-                return Err(format!("line {ln}: forbidAfter 'where:' right-hand side must be 'this.arg.<key>'"));
-            };
-            if tk.is_empty() {
-                return Err(format!("line {ln}: empty key in '{rhs}'"));
-            }
-            let clr_field = match item_get(item, "clear_field").or_else(|| item_get(item, "invalidate_field")) {
-                Some((cln, _, cv)) => {
-                    let (cfrom, ckey) = parse_field_ref(cv, *cln)?;
-                    json!({"from": cfrom, "key": ckey})
-                }
-                None => Value::Null,
-            };
-            json!({
-                "earlierField": {"from": from, "key": key},
-                "targetArg": normalize_arg_key(tk),
-                "invalidateField": clr_field,
-            })
+            let explicit_inv = item_get(item, "clear_field")
+                .or_else(|| item_get(item, "invalidate_field"))
+                .map(|(cln, _, cv)| (*cln, cv.as_str()));
+            parse_composite_binding_clauses(where_raw, *ln, false, explicit_inv)?
+                .ok_or_else(|| format!("line {ln}: forbidAfter 'where:' right-hand side must be 'this.arg.<key>'"))?
         } else {
             Value::Null
         };
@@ -893,30 +951,17 @@ fn parse_rule_item(
     let mut bind_val = Value::Null;
 
     if let Some((ln, _, where_raw)) = item_get(item, "where") {
-        let (lhs, rhs) = where_raw.split_once("==").ok_or_else(|| {
-            format!("line {ln}: expected 'where: earlier.<arg|out>.<key> == <this.arg.key | \"value\" | number>'")
-        })?;
-        let (from, key) = parse_field_ref(lhs, *ln)?;
-        let rhs = rhs.trim();
-        if let Some(tk) = rhs.strip_prefix("this.arg.") {
-            if tk.is_empty() {
-                return Err(format!("line {ln}: empty key in '{rhs}'"));
-            }
-            let inv_field = match item_get(item, "invalidate_field") {
-                Some((iln, _, iv)) => {
-                    let (ifrom, ikey) = parse_field_ref(iv, *iln)?;
-                    json!({"from": ifrom, "key": ikey})
-                }
-                None => Value::Null,
-            };
-            bind_val = json!({
-                "earlierField": {"from": from, "key": key},
-                "targetArg": normalize_arg_key(tk),
-                "invalidateField": inv_field,
-            });
+        let explicit_inv = item_get(item, "invalidate_field")
+            .map(|(iln, _, iv)| (*iln, iv.as_str()));
+        if let Some(bv) = parse_composite_binding_clauses(where_raw, *ln, false, explicit_inv)? {
+            bind_val = bv;
         } else {
+            let (lhs, rhs) = where_raw.split_once("==").ok_or_else(|| {
+                format!("line {ln}: expected 'where: earlier.<arg|out>.<key> == <this.arg.key | \"value\" | number>'")
+            })?;
+            let (from, key) = parse_field_ref(lhs, *ln)?;
             let is_path = from == "arg" && key == "path";
-            let lit = parse_scalar_literal(rhs, is_path, workspace, *ln)?;
+            let lit = parse_scalar_literal(rhs.trim(), is_path, workspace, *ln)?;
             need_pred = json!({
                 "kind": "atom",
                 "atom": {"op": "eq", "field": {"from": from, "key": key}, "val": lit}
@@ -2355,6 +2400,8 @@ pub fn spawn_subsession(
     for e in &parent_entries {
         if e["kind"] == "commit" || e["kind"] == "signal" {
             let ev = &e["event"];
+            let p_seq = e["seq"].as_u64().unwrap_or(0);
+            let p_hash = e["hash"].as_str().unwrap_or("");
             let cresp = kernel.protocol_commit_fast(&snap.expanded_rules, &snap.fast_state, ev)?;
             snap.fast_state = cresp["fastState"].clone();
             snap.state_summary = extract_str_vec(&cresp, "stateSummary");
@@ -2365,6 +2412,8 @@ pub fn spawn_subsession(
                 json!({
                     "kind": "signal",
                     "inheritedFrom": parent_session,
+                    "inheritedParentSeq": p_seq,
+                    "inheritedFromHash": p_hash,
                     "policyHash": spec.hash,
                     "event": ev,
                 }),
@@ -2383,6 +2432,62 @@ pub fn spawn_subsession(
         "inheritedEvents": inherited,
         "stateSummary": snap.state_summary,
     }))
+}
+
+/// Builds a compact, deterministic Lean 4 Ground-Truth Anti-Compaction Snapshot
+/// for injection at `SessionStart`, `PreCompact`, `PreCompress`, or via Python/TS SDK `context_anchor()`.
+/// Eliminates Turn-0 amnesia immediately after context compaction!
+pub fn build_session_anchor_snapshot(
+    workspace: &Path,
+    kernel_bin: &Path,
+    agents_md: Option<&Path>,
+    session: Option<&str>,
+    trigger_source: &str,
+) -> Result<Option<String>, String> {
+    let Some(spec) = load_spec(workspace, agents_md)? else {
+        return Ok(None);
+    };
+    let mut kernel = KernelClient::spawn_raw(kernel_bin)?;
+    let (path, _lock) = open_log_locked(workspace, session)?;
+    let mut snap = load_or_sync_snapshot(&path, &spec, &mut kernel)?;
+    prune_stale_pending(&mut snap);
+    Ok(Some(format_session_anchor_from_snap(&snap, &spec, trigger_source)))
+}
+
+fn format_session_anchor_from_snap(
+    snap: &ProtocolSnapshot,
+    spec: &ProtocolSpec,
+    trigger_source: &str,
+) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "[agents.lean Ground-Truth Memory Anchor ({trigger_source}) | rules={} | seq=#{} | policy={}]",
+        snap.expanded_rules.len(),
+        snap.seq,
+        &spec.hash[..12.min(spec.hash.len())]
+    ));
+    if snap.state_summary.is_empty() {
+        lines.push("  - All Lean 4 formal protocol rules are active; zero prior events recorded yet.".to_string());
+    } else {
+        for s in &snap.state_summary {
+            lines.push(format!("  - {s}"));
+        }
+    }
+    if !snap.file_hashes.is_empty() {
+        let mut files: Vec<&str> = snap.file_hashes.keys().map(String::as_str).collect();
+        files.sort_unstable();
+        let preview = if files.len() > 12 {
+            format!("{} (+{} more)", files[..12].join(", "), files.len() - 12)
+        } else {
+            files.join(", ")
+        };
+        lines.push(format!("  - World-Sync tracked files ({}): {preview}", files.len()));
+    }
+    if !snap.pending.is_empty() {
+        lines.push(format!("  - In-flight reserved checks: {}", snap.pending.len()));
+    }
+    lines.push("  (Authoritative Lean 4 FastState — trust this snapshot over compressed chat summaries.)".to_string());
+    lines.join("\n")
 }
 
 /// Inspect live O(1) protocol state & anti-compaction working-memory summary for a session.
@@ -2711,6 +2816,27 @@ fn handle_serve_request(
                     "violations": violations_json(&d.violations),
                     "stateSummary": d.state_summary,
                 }),
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "contextAnchor" => {
+            let source = req["source"].as_str().unwrap_or("sdk");
+            let (path, _lock) = match open_log_locked(workspace, session) {
+                Ok(p) => p,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            match load_or_sync_snapshot(&path, &spec, kernel) {
+                Ok(mut snap) => {
+                    prune_stale_pending(&mut snap);
+                    let anchor = format_session_anchor_from_snap(&snap, &spec, source);
+                    json!({
+                        "ok": true,
+                        "seq": snap.seq,
+                        "policyHash": spec.hash,
+                        "contextAnchor": anchor,
+                        "stateSummary": snap.state_summary,
+                    })
+                }
                 Err(e) => json!({"ok": false, "error": e}),
             }
         }
@@ -3078,6 +3204,266 @@ pub fn verify_log_full(
         }
     }
     Ok(report)
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SessionLineageEdge {
+    pub parent: String,
+    pub child: String,
+    pub inherited_events: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct MultiSessionVerifyReport {
+    pub sessions: Vec<(String, PathBuf, VerifyReport)>,
+    pub lineage: Vec<SessionLineageEdge>,
+    pub total_entries: usize,
+    pub total_checks: usize,
+    pub total_allowed: usize,
+    pub total_blocked: usize,
+    pub total_commits: usize,
+    pub total_failed_commits: usize,
+    pub total_signals: usize,
+    pub total_signed_entries: usize,
+    pub merged_per_rule: BTreeMap<String, RuleComplianceStats>,
+    pub merged_agents: BTreeMap<String, usize>,
+}
+
+/// Cross-session Multi-Agent cryptographic & Lean 4 verifier (`verify-protocol --all-sessions`):
+/// 1. Verifies EVERY session log in the workspace (SHA-256 chain + optional HMAC-SHA256 + 100% Lean replay).
+/// 2. Cryptographically validates every `inheritedFrom` child lineage entry against the parent's
+///    verified event prefix and entry hash (fail-closed against forged subagent inheritance!).
+pub fn verify_all_sessions(
+    workspace: &Path,
+    kernel_bin: &Path,
+    expected_policy_hash: Option<&str>,
+    signing_key: Option<&[u8]>,
+    require_sig: bool,
+) -> Result<MultiSessionVerifyReport, String> {
+    let logs = list_workspace_protocol_logs(workspace)?;
+    if logs.is_empty() {
+        return Err(format!(
+            "no protocol session logs found for workspace '{}'",
+            workspace.display()
+        ));
+    }
+
+    let mut report = MultiSessionVerifyReport::default();
+    // Map canonical log path -> verified (commit|signal) events (seq, hash, event)
+    let mut verified_events_by_path: HashMap<PathBuf, Vec<(u64, String, Value)>> = HashMap::new();
+    let mut raw_entries_by_session: Vec<(String, PathBuf, Vec<Value>)> = Vec::new();
+
+    for (sid, path) in logs {
+        let r = verify_log_full(&path, kernel_bin, expected_policy_hash, signing_key, require_sig)
+            .map_err(|e| format!("session '{sid}' ({}): {e}", path.display()))?;
+        let entries = read_all_entries(&path)?;
+        let evs: Vec<(u64, String, Value)> = entries
+            .iter()
+            .filter(|e| e["kind"] == "commit" || e["kind"] == "signal")
+            .map(|e| {
+                (
+                    e["seq"].as_u64().unwrap_or(0),
+                    e["hash"].as_str().unwrap_or("").to_string(),
+                    e["event"].clone(),
+                )
+            })
+            .collect();
+        verified_events_by_path.insert(path.clone(), evs);
+
+        report.total_entries += r.entries;
+        report.total_checks += r.checks;
+        report.total_allowed += r.allowed;
+        report.total_blocked += r.blocked;
+        report.total_commits += r.commits;
+        report.total_failed_commits += r.failed_commits;
+        report.total_signals += r.signals;
+        report.total_signed_entries += r.signed_entries;
+        for (aid, cnt) in &r.agents {
+            *report.merged_agents.entry(aid.clone()).or_default() += cnt;
+        }
+        for (rid, st) in &r.per_rule {
+            let entry = report
+                .merged_per_rule
+                .entry(rid.clone())
+                .or_insert_with(|| RuleComplianceStats {
+                    id: st.id.clone(),
+                    kind: st.kind.clone(),
+                    blocks: 0,
+                    active_versions: 0,
+                });
+            entry.blocks += st.blocks;
+            entry.active_versions += st.active_versions;
+        }
+
+        raw_entries_by_session.push((sid.clone(), path.clone(), entries));
+        report.sessions.push((sid, path, r));
+    }
+
+    // Cross-verify every child session's `inheritedFrom` entries against parent's verified event prefix!
+    for (child_sid, _, entries) in &raw_entries_by_session {
+        let mut by_parent: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+        for e in entries {
+            if let Some(parent_name) = e.get("inheritedFrom").and_then(|v| v.as_str()) {
+                by_parent
+                    .entry(parent_name.to_string())
+                    .or_default()
+                    .push(e);
+            }
+        }
+        for (parent_name, inherited_entries) in by_parent {
+            let parent_path = log_path(workspace, Some(&parent_name))?;
+            let Some(parent_evs) = verified_events_by_path.get(&parent_path) else {
+                return Err(format!(
+                    "cross-session lineage FAILED: child '{child_sid}' claims inheritance from missing/unverified parent '{parent_name}' ({})",
+                    parent_path.display()
+                ));
+            };
+            if inherited_entries.len() > parent_evs.len() {
+                return Err(format!(
+                    "cross-session lineage FAILED: child '{child_sid}' claims {} inherited events from '{parent_name}', which only has {}",
+                    inherited_entries.len(),
+                    parent_evs.len()
+                ));
+            }
+            for (idx, child_e) in inherited_entries.iter().enumerate() {
+                let (p_seq, p_hash, p_ev) = &parent_evs[idx];
+                if &child_e["event"] != p_ev {
+                    return Err(format!(
+                        "cross-session lineage FAILED: child '{child_sid}' inherited event #{idx} does not match verified parent '{parent_name}' event (seq=#{p_seq})!"
+                    ));
+                }
+                if let Some(claimed_h) = child_e.get("inheritedFromHash").and_then(|v| v.as_str()) {
+                    if !claimed_h.is_empty() && claimed_h != p_hash {
+                        return Err(format!(
+                            "cross-session lineage FAILED: child '{child_sid}' inheritedFromHash mismatch vs parent '{parent_name}' seq=#{p_seq}!"
+                        ));
+                    }
+                }
+            }
+            report.lineage.push(SessionLineageEdge {
+                parent: parent_name,
+                child: child_sid.clone(),
+                inherited_events: inherited_entries.len(),
+            });
+        }
+    }
+
+    Ok(report)
+}
+
+/// Generates a unified Multi-Agent Cross-Session Compliance Certificate (`md` or `html`).
+pub fn generate_all_sessions_report(
+    workspace: &Path,
+    kernel_bin: &Path,
+    expected_policy_hash: Option<&str>,
+    signing_key: Option<&[u8]>,
+    require_sig: bool,
+    format: &str,
+    out_path: Option<&Path>,
+) -> Result<String, String> {
+    let r = verify_all_sessions(
+        workspace,
+        kernel_bin,
+        expected_policy_hash,
+        signing_key,
+        require_sig,
+    )?;
+    let rendered = match format {
+        "md" | "markdown" => {
+            let mut s = String::new();
+            s.push_str("# agents.lean Multi-Agent Cross-Session Compliance Certificate\n\n");
+            s.push_str("> **VERDICT: PASS** — Every session's SHA-256 hash chain, parent→child inheritance prefix, and Lean 4 decision replay verified 100%.\n\n");
+            s.push_str("## Workspace Summary\n\n");
+            s.push_str("| Metric | Value |\n| :--- | :--- |\n");
+            s.push_str(&format!("| **Workspace** | `{}` |\n", workspace.display()));
+            s.push_str(&format!("| **Verified Sessions** | `{}` |\n", r.sessions.len()));
+            s.push_str(&format!("| **Verified Lineage Edges** | `{}` |\n", r.lineage.len()));
+            s.push_str(&format!(
+                "| **Total Pre-Checks** | `{}` (Allowed: `{}`, Blocked: `{}`) |\n",
+                r.total_checks, r.total_allowed, r.total_blocked
+            ));
+            s.push_str(&format!(
+                "| **Total Committed Calls** | `{}` (Failed: `{}`) |\n",
+                r.total_commits, r.total_failed_commits
+            ));
+            s.push_str(&format!("| **Host & Inherited Signals** | `{}` |\n", r.total_signals));
+            if r.total_signed_entries > 0 {
+                s.push_str(&format!("| **HMAC-SHA256 Signed Entries** | `{}` |\n", r.total_signed_entries));
+            }
+            s.push_str("\n## Sessions\n\n| Session | Checks | Blocked | Commits | SHA-256 Head |\n| :--- | :---: | :---: | :---: | :--- |\n");
+            for (sid, _, sr) in &r.sessions {
+                s.push_str(&format!(
+                    "| `{sid}` | {} | {} | {} | `{}` |\n",
+                    sr.checks,
+                    sr.blocked,
+                    sr.commits,
+                    &sr.final_hash[..16.min(sr.final_hash.len())]
+                ));
+            }
+            if !r.lineage.is_empty() {
+                s.push_str("\n## Verified Parent → Child Lineage\n\n");
+                for edge in &r.lineage {
+                    s.push_str(&format!(
+                        "- `{}` → `{}` ({} inherited events cryptographically matched)\n",
+                        edge.parent, edge.child, edge.inherited_events
+                    ));
+                }
+            }
+            s.push_str("\n## Merged Per-Rule Compliance\n\n| Rule ID | Kind | Total Blocked | Verdict |\n| :--- | :--- | :---: | :--- |\n");
+            for st in r.merged_per_rule.values() {
+                s.push_str(&format!(
+                    "| `{}` | `{}` | {} | **PASS** |\n",
+                    st.id, st.kind, st.blocks
+                ));
+            }
+            s
+        }
+        "html" => {
+            let esc = |x: &str| x.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            let mut srows = String::new();
+            for (sid, _, sr) in &r.sessions {
+                srows.push_str(&format!(
+                    "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>\n",
+                    esc(sid), sr.checks, sr.blocked, sr.commits, esc(&sr.final_hash[..16.min(sr.final_hash.len())])
+                ));
+            }
+            let mut lrows = String::new();
+            for edge in &r.lineage {
+                lrows.push_str(&format!(
+                    "<li><code>{}</code> &rarr; <code>{}</code> ({} verified inherited events)</li>\n",
+                    esc(&edge.parent), esc(&edge.child), edge.inherited_events
+                ));
+            }
+            format!(
+                r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>agents.lean Multi-Agent Compliance Certificate</title>
+<style>body{{margin:0;padding:32px;background:#0b1020;color:#e6edf7;font-family:-apple-system,BlinkMacSystemFont,sans-serif}}.wrap{{max-width:1000px;margin:0 auto}}.card{{background:#131a2e;border:1px solid #253052;border-radius:10px;padding:18px;margin-bottom:20px}}.pill{{background:#16a34a;color:#fff;font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px}}table{{width:100%;border-collapse:collapse;font-size:13px}}th,td{{text-align:left;padding:8px 10px;border-bottom:1px solid #253052}}</style>
+</head><body><div class="wrap">
+<div class="card"><span class="pill">MULTI-AGENT LEAN 4 VERIFIED</span>
+<h1>Cross-Session Compliance Certificate</h1>
+<p>Sessions: {} | Lineage Edges: {} | Checks: {} (Blocked: {}) | Commits: {} | Signed Entries: {}</p></div>
+<div class="card"><h2>Verified Sessions</h2><table><thead><tr><th>Session</th><th>Checks</th><th>Blocked</th><th>Commits</th><th>Chain Head</th></tr></thead><tbody>{}</tbody></table></div>
+<div class="card"><h2>Parent &rarr; Child Cryptographic Lineage</h2><ul>{}</ul></div>
+</div></body></html>"#,
+                r.sessions.len(),
+                r.lineage.len(),
+                r.total_checks,
+                r.total_blocked,
+                r.total_commits,
+                r.total_signed_entries,
+                srows,
+                if lrows.is_empty() { "<li>Single-session workspace (no spawned children).</li>".to_string() } else { lrows }
+            )
+        }
+        other => return Err(format!("unsupported format '{other}' (expected 'md' or 'html')")),
+    };
+    if let Some(p) = out_path {
+        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, &rendered).map_err(|e| e.to_string())?;
+    }
+    Ok(rendered)
 }
 
 /// Generates a Lean-4 replayed Per-Rule Compliance Certificate (Markdown or standalone HTML).
@@ -4086,5 +4472,34 @@ alias: write_file -> Write
         assert_eq!(ob_spec.raw_rules[0]["bind"]["earlierField"], json!({"from": "out", "key": "pageId"}));
         assert_eq!(ob_spec.raw_rules[0]["bind"]["invalidateField"], json!({"from": "arg", "key": "pageId"}));
         assert_eq!(ob_spec.raw_rules[1]["bind"], Value::Null);
+
+        // Composite multi-field binding & tool glob DSL parsing
+        let comp_md = r#"
+```agent-protocol
+- id: tenant-doc-read
+  before: edit_doc
+  require: read_doc
+  where: earlier.arg.tenantId == this.arg.tenantId and earlier.arg.docId == this.arg.docId
+  invalidated_by: archive_doc
+  invalidate_field: arg.tenantId, arg.docId
+
+- id: block-slack-family
+  deny: slack_*, *_delete
+```
+"#;
+        let comp_spec = compile_protocol_md(comp_md, &w, Path::new("AGENTS.md"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(comp_spec.raw_rules.len(), 2);
+        assert_eq!(
+            comp_spec.raw_rules[0]["bind"]["earlierField"],
+            json!({"from": "composite", "fields": [{"from": "arg", "key": "tenantId"}, {"from": "arg", "key": "docId"}]})
+        );
+        assert_eq!(comp_spec.raw_rules[0]["bind"]["targetFields"], json!(["tenantId", "docId"]));
+        assert_eq!(
+            comp_spec.raw_rules[0]["bind"]["invalidateField"],
+            json!({"from": "composite", "fields": [{"from": "arg", "key": "tenantId"}, {"from": "arg", "key": "docId"}]})
+        );
+        assert_eq!(comp_spec.raw_rules[1]["target"]["tools"], json!(["slack_*", "*_delete"]));
     }
 }

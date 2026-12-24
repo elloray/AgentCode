@@ -52,7 +52,7 @@ agent-guard-proxy doctor
 | `ops-strict` | 生产运维 / 高敏仓库 | 步数上限 30 + 数据库只读 + **每次写文件和 `git push` 都必须人工单次审批** |
 | `minimal` | 轻度防越界、不限制改写习惯 | 仅启用工作区沙箱隔离 + 读敏感文件后断网，不强制先读后写 |
 
-> **v1.7 新增**：安装后可直接使用更简洁的 **`agents-lean`** 别名；支持 **`obligate` Stop-Gate**（`setup-claude`/`setup-codex`/`setup-gemini` 自动挂载 `Stop`/`AfterAgent` 钩子）、**`proxy-http`**（Streamable HTTP / SSE 远程 MCP 反向代理）、**HMAC-SHA256 密码学签名**（`AGENT_GUARD_SIGNING_KEY` + `verify-protocol --require-sig`），且 `draft --protocol`、`policy-diff`、`watch`、`simulate` 已全部原生支持 ```` ```agent-protocol ````！
+> **v1.7–v1.8 新增**：安装后可直接使用更简洁的 **`agents-lean`** 别名；支持 **`SessionStart`/`PreCompact` 第 0 步抗压缩记忆锚点**、**`browser/strict-active-tab`**（真实 Chrome DevTools / Playwright MCP 隐式当前页签隔离）、**`obligate` Stop-Gate**、**工具名通配符（`slack_*`）与多字段复合绑定**、**`proxy-http`**（Streamable HTTP/SSE 远程 MCP 代理）与 **`proxy --os-sandbox`**、**`agents-lean keygen`** 一键 HMAC-SHA256 密钥托管，以及 **`verify-protocol --all-sessions`** 多 Agent 跨会话联合溯源验真！
 
 ---
 
