@@ -300,6 +300,7 @@ fn handle_single_jsonrpc(
                         agent_id: pctx.agent_id.as_deref(),
                         wait_approval_secs: pctx.wait_approval_secs,
                         now_ts: None,
+                        observe_mode: eff_observe,
                     },
                 )
             }) {
@@ -313,7 +314,7 @@ fn handle_single_jsonrpc(
                             ids.join(", "),
                             dec.seq
                         );
-                        if eff_observe {
+                        if eff_observe && !dec.hard_deny {
                             eprintln!(
                                 "[agents.lean proxy-http OBSERVE] WOULD BLOCK tool={tool_name}: {reason}"
                             );
@@ -432,6 +433,7 @@ fn handle_single_jsonrpc(
                         agent_id: pctx.agent_id.as_deref(),
                         wait_approval_secs: None,
                         now_ts: None,
+                        observe_mode: false,
                     },
                 )
             }) {

@@ -109,11 +109,15 @@ def rand_rule(rng: random.Random, idx: int) -> Dict[str, Any]:
         }
 
     if kind == "limit":
-        lmode = rng.choice(["total", "distinctBy", "consecutiveSame", "sumOf"])
+        lmode = rng.choice(["total", "totalPer", "distinctBy", "consecutiveSame", "sumOf", "sumOfPer"])
         if lmode == "total":
             mode_obj = {"mode": "total"}
             max_c = rng.randint(1, 5)
             target_t = [rng.choice(["Edit", "spend", "WebFetch"])]
+        elif lmode == "totalPer":
+            mode_obj = {"mode": "totalPer", "scopeKey": "path"}
+            max_c = rng.randint(1, 4)
+            target_t = ["Edit"]
         elif lmode == "distinctBy":
             mode_obj = {"mode": "distinctBy", "argKey": "path"}
             max_c = rng.randint(1, 4)
@@ -122,6 +126,10 @@ def rand_rule(rng: random.Random, idx: int) -> Dict[str, Any]:
             mode_obj = {"mode": "consecutiveSame", "argKey": "path"}
             max_c = rng.randint(1, 4)
             target_t = ["Edit"]
+        elif lmode == "sumOfPer":
+            mode_obj = {"mode": "sumOfPer", "argKey": "amount", "scopeKey": "vendor"}
+            max_c = rng.choice([50, 100, 200])
+            target_t = ["spend"]
         else:
             mode_obj = {"mode": "sumOf", "argKey": "amount"}
             max_c = rng.choice([50, 100, 250])
@@ -135,7 +143,17 @@ def rand_rule(rng: random.Random, idx: int) -> Dict[str, Any]:
             "resetBy": {"tools": [rng.choice(["$host:reset_loop", "$host:reset_budget"])], "pred": {"kind": "tt"}, "requireOk": True} if rng.choice([True, False]) else None,
         }
 
-    # deny
+    # deny (mix numeric invariant and multi-star `matches` glob predicate!)
+    if rng.choice([True, False]):
+        return {
+            "id": rid,
+            "kind": "deny",
+            "target": {
+                "tools": ["Edit"],
+                "pred": {"kind": "atom", "atom": {"op": "matches", "field": {"from": "arg", "key": "path"}, "val": rng.choice(["src/*.rs", "docs/*.md", "src/*a*"])}},
+                "requireOk": True,
+            },
+        }
     return {
         "id": rid,
         "kind": "deny",
@@ -157,7 +175,9 @@ def rand_call(rng: random.Random, cur_ts: int) -> Dict[str, Any]:
     elif tool == "send_email":
         args["draftId"] = rng.choice(DRAFTS)
     elif tool == "spend":
-        # Deliberately include negative, zero, missing, normal, and over-limit amounts!
+        # Deliberately include negative, zero, missing, normal, and over-limit amounts + vendor scopes!
+        if rng.random() > 0.15:
+            args["vendor"] = rng.choice(["acme", "beta", "gamma"])
         choice = rng.choice(["normal", "normal", "neg", "missing", "huge"])
         if choice == "normal":
             args["amount"] = rng.choice([0, 10, 25, 40, 80, 120])

@@ -235,6 +235,7 @@ pub fn run_pre_tool_use_hook(
             agent_id: explicit_agent,
             wait_approval_secs,
             now_ts: None,
+            observe_mode: is_observe,
         },
     ) {
         Ok(Some(dec)) => {
@@ -246,7 +247,7 @@ pub fn run_pre_tool_use_hook(
                     ids.join(", "),
                     dec.seq
                 );
-                if is_observe {
+                if is_observe && !dec.hard_deny {
                     eprintln!(
                         "[agents.lean OBSERVE MODE - WOULD BLOCK | theorem=checkFast_eq_allowed] {message}"
                     );
@@ -404,6 +405,7 @@ pub fn run_post_tool_use_hook(
                     agent_id: explicit_agent,
                     wait_approval_secs: None,
                     now_ts: None,
+                    observe_mode: false,
                 },
             ) {
                 Ok(Some(outcome)) => {
@@ -1057,6 +1059,7 @@ pub fn run_cursor_hook(
                 agent_id: explicit_agent,
                 wait_approval_secs: None,
                 now_ts: None,
+                observe_mode: false,
             },
         ) {
             if let Some(anchor) = outcome.context_anchor {
@@ -1127,10 +1130,11 @@ pub fn run_cursor_hook(
             agent_id: explicit_agent,
             wait_approval_secs,
             now_ts: None,
+            observe_mode: is_observe,
         },
     ) {
         Ok(Some(dec)) => {
-            if !dec.allow && !is_observe {
+            if !dec.allow && (dec.hard_deny || !is_observe) {
                 let ids: Vec<&str> = dec.violations.iter().map(|(id, _)| id.as_str()).collect();
                 let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
                 return emit_cursor_deny(
@@ -1384,6 +1388,7 @@ pub fn run_gemini_hook(
                 agent_id: explicit_agent,
                 wait_approval_secs: None,
                 now_ts: None,
+                observe_mode: false,
             },
         ) {
             if let Some(anchor) = outcome.context_anchor {
@@ -1463,10 +1468,11 @@ pub fn run_gemini_hook(
             agent_id: explicit_agent,
             wait_approval_secs,
             now_ts: None,
+            observe_mode: is_observe,
         },
     ) {
         Ok(Some(dec)) => {
-            if !dec.allow && !is_observe {
+            if !dec.allow && (dec.hard_deny || !is_observe) {
                 let ids: Vec<&str> = dec.violations.iter().map(|(id, _)| id.as_str()).collect();
                 let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
                 let reason = format!(
@@ -2148,6 +2154,7 @@ pub fn run_codex_hook(
                         agent_id: explicit_agent,
                         wait_approval_secs: None,
                         now_ts: None,
+                        observe_mode: false,
                     },
                 ) {
                     if let Some(anchor) = outcome.context_anchor {
@@ -2336,6 +2343,7 @@ pub fn run_codex_hook(
                 agent_id: explicit_agent,
                 wait_approval_secs,
                 now_ts: None,
+                observe_mode: is_observe,
             },
         ) {
             Ok(Some(dec)) => {
@@ -2348,10 +2356,13 @@ pub fn run_codex_hook(
                         ids.join(", "),
                         dec.seq
                     );
-                    if is_observe {
+                    if is_observe && !dec.hard_deny {
                         eprintln!(
                             "[agents.lean OBSERVE MODE - WOULD BLOCK | theorem=checkFast_eq_allowed] {message}"
                         );
+                        if let Some(sid) = sub_id {
+                            reserved_ids.push(sid.clone());
+                        }
                     } else {
                         release_all_reserved(&reserved_ids);
                         return emit_deny(

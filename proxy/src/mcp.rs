@@ -327,6 +327,7 @@ pub fn run_mcp_proxy(
                                                     agent_id: pctx.agent_id.as_deref(),
                                                     wait_approval_secs: None,
                                                     now_ts: None,
+                                                    observe_mode: false,
                                                 },
                                             )
                                         }),
@@ -485,6 +486,7 @@ pub fn run_mcp_proxy(
                                 agent_id: pctx.agent_id.as_deref(),
                                 wait_approval_secs: pctx.wait_approval_secs,
                                 now_ts: None,
+                                observe_mode: is_obs,
                             },
                         )
                     }) {
@@ -498,7 +500,7 @@ pub fn run_mcp_proxy(
                                     ids.join(", "),
                                     dec.seq
                                 );
-                                if is_obs {
+                                if is_obs && !dec.hard_deny {
                                     eprintln!(
                                         "[agents.lean OBSERVE MODE - WOULD BLOCK | tool={tool_name} | theorem=checkFast_eq_allowed] {reason}"
                                     );
@@ -938,6 +940,7 @@ pub fn run_stdio_to_http_mcp_proxy(
                             agent_id: proto_ctx.agent_id.as_deref(),
                             wait_approval_secs: proto_ctx.wait_approval_secs,
                             now_ts: None,
+                            observe_mode: eff_observe,
                         },
                     )
                 }) {
@@ -951,7 +954,7 @@ pub fn run_stdio_to_http_mcp_proxy(
                                 ids.join(", "),
                                 dec.seq
                             );
-                            if eff_observe {
+                            if eff_observe && !dec.hard_deny {
                                 eprintln!(
                                     "[agents.lean OBSERVE MODE - WOULD BLOCK | tool={tool_name} | theorem=checkFast_eq_allowed] {reason}"
                                 );
@@ -1070,6 +1073,7 @@ pub fn run_stdio_to_http_mcp_proxy(
                             agent_id: proto_ctx.agent_id.as_deref(),
                             wait_approval_secs: None,
                             now_ts: None,
+                            observe_mode: false,
                         },
                     )
                 }) {

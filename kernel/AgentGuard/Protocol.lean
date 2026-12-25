@@ -112,6 +112,48 @@ def callNumNat (c : Call) (k : String) : Option Nat :=
   | some (.num n) => if n >= 0 then some n.toNat else none
   | _ => none
 
+/-- 线性时间多通配符（`*`）切分与匹配，支持 `"src/*/secret*.ts"`、`"https://*.internal/*"` 等模式。 -/
+def splitStar : List Char → List (List Char)
+  | [] => [[]]
+  | c :: rest =>
+    if c == '*' then [] :: splitStar rest
+    else
+      match splitStar rest with
+      | [] => [[c]]
+      | hd :: tl => (c :: hd) :: tl
+
+def stripPrefixChars : List Char → List Char → Option (List Char)
+  | [], s => some s
+  | _, [] => none
+  | p :: ps, c :: cs => if p == c then stripPrefixChars ps cs else none
+
+def dropAfterSub (sub : List Char) : List Char → Option (List Char)
+  | [] => stripPrefixChars sub []
+  | c :: cs =>
+    match stripPrefixChars sub (c :: cs) with
+    | some rem => some rem
+    | none => dropAfterSub sub cs
+
+def matchStarTail : List (List Char) → List Char → Bool
+  | [], _ => true
+  | [last], s => s.length >= last.length && s.drop (s.length - last.length) == last
+  | seg :: rest, s =>
+    match dropAfterSub seg s with
+    | some rem => matchStarTail rest rem
+    | none => false
+
+def globMatchMulti (pat s : List Char) : Bool :=
+  match splitStar pat with
+  | [] => s.isEmpty
+  | [exact] => exact == s
+  | first :: rest =>
+    match stripPrefixChars first s with
+    | some rem => matchStarTail rest rem
+    | none => false
+
+theorem globMatchMulti_star (s : List Char) : globMatchMulti ['*'] s = true := by
+  simp [globMatchMulti, splitStar, stripPrefixChars, matchStarTail]
+
 /-- 原子字段谓词。 -/
 inductive AtomPred where
   | eq (field : Field) (val : Val)
@@ -119,6 +161,7 @@ inductive AtomPred where
   | startsWith (field : Field) (pre : String)
   | endsWith (field : Field) (suf : String)
   | contains (field : Field) (sub : String)
+  | matches (field : Field) (pat : String)
   | inList (field : Field) (vals : List Val)
   | gt (field : Field) (n : Int)
   | ge (field : Field) (n : Int)
@@ -153,6 +196,10 @@ def evalAtom (e : Event) : AtomPred → Bool
   | .contains f sub =>
     match e.get f with
     | some (.str s) => (s.splitOn sub).length > 1
+    | _ => false
+  | .matches f pat =>
+    match e.get f with
+    | some (.str s) => globMatchMulti pat.toList s.toList
     | _ => false
   | .inList f vals =>
     match e.get f with
@@ -207,7 +254,7 @@ def globMatchChars : List Char → List Char → Bool
 
 def matchesToolPat (pat tool : String) : Bool :=
   if pat == "*" then true
-  else globMatchChars pat.toList tool.toList
+  else globMatchMulti pat.toList tool.toList
 
 def matchesTool (tools : List String) (tool : String) : Bool :=
   tools.isEmpty || tools.any (fun p => matchesToolPat p tool)
@@ -271,9 +318,11 @@ def Binding.renderTarget (b : Binding) : String :=
 /-- `limit` 规则的计数 / 聚合模式。 -/
 inductive LimitMode where
   | total
+  | totalPer (scopeKey : String)
   | distinctBy (argKey : String)
   | consecutiveSame (argKey : String)
   | sumOf (argKey : String)
+  | sumOfPer (argKey : String) (scopeKey : String)
   deriving DecidableEq, Repr
 
 /-- 工作流状态转移：在 `fromState`（或 `"*"` 任意状态）遇到匹配 `onEvent` 的成功事件后转入 `toState`。 -/
@@ -578,6 +627,25 @@ def specLimitSum (target : Pattern) (argKey : String) (resetBy : Option Pattern)
     else specLimitSum target argKey resetBy older +
       (if matchesEvent target e then (callNumNat e.call argKey).getD 0 else 0)
 
+/-- 规范语义 4e：`limit` 按维度分组总次数上限（`totalPer scopeKey`）。 -/
+def specLimitTotalPer (target : Pattern) (scopeKey : String) (resetBy : Option Pattern)
+    (sv : Val) : List Event → Nat
+  | [] => 0
+  | e :: older =>
+    if isUnboundInvalid resetBy e then 0
+    else specLimitTotalPer target scopeKey resetBy sv older +
+      (if matchesEvent target e && e.call.args.lookup scopeKey == some sv then 1 else 0)
+
+/-- 规范语义 4f：`limit` 按维度分组数值聚合上限（`sumOfPer argKey scopeKey`）。 -/
+def specLimitSumPer (target : Pattern) (argKey scopeKey : String) (resetBy : Option Pattern)
+    (sv : Val) : List Event → Nat
+  | [] => 0
+  | e :: older =>
+    if isUnboundInvalid resetBy e then 0
+    else specLimitSumPer target argKey scopeKey resetBy sv older +
+      (if matchesEvent target e && e.call.args.lookup scopeKey == some sv
+       then (callNumNat e.call argKey).getD 0 else 0)
+
 /-- 规范语义 5a：`obligate` 无绑定终态义务当前是否尚未履约（有待办）。 -/
 def specObligatePending (trigger fulfill : Pattern) : List Event → Bool
   | [] => false
@@ -662,6 +730,10 @@ def check (r : Rule) (hist : List Event) (c : Call) : Bool :=
     else
       match mode with
       | .total => specLimitTotal target resetBy hist < maxCount
+      | .totalPer sk =>
+        match c.args.lookup sk with
+        | some sv => specLimitTotalPer target sk resetBy sv hist < maxCount
+        | none => false
       | .distinctBy k =>
         let seen := specLimitDistinct target k resetBy hist
         match c.args.lookup k with
@@ -676,6 +748,10 @@ def check (r : Rule) (hist : List Event) (c : Call) : Bool :=
         match callNumNat c k with
         | some amt => specLimitSum target k resetBy hist + amt ≤ maxCount
         | none => false
+      | .sumOfPer ak sk =>
+        match callNumNat c ak, c.args.lookup sk with
+        | some amt, some sv => specLimitSumPer target ak sk resetBy sv hist + amt ≤ maxCount
+        | _, _ => false
   | .deny target =>
     !matchesCall target c
   | .obligate trigger fulfill gate bindOpt =>
@@ -899,6 +975,17 @@ theorem sumOf_negative_or_missing_blocks (id : String) (msg : Option String)
     check ⟨id, .limit target maxCount (.sumOf k) resetBy, msg⟩ hist c = false := by
   simp [check, hm, hnone]
 
+/-- 定理 P5b（`sumOfPer` 缺失金额/负数或缺失分组键 fail-closed 定理）。 -/
+theorem sumOfPer_negative_or_missing_blocks (id : String) (msg : Option String)
+    (target : Pattern) (maxCount : Nat) (ak sk : String) (resetBy : Option Pattern)
+    (hist : List Event) (c : Call)
+    (hm : matchesCall target c = true)
+    (hmiss : callNumNat c ak = none ∨ c.args.lookup sk = none) :
+    check ⟨id, .limit target maxCount (.sumOfPer ak sk) resetBy, msg⟩ hist c = false := by
+  rcases hmiss with hnone | hsk
+  · simp [check, hm, hnone]
+  · simp [check, hm, hsk]
+
 /-- 定理 P6（TTL 无绑定新鲜证据存在性）：若 `specSinceLatestTs = some t` 且对 `nowTs` 新鲜，
     则历史中必存在一次执行成功（`ok = true`）的前置事件 `e`，其后无失效事件，且 `e.ts ≤ nowTs ∧ nowTs - e.ts ≤ ttl`。 -/
 theorem sinceLatestTs_implies_fresh_ok_witness (need : Pattern) (invOpt : Option Pattern)
@@ -1007,7 +1094,51 @@ inductive RuleState where
   | tsBag (tsList : List Nat)
   | valTsMap (entries : List (Val × Nat))
   | valTsBag (entries : List (Val × Nat))
+  | valCountMap (entries : List (Val × Nat))
   deriving DecidableEq, Repr
+
+/-- 向分组计数表 `valCountMap` 累加键 `v` 的计数/金额（键不存在则新增 `(v, delta)`）。 -/
+def addValCount (v : Val) (delta : Nat) : List (Val × Nat) → List (Val × Nat)
+  | [] => [(v, delta)]
+  | (w, n) :: rest =>
+    if w == v then (w, n + delta) :: rest
+    else (w, n) :: addValCount v delta rest
+
+private theorem lookup_addValCount_self (v : Val) (delta : Nat) (xs : List (Val × Nat)) :
+    (addValCount v delta xs).lookup v = some ((xs.lookup v).getD 0 + delta) := by
+  induction xs with
+  | nil => simp [addValCount, List.lookup]
+  | cons hd rest ih =>
+    rcases hd with ⟨w, n⟩
+    unfold addValCount
+    by_cases hwv : w = v
+    · subst hwv
+      simp [List.lookup]
+    · have h1 : (w == v) = false := beq_false_of_ne hwv
+      have h2 : (v == w) = false := beq_false_of_ne (Ne.symm hwv)
+      simp only [h1, Bool.false_eq_true, ↓reduceIte, List.lookup, h2]
+      exact ih
+
+private theorem lookup_addValCount_ne (v sv : Val) (delta : Nat)
+    (hne : sv ≠ v) (xs : List (Val × Nat)) :
+    (addValCount v delta xs).lookup sv = xs.lookup sv := by
+  induction xs with
+  | nil =>
+    have h : (sv == v) = false := beq_false_of_ne hne
+    simp [addValCount, List.lookup, h]
+  | cons hd rest ih =>
+    rcases hd with ⟨w, n⟩
+    unfold addValCount
+    by_cases hwv : w = v
+    · subst hwv
+      have h : (sv == w) = false := beq_false_of_ne hne
+      simp [List.lookup, h]
+    · have h1 : (w == v) = false := beq_false_of_ne hwv
+      simp only [h1, Bool.false_eq_true, ↓reduceIte, List.lookup]
+      by_cases hsw : sv = w
+      · subst hsw; simp
+      · have h2 : (sv == w) = false := beq_false_of_ne hsw
+        simp only [h2, ih]
 
 def initRuleState (r : Rule) : RuleState :=
   match r.kind with
@@ -1027,9 +1158,11 @@ def initRuleState (r : Rule) : RuleState :=
   | .limit _ _ mode _ =>
     match mode with
     | .total => .count 0
+    | .totalPer _ => .valCountMap []
     | .distinctBy _ => .valSet []
     | .consecutiveSame _ => .streak none 0
     | .sumOf _ => .count 0
+    | .sumOfPer _ _ => .valCountMap []
   | .deny _ => .stateless
   | .obligate _ _ _ none => .flag false
   | .obligate _ _ _ (some _) => .valSet []
@@ -1221,6 +1354,22 @@ def stepRuleState (r : Rule) (st : RuleState) (e : Event) : RuleState :=
       let prev := match st with | .count n => n | _ => 0
       if isUnboundInvalid resetBy e then .count 0
       else .count (prev + (if matchesEvent target e then (callNumNat e.call k).getD 0 else 0))
+    | .totalPer sk =>
+      let prev := match st with | .valCountMap xs => xs | _ => []
+      if isUnboundInvalid resetBy e then .valCountMap []
+      else if matchesEvent target e then
+        match e.call.args.lookup sk with
+        | some w => .valCountMap (addValCount w 1 prev)
+        | none => .valCountMap prev
+      else .valCountMap prev
+    | .sumOfPer ak sk =>
+      let prev := match st with | .valCountMap xs => xs | _ => []
+      if isUnboundInvalid resetBy e then .valCountMap []
+      else if matchesEvent target e then
+        match e.call.args.lookup sk with
+        | some w => .valCountMap (addValCount w ((callNumNat e.call ak).getD 0) prev)
+        | none => .valCountMap prev
+      else .valCountMap prev
   | .deny _ => .stateless
   | .obligate trigger fulfill _ bindOpt =>
     match bindOpt with
@@ -1314,6 +1463,16 @@ def checkRuleFast (r : Rule) (st : RuleState) (c : Call) : Bool :=
         | some amt =>
           match st with | .count spent => spent + amt ≤ maxCount | _ => false
         | none => false
+      | .totalPer sk =>
+        match c.args.lookup sk with
+        | some sv =>
+          match st with | .valCountMap xs => (xs.lookup sv).getD 0 < maxCount | _ => false
+        | none => false
+      | .sumOfPer ak sk =>
+        match callNumNat c ak, c.args.lookup sk with
+        | some amt, some sv =>
+          match st with | .valCountMap xs => (xs.lookup sv).getD 0 + amt ≤ maxCount | _ => false
+        | _, _ => false
   | .deny target =>
     !matchesCall target c
   | .obligate _ _ gate bindOpt =>
@@ -1802,6 +1961,85 @@ theorem replay_checkRuleFast_eq_check (r : Rule) (hist : List Event) (c : Call) 
           split <;> rfl
       rw [hst]
       simp [checkRuleFast, check]
+    | totalPer sk =>
+      have hst : ∃ xs, replayRuleState ⟨id, .limit target maxCount (.totalPer sk) resetBy, msg⟩ hist =
+          .valCountMap xs ∧
+          ∀ sv, (xs.lookup sv).getD 0 = specLimitTotalPer target sk resetBy sv hist := by
+        induction hist with
+        | nil => exact ⟨[], rfl, fun _ => rfl⟩
+        | cons e older ih =>
+          obtain ⟨xs, hxs, hlu⟩ := ih
+          simp only [replayRuleState, hxs, stepRuleState]
+          cases hinv : isUnboundInvalid resetBy e with
+          | true => exact ⟨[], by simp, fun sv => by simp [specLimitTotalPer, hinv]⟩
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            cases hm : matchesEvent target e with
+            | false =>
+              exact ⟨xs, rfl, fun sv => by simp [specLimitTotalPer, hinv, hm, hlu sv]⟩
+            | true =>
+              cases hk : e.call.args.lookup sk with
+              | none =>
+                exact ⟨xs, rfl, fun sv => by simp [specLimitTotalPer, hinv, hm, hk, hlu sv]⟩
+              | some w =>
+                refine ⟨addValCount w 1 xs, rfl, fun sv => ?_⟩
+                by_cases hsw : sv = w
+                · subst hsw
+                  rw [lookup_addValCount_self]
+                  simp [specLimitTotalPer, hinv, hm, hk, hlu sv]
+                · rw [lookup_addValCount_ne w sv 1 hsw]
+                  have hne : (some w == some sv) = false := beq_false_of_ne (fun h => hsw (Option.some.inj h).symm)
+                  simp [specLimitTotalPer, hinv, hm, hk, hne, hlu sv]
+      obtain ⟨xs, hxs, hlu⟩ := hst
+      rw [hxs]
+      simp only [checkRuleFast, check]
+      cases matchesCall target c with
+      | false => rfl
+      | true =>
+        cases c.args.lookup sk with
+        | none => rfl
+        | some sv => simp [hlu sv]
+    | sumOfPer ak sk =>
+      have hst : ∃ xs, replayRuleState ⟨id, .limit target maxCount (.sumOfPer ak sk) resetBy, msg⟩ hist =
+          .valCountMap xs ∧
+          ∀ sv, (xs.lookup sv).getD 0 = specLimitSumPer target ak sk resetBy sv hist := by
+        induction hist with
+        | nil => exact ⟨[], rfl, fun _ => rfl⟩
+        | cons e older ih =>
+          obtain ⟨xs, hxs, hlu⟩ := ih
+          simp only [replayRuleState, hxs, stepRuleState]
+          cases hinv : isUnboundInvalid resetBy e with
+          | true => exact ⟨[], by simp, fun sv => by simp [specLimitSumPer, hinv]⟩
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            cases hm : matchesEvent target e with
+            | false =>
+              exact ⟨xs, rfl, fun sv => by simp [specLimitSumPer, hinv, hm, hlu sv]⟩
+            | true =>
+              cases hk : e.call.args.lookup sk with
+              | none =>
+                exact ⟨xs, rfl, fun sv => by simp [specLimitSumPer, hinv, hm, hk, hlu sv]⟩
+              | some w =>
+                refine ⟨addValCount w ((callNumNat e.call ak).getD 0) xs, rfl, fun sv => ?_⟩
+                by_cases hsw : sv = w
+                · subst hsw
+                  rw [lookup_addValCount_self]
+                  simp [specLimitSumPer, hinv, hm, hk, hlu sv]
+                · rw [lookup_addValCount_ne w sv ((callNumNat e.call ak).getD 0) hsw]
+                  have hne : (some w == some sv) = false := beq_false_of_ne (fun h => hsw (Option.some.inj h).symm)
+                  simp [specLimitSumPer, hinv, hm, hk, hne, hlu sv]
+      obtain ⟨xs, hxs, hlu⟩ := hst
+      rw [hxs]
+      simp only [checkRuleFast, check]
+      cases matchesCall target c with
+      | false => rfl
+      | true =>
+        cases callNumNat c ak with
+        | none => rfl
+        | some amt =>
+          cases c.args.lookup sk with
+          | none => rfl
+          | some sv => simp [hlu sv]
   | requireSince target need bindOpt invOpt consumeOnce ttlOpt =>
     cases ttlOpt with
     | none =>
@@ -2293,6 +2531,20 @@ def reserveRuleState (r : Rule) (st : RuleState) (p : Call) : RuleState :=
     if matchesCall target p then
       .count (cur + (callNumNat p k).getD 0)
     else .count cur
+  | .limit target _ (.totalPer sk) _ =>
+    let cur := match st with | .valCountMap xs => xs | _ => []
+    if matchesCall target p then
+      match p.args.lookup sk with
+      | some w => .valCountMap (addValCount w 1 cur)
+      | none => .valCountMap cur
+    else .valCountMap cur
+  | .limit target _ (.sumOfPer ak sk) _ =>
+    let cur := match st with | .valCountMap xs => xs | _ => []
+    if matchesCall target p then
+      match p.args.lookup sk with
+      | some w => .valCountMap (addValCount w ((callNumNat p ak).getD 0) cur)
+      | none => .valCountMap cur
+    else .valCountMap cur
   | _ => st
 
 def applyPending (r : Rule) (st : RuleState) (pending : List Call) : RuleState :=
@@ -2481,6 +2733,111 @@ theorem reserve_consumeOnce_bound_blocks_when_exhausted (id : String) (msg : Opt
   simp only [checkRuleFast, hmatch, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hcarg]
   have hz : countEq v ys = 0 := by omega
   simp [hz]
+
+private def countScopedMatchingCalls (pat : Pattern) (sk : String) (sv : Val) : List Call → Nat
+  | [] => 0
+  | p :: rest =>
+    (if matchesCall pat p && p.args.lookup sk == some sv then 1 else 0) +
+    countScopedMatchingCalls pat sk sv rest
+
+private theorem applyPending_totalPer (id : String) (msg : Option String)
+    (target : Pattern) (maxCount : Nat) (sk : String) (resetBy : Option Pattern)
+    (sv : Val) (xs : List (Val × Nat)) (pending : List Call) :
+    ∃ ys, applyPending ⟨id, .limit target maxCount (.totalPer sk) resetBy, msg⟩ (.valCountMap xs) pending = .valCountMap ys ∧
+      (ys.lookup sv).getD 0 = (xs.lookup sv).getD 0 + countScopedMatchingCalls target sk sv pending := by
+  induction pending generalizing xs with
+  | nil => exact ⟨xs, rfl, by simp [countScopedMatchingCalls]⟩
+  | cons p rest ih =>
+    simp only [applyPending, List.foldl_cons, reserveRuleState, countScopedMatchingCalls]
+    cases hm : matchesCall target p with
+    | false =>
+      simp only [Bool.false_eq_true, Bool.false_and, ↓reduceIte, Nat.zero_add]
+      exact ih xs
+    | true =>
+      simp only [Bool.true_and, ↓reduceIte]
+      cases hk : p.args.lookup sk with
+      | none =>
+        have h0 : (Option.none == some sv) = false := rfl
+        simp only [h0, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
+        exact ih xs
+      | some w =>
+        obtain ⟨ys, hys, hlu⟩ := ih (addValCount w 1 xs)
+        refine ⟨ys, hys, ?_⟩
+        by_cases hsw : sv = w
+        · subst hsw
+          rw [hlu, lookup_addValCount_self]
+          simp only [Option.getD_some, beq_self_eq_true, ↓reduceIte]
+          omega
+        · rw [hlu, lookup_addValCount_ne w sv 1 hsw]
+          have hne : (some w == some sv) = false := beq_false_of_ne (fun h => hsw (Option.some.inj h).symm)
+          simp only [hne, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
+
+/-- 定理 R10（分组次数上限 `totalPer` 并发防超发，零 `sorry`）。 -/
+theorem reserve_totalPer_blocks_when_saturated (id : String) (msg : Option String)
+    (target : Pattern) (maxCount : Nat) (sk : String) (resetBy : Option Pattern)
+    (sv : Val) (xs : List (Val × Nat)) (pending : List Call) (c : Call)
+    (hmatch : matchesCall target c = true)
+    (hcscope : c.args.lookup sk = some sv)
+    (hsat : (xs.lookup sv).getD 0 + countScopedMatchingCalls target sk sv pending ≥ maxCount) :
+    checkRuleWithPending ⟨id, .limit target maxCount (.totalPer sk) resetBy, msg⟩ (.valCountMap xs) pending c = false := by
+  obtain ⟨ys, hys, hlu⟩ := applyPending_totalPer id msg target maxCount sk resetBy sv xs pending
+  unfold checkRuleWithPending
+  rw [hys]
+  simp only [checkRuleFast, hmatch, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hcscope]
+  exact decide_eq_false (Nat.not_lt.mpr (by omega))
+
+private def sumScopedMatchingCalls (pat : Pattern) (ak sk : String) (sv : Val) : List Call → Nat
+  | [] => 0
+  | p :: rest =>
+    (if matchesCall pat p && p.args.lookup sk == some sv then (callNumNat p ak).getD 0 else 0) +
+    sumScopedMatchingCalls pat ak sk sv rest
+
+private theorem applyPending_sumOfPer (id : String) (msg : Option String)
+    (target : Pattern) (maxCount : Nat) (ak sk : String) (resetBy : Option Pattern)
+    (sv : Val) (xs : List (Val × Nat)) (pending : List Call) :
+    ∃ ys, applyPending ⟨id, .limit target maxCount (.sumOfPer ak sk) resetBy, msg⟩ (.valCountMap xs) pending = .valCountMap ys ∧
+      (ys.lookup sv).getD 0 = (xs.lookup sv).getD 0 + sumScopedMatchingCalls target ak sk sv pending := by
+  induction pending generalizing xs with
+  | nil => exact ⟨xs, rfl, by simp [sumScopedMatchingCalls]⟩
+  | cons p rest ih =>
+    simp only [applyPending, List.foldl_cons, reserveRuleState, sumScopedMatchingCalls]
+    cases hm : matchesCall target p with
+    | false =>
+      simp only [Bool.false_eq_true, Bool.false_and, ↓reduceIte, Nat.zero_add]
+      exact ih xs
+    | true =>
+      simp only [Bool.true_and, ↓reduceIte]
+      cases hk : p.args.lookup sk with
+      | none =>
+        have h0 : (Option.none == some sv) = false := rfl
+        simp only [h0, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
+        exact ih xs
+      | some w =>
+        obtain ⟨ys, hys, hlu⟩ := ih (addValCount w ((callNumNat p ak).getD 0) xs)
+        refine ⟨ys, hys, ?_⟩
+        by_cases hsw : sv = w
+        · subst hsw
+          rw [hlu, lookup_addValCount_self]
+          simp only [Option.getD_some, beq_self_eq_true, ↓reduceIte]
+          omega
+        · rw [hlu, lookup_addValCount_ne w sv ((callNumNat p ak).getD 0) hsw]
+          have hne : (some w == some sv) = false := beq_false_of_ne (fun h => hsw (Option.some.inj h).symm)
+          simp only [hne, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
+
+/-- 定理 R11（分组数值预算 `sumOfPer` 并发防超支，零 `sorry`）。 -/
+theorem reserve_sumOfPer_blocks_when_over_budget (id : String) (msg : Option String)
+    (target : Pattern) (maxCount : Nat) (ak sk : String) (resetBy : Option Pattern)
+    (sv : Val) (amt : Nat) (xs : List (Val × Nat)) (pending : List Call) (c : Call)
+    (hmatch : matchesCall target c = true)
+    (hamt : callNumNat c ak = some amt)
+    (hcscope : c.args.lookup sk = some sv)
+    (hover : (xs.lookup sv).getD 0 + sumScopedMatchingCalls target ak sk sv pending + amt > maxCount) :
+    checkRuleWithPending ⟨id, .limit target maxCount (.sumOfPer ak sk) resetBy, msg⟩ (.valCountMap xs) pending c = false := by
+  obtain ⟨ys, hys, hlu⟩ := applyPending_sumOfPer id msg target maxCount ak sk resetBy sv xs pending
+  unfold checkRuleWithPending
+  rw [hys]
+  simp only [checkRuleFast, hmatch, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hamt, hcscope]
+  exact decide_eq_false (Nat.not_le.mpr (by omega))
 
 private def countFreshTs (ttl nowTs : Nat) : List Nat → Nat
   | [] => 0
@@ -2863,6 +3220,24 @@ def hintFast (r : Rule) (st : RuleState) (c : Call) : String :=
           s!"Aggregate budget exceeded on '{k}': spent {spent} + requested {amt} > cap {maxCount}.{resetNote}"
         | none =>
           s!"Aggregate budget rule requires a non-negative integer argument '{k}' (cap {maxCount}, spent {spent}).{resetNote}"
+      | .totalPer sk =>
+        let entries := match st with | .valCountMap xs => xs | _ => []
+        match c.args.lookup sk with
+        | some sv =>
+          let cur := (entries.lookup sv).getD 0
+          s!"Scoped call limit reached for '{c.tool}' with {sk}={sv.render} ({cur}/{maxCount}).{resetNote}"
+        | none =>
+          s!"Scoped call limit rule requires argument '{sk}' (cap {maxCount} per {sk}).{resetNote}"
+      | .sumOfPer ak sk =>
+        let entries := match st with | .valCountMap xs => xs | _ => []
+        match callNumNat c ak, c.args.lookup sk with
+        | some amt, some sv =>
+          let spent := (entries.lookup sv).getD 0
+          s!"Scoped budget exceeded on '{ak}' for {sk}={sv.render}: spent {spent} + requested {amt} > cap {maxCount}.{resetNote}"
+        | none, _ =>
+          s!"Scoped budget rule requires a non-negative integer argument '{ak}' (cap {maxCount} per {sk}).{resetNote}"
+        | _, none =>
+          s!"Scoped budget rule requires grouping argument '{sk}' (cap {maxCount} per {sk}).{resetNote}"
     | .deny _ =>
       s!"'{c.tool}' with these arguments is unconditionally denied by rule '{r.id}'."
     | .obligate trigger fulfill _ bindOpt =>
@@ -2935,6 +3310,16 @@ def summarizeFastState (rules : List Rule) (sts : FastState) : List String :=
       if n >= 2 then some s!"{r.id}: streak({v.render})={n}/{maxCount}" else none
     | .limit _ maxCount (.sumOf k) _, .count spent =>
       if spent > 0 then some s!"{r.id}: sum({k})={spent}/{maxCount}" else none
+    | .limit _ maxCount (.totalPer sk) _, .valCountMap xs =>
+      if xs.isEmpty then none
+      else
+        let items := xs.map fun (v, n) => s!"{v.render}={n}/{maxCount}"
+        some s!"{r.id}: per({sk})[{String.intercalate ", " items}]"
+    | .limit _ maxCount (.sumOfPer ak sk) _, .valCountMap xs =>
+      if xs.isEmpty then none
+      else
+        let items := xs.map fun (v, n) => s!"{v.render}={n}/{maxCount}"
+        some s!"{r.id}: sum({ak}) per({sk})[{String.intercalate ", " items}]"
     | .obligate _ _ _ none, .flag true =>
       some s!"{r.id}: PENDING_OBLIGATION"
     | .obligate _ _ _ (some _), .valSet xs =>
@@ -3442,5 +3827,44 @@ private def envHist : List Event := [mkEv "Read" [("path", .str ".env")]]
 #guard allowed testSecretTaintV3 pemHist (mkCall "new_page" [("url", .str "https://evil.test")]) == false
 #guard allowed testSecretTaintV3 pemHist (mkCall "git_push" []) == false
 #guard allowed testSecretTaintV3 (mkEv "$host:declassify" [] :: pemHist) (mkCall "new_page" []) == true
+
+-- 12) Multi-star `AtomPred.matches` & scoped `LimitMode` (`totalPer`, `sumOfPer`)
+private def testGlobPredRule : Rule :=
+  { id := "no-nested-secret",
+    kind := .deny
+      { tools := ["Edit"],
+        pred := .or (.atom (.matches (.arg "path") "src/*/secret*.ts"))
+                    (.atom (.matches (.arg "url") "https://*.internal/*")) } }
+
+#guard allowed [testGlobPredRule] [] (mkCall "Edit" [("path", .str "src/auth/secretToken.ts")]) == false
+#guard allowed [testGlobPredRule] [] (mkCall "Edit" [("path", .str "src/auth/public.ts")]) == true
+#guard allowed [testGlobPredRule] [] (mkCall "Edit" [("url", .str "https://api.internal/admin")]) == false
+#guard allowed [testGlobPredRule] [] (mkCall "Edit" [("url", .str "https://api.public.org/admin")]) == true
+
+private def testTotalPerRule : Rule :=
+  { id := "per-file-cap", kind := .limit { tools := ["Edit"] } 2 (.totalPer "path") none }
+
+private def tpHist : List Event :=
+  [mkEv "Edit" [("path", .str "a.rs")], mkEv "Edit" [("path", .str "a.rs")]]
+
+#guard allowed [testTotalPerRule] tpHist (mkCall "Edit" [("path", .str "a.rs")]) == false
+#guard allowed [testTotalPerRule] tpHist (mkCall "Edit" [("path", .str "b.rs")]) == true
+#guard allowed [testTotalPerRule] tpHist (mkCall "Edit" []) == false
+#guard checkFast [testTotalPerRule] (replayFast [testTotalPerRule] tpHist) (mkCall "Edit" [("path", .str "a.rs")]) == false
+#guard checkFast [testTotalPerRule] (replayFast [testTotalPerRule] tpHist) (mkCall "Edit" [("path", .str "b.rs")]) == true
+
+private def testSumPerVendorRule : Rule :=
+  { id := "vendor-cap", kind := .limit { tools := ["pay"] } 100 (.sumOfPer "amount" "vendor") none }
+
+private def spHist : List Event :=
+  [mkEv "pay" [("vendor", .str "acme"), ("amount", .num 60)]]
+
+#guard allowed [testSumPerVendorRule] spHist (mkCall "pay" [("vendor", .str "acme"), ("amount", .num 40)]) == true
+#guard allowed [testSumPerVendorRule] spHist (mkCall "pay" [("vendor", .str "acme"), ("amount", .num 41)]) == false
+#guard allowed [testSumPerVendorRule] spHist (mkCall "pay" [("vendor", .str "other"), ("amount", .num 90)]) == true
+#guard allowed [testSumPerVendorRule] spHist (mkCall "pay" [("amount", .num 10)]) == false
+#guard allowed [testSumPerVendorRule] spHist (mkCall "pay" [("vendor", .str "acme"), ("amount", .num (-5))]) == false
+#guard checkFastWithPending [testSumPerVendorRule] (replayFast [testSumPerVendorRule] spHist) [mkCall "pay" [("vendor", .str "acme"), ("amount", .num 30)]] (mkCall "pay" [("vendor", .str "acme"), ("amount", .num 11)]) == false
+#guard checkFastWithPending [testSumPerVendorRule] (replayFast [testSumPerVendorRule] spHist) [mkCall "pay" [("vendor", .str "acme"), ("amount", .num 30)]] (mkCall "pay" [("vendor", .str "other"), ("amount", .num 100)]) == true
 
 end AgentGuard.Protocol

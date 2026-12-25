@@ -260,6 +260,11 @@ pub fn run_init(
     Ok(())
 }
 
+fn is_agents_lean_hook_cmd(cmd: &str, subcmd: &str) -> bool {
+    cmd.contains(&format!("agent-guard-proxy {subcmd}"))
+        || cmd.contains(&format!("agents-lean {subcmd}"))
+}
+
 /// Safely merge our `PreToolUse` hook into an existing `.claude/settings.json` JSON object
 /// without deleting unrelated Claude Code settings or other user hooks.
 pub fn merge_claude_settings_json(
@@ -303,7 +308,7 @@ pub fn merge_claude_settings_json(
                 arr.iter().any(|item| {
                     item.get("command")
                         .and_then(|c| c.as_str())
-                        .map(|s| s.contains("agent-guard-proxy hook"))
+                        .map(|s| is_agents_lean_hook_cmd(s, "hook"))
                         .unwrap_or(false)
                 })
             })
@@ -344,7 +349,7 @@ pub fn merge_claude_settings_json(
                 arr.iter().any(|item| {
                     item.get("command")
                         .and_then(|c| c.as_str())
-                        .map(|s| s.contains("agent-guard-proxy post-hook"))
+                        .map(|s| is_agents_lean_hook_cmd(s, "post-hook"))
                         .unwrap_or(false)
                 })
             })
@@ -382,7 +387,7 @@ pub fn merge_claude_settings_json(
                 arr.iter().any(|item| {
                     item.get("command")
                         .and_then(|c| c.as_str())
-                        .map(|s| s.contains("agent-guard-proxy stop-hook"))
+                        .map(|s| is_agents_lean_hook_cmd(s, "stop-hook"))
                         .unwrap_or(false)
                 })
             })
@@ -422,7 +427,7 @@ pub fn merge_claude_settings_json(
                     harr.iter().any(|item| {
                         item.get("command")
                             .and_then(|c| c.as_str())
-                            .map(|s| s.contains("agent-guard-proxy session-anchor"))
+                            .map(|s| is_agents_lean_hook_cmd(s, "session-anchor"))
                             .unwrap_or(false)
                     })
                 })
@@ -477,47 +482,8 @@ pub fn write_claude_settings(workspace: &Path, kernel_bin: &Path, portable: bool
         "Successfully configured Claude Code PreToolUse + PostToolUse hooks in '{}'.",
         settings_path.display()
     );
-    println!("Run 'agent-guard-proxy doctor --workspace {}' to verify everything is green.", workspace.display());
+    println!("Run 'agents-lean doctor --workspace {}' to verify everything is green.", workspace.display());
     Ok(())
-}
-
-/// Safely merge Agents.lean MCP wrapper into `.cursor/mcp.json` without erasing existing MCP servers.
-pub fn merge_cursor_mcp_json(
-    existing: Option<Value>,
-    exe_str: &str,
-    workspace_str: &str,
-    kernel_str: &str,
-) -> Result<Value, String> {
-    let mut root = match existing {
-        Some(Value::Object(map)) => Value::Object(map),
-        Some(_) => return Err("existing .cursor/mcp.json is not a JSON object".to_string()),
-        None => json!({}),
-    };
-
-    let servers_val = root
-        .as_object_mut()
-        .unwrap()
-        .entry("mcpServers")
-        .or_insert_with(|| json!({}));
-    let servers_obj = servers_val
-        .as_object_mut()
-        .ok_or("'mcpServers' in .cursor/mcp.json is not a JSON object")?;
-
-    servers_obj.insert(
-        "lean-agent-guard-fs".to_string(),
-        json!({
-            "command": exe_str,
-            "args": [
-                "proxy",
-                "--workspace", workspace_str,
-                "--kernel", kernel_str,
-                "--",
-                "npx", "-y", "@modelcontextprotocol/server-filesystem", workspace_str
-            ]
-        }),
-    );
-
-    Ok(root)
 }
 
 /// Safely merge Cursor native hooks (`.cursor/hooks.json` v1) guarding built-in Shell, MCP, and ReadFile.
@@ -558,7 +524,7 @@ pub fn merge_cursor_hooks_json(
         let idx = arr.iter().position(|item| {
             item.get("command")
                 .and_then(|c| c.as_str())
-                .map(|s| s.contains("agent-guard-proxy cursor-hook"))
+                .map(|s| is_agents_lean_hook_cmd(s, "cursor-hook"))
                 .unwrap_or(false)
         });
         if let Some(i) = idx {
@@ -592,30 +558,13 @@ pub fn print_cursor_setup(workspace: &Path, kernel_bin: &Path, portable: bool) -
     };
 
     let hooks_cfg = merge_cursor_hooks_json(None, &cursor_hook_cmd)?;
-    let mcp_cfg = if portable {
-        json!({
-            "mcpServers": {
-                "lean-agent-guard-fs": {
-                    "command": "agent-guard-proxy",
-                    "args": ["proxy", "--workspace", ".", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
-                }
-            }
-        })
-    } else {
-        merge_cursor_mcp_json(None, &exe_str, &ws_str, &k_str)?
-    };
 
     println!("=== 1. Cursor Native Hooks (.cursor/hooks.json) ===");
     println!(
         "{}\n",
         serde_json::to_string_pretty(&hooks_cfg).map_err(|e| e.to_string())?
     );
-    println!("=== 2. Cursor MCP Fence Configuration (.cursor/mcp.json) ===");
-    println!(
-        "{}\n",
-        serde_json::to_string_pretty(&mcp_cfg).map_err(|e| e.to_string())?
-    );
-    println!("Tip: Run with '--write' to safely merge BOTH .cursor/hooks.json & .cursor/mcp.json automatically:");
+    println!("Tip: Run with '--write' to merge .cursor/hooks.json (use 'agents-lean wrap-mcp --write' to guard existing Cursor MCP servers):");
     println!("  {exe_str} setup-cursor --workspace {ws_str} --write");
     Ok(())
 }
@@ -630,7 +579,6 @@ pub fn write_cursor_settings(workspace: &Path, kernel_bin: &Path, portable: bool
     std::fs::create_dir_all(&cursor_dir)
         .map_err(|e| format!("failed creating '{}': {e}", cursor_dir.display()))?;
 
-    // 1. Write/merge .cursor/hooks.json (native Shell + MCP + ReadFile hooks)
     let hooks_path = cursor_dir.join("hooks.json");
     let existing_hooks = if hooks_path.exists() {
         let raw = std::fs::read_to_string(&hooks_path)
@@ -643,7 +591,7 @@ pub fn write_cursor_settings(workspace: &Path, kernel_bin: &Path, portable: bool
         None
     };
     let cursor_hook_cmd = if portable {
-        "agent-guard-proxy cursor-hook".to_string()
+        "agents-lean cursor-hook".to_string()
     } else {
         format!("{exe_str} cursor-hook --workspace {ws_str} --kernel {k_str}")
     };
@@ -652,52 +600,12 @@ pub fn write_cursor_settings(workspace: &Path, kernel_bin: &Path, portable: bool
     std::fs::write(&hooks_path, format!("{pretty_hooks}\n"))
         .map_err(|e| format!("failed writing '{}': {e}", hooks_path.display()))?;
 
-    // 2. Write/merge .cursor/mcp.json
-    let mcp_path = cursor_dir.join("mcp.json");
-    let existing_mcp = if mcp_path.exists() {
-        let raw = std::fs::read_to_string(&mcp_path)
-            .map_err(|e| format!("failed reading '{}': {e}", mcp_path.display()))?;
-        Some(
-            serde_json::from_str(&raw)
-                .map_err(|e| format!("invalid JSON in '{}': {e}", mcp_path.display()))?,
-        )
-    } else {
-        None
-    };
-    let merged_mcp = if portable {
-        let mut root = match existing_mcp {
-            Some(Value::Object(m)) => Value::Object(m),
-            Some(_) => return Err("existing .cursor/mcp.json is not a JSON object".to_string()),
-            None => json!({}),
-        };
-        let servers = root
-            .as_object_mut()
-            .unwrap()
-            .entry("mcpServers")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .ok_or("'mcpServers' in .cursor/mcp.json is not a JSON object")?;
-        servers.insert(
-            "lean-agent-guard-fs".to_string(),
-            json!({
-                "command": "agent-guard-proxy",
-                "args": ["proxy", "--workspace", ".", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
-            }),
-        );
-        root
-    } else {
-        merge_cursor_mcp_json(existing_mcp, &exe_str, &ws_str, &k_str)?
-    };
-    let pretty_mcp = serde_json::to_string_pretty(&merged_mcp).map_err(|e| e.to_string())?;
-    std::fs::write(&mcp_path, format!("{pretty_mcp}\n"))
-        .map_err(|e| format!("failed writing '{}': {e}", mcp_path.display()))?;
-
     println!(
-        "Successfully configured Cursor native hooks in '{}' and MCP fence in '{}'.",
-        hooks_path.display(),
-        mcp_path.display()
+        "Successfully configured Cursor native hooks in '{}'.",
+        hooks_path.display()
     );
-    println!("Reload Cursor and run 'agent-guard-proxy doctor --workspace {ws_str}' to verify.");
+    println!("Tip: Run 'agents-lean wrap-mcp --write' to guard any existing MCP servers in .cursor/mcp.json.");
+    println!("Reload Cursor and run 'agents-lean doctor --workspace {ws_str}' to verify.");
     Ok(())
 }
 
@@ -742,7 +650,7 @@ pub fn merge_gemini_settings_json(
                     harr.iter().any(|x| {
                         x.get("command")
                             .and_then(|c| c.as_str())
-                            .map(|s| s.contains("agent-guard-proxy gemini-hook"))
+                            .map(|s| is_agents_lean_hook_cmd(s, "gemini-hook"))
                             .unwrap_or(false)
                     })
                 })
@@ -869,7 +777,7 @@ pub fn merge_codex_hooks_json(
                     harr.iter().any(|x| {
                         x.get("command")
                             .and_then(|c| c.as_str())
-                            .map(|s| s.contains("agent-guard-proxy codex-hook"))
+                            .map(|s| is_agents_lean_hook_cmd(s, "codex-hook"))
                             .unwrap_or(false)
                     })
                 })
@@ -904,7 +812,7 @@ pub fn merge_codex_hooks_json(
                     harr.iter().any(|x| {
                         x.get("command")
                             .and_then(|c| c.as_str())
-                            .map(|s| s.contains("agent-guard-proxy codex-hook"))
+                            .map(|s| is_agents_lean_hook_cmd(s, "codex-hook"))
                             .unwrap_or(false)
                     })
                 })
@@ -1427,10 +1335,10 @@ pub fn print_syntax_cheatsheet() {
    wait_approval_secs: 60                    # Live hot-approval wait window for human checkpoints
    alias: custom_edit -> Edit                # Optional tool-name alias (globs like `slack_*` work natively!)
 
-   # (1) Prerequisite (`requireSince`): B must succeed before A (with optional binding, invalidation, TTL, consume_once)
+   # (1) Prerequisite (`requireSince`): B must succeed before A (supports `matches` globs, binding, invalidation, TTL, consume_once)
    - id: read-before-edit
      before: Edit, Write
-     when: not (arg.file_exists == false)
+     when: not (arg.file_exists == false) and not (arg.path matches "dist/*")
      require: Read
      where: earlier.arg.path == this.arg.path
      invalidated_by: $host:file_changed
@@ -1452,11 +1360,11 @@ pub fn print_syntax_cheatsheet() {
    - id: release-pipeline
      workflow: run_tests -> build_artifact -> deploy_prod
 
-   # (5) Quota / Budget / Anti-Loop (`limit`): total | distinct_by <k> | consecutive_same <k> | sum_of <k>
-   - id: session-spend-cap
+   # (5) Quota / Budget / Anti-Loop (`limit`): total | total per <scope> | distinct_by <k> | consecutive_same <k> | sum_of <k> [per <scope>]
+   - id: vendor-spend-cap
      limit: charge, purchase
      max: 5000
-     mode: sum_of amount
+     mode: sum_of amount per vendor
 
    # (6) Direct Prohibition (`deny`): unconditional or conditional block (supports tool globs!)
    - id: no-slack-writes
@@ -1467,7 +1375,7 @@ pub fn print_syntax_cheatsheet() {
    agents-lean proxy-http --listen 127.0.0.1:8787 --upstream <URL>
    agents-lean exec [--os-sandbox] -- <SHELL_CMD>         # Guard any shell command
    agents-lean watch                                      # Live cockpit + 1-key hot approval
-   agents-lean status [--session <ID>]                    # View Lean 4 FastState & active obligations
+   agents-lean status [--session <ID>] [--json]            # Lean 4 FastState summary (--json for scripts)
    agents-lean sessions                                   # List all sessions in this workspace
    agents-lean signal <approve|test_pass|declassify|...>  # Record trusted host signal (`$host:<name>`)
    agents-lean reset [--session <ID>]                     # Cleanly reset protocol session trace & snapshot
@@ -1587,24 +1495,30 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_cursor_mcp_preserves_existing_servers() {
-        let existing = json!({
-            "mcpServers": {
-                "existing-server": { "command": "node", "args": ["server.js"] }
-            }
-        });
-        let merged = merge_cursor_mcp_json(
-            Some(existing),
-            "/bin/agent-guard-proxy",
-            "/repo",
-            "/bin/agent-guard-kernel",
-        )
-        .unwrap();
-        assert!(merged["mcpServers"]["existing-server"].is_object());
-        assert_eq!(
-            merged["mcpServers"]["lean-agent-guard-fs"]["command"],
-            "/bin/agent-guard-proxy"
-        );
+    fn test_hook_merges_deduplicate_agents_lean_symlink_command() {
+        let cl1 = merge_claude_settings_json(None, "/Users/ray/.local/bin/agents-lean hook --workspace /r1").unwrap();
+        let cl2 = merge_claude_settings_json(Some(cl1), "/Users/ray/.local/bin/agents-lean hook --workspace /r2").unwrap();
+        assert_eq!(cl2["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(cl2["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(cl2["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert_eq!(cl2["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+        assert_eq!(cl2["hooks"]["PreCompact"].as_array().unwrap().len(), 1);
+        assert!(cl2["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap().contains("/r2"));
+
+        let cx1 = merge_codex_hooks_json(None, "/Users/ray/.local/bin/agents-lean codex-hook --workspace /r1").unwrap();
+        let cx2 = merge_codex_hooks_json(Some(cx1), "/Users/ray/.local/bin/agents-lean codex-hook --workspace /r2").unwrap();
+        assert_eq!(cx2["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(cx2["hooks"]["Stop"].as_array().unwrap().len(), 1);
+
+        let cu1 = merge_cursor_hooks_json(None, "/Users/ray/.local/bin/agents-lean cursor-hook --workspace /r1").unwrap();
+        let cu2 = merge_cursor_hooks_json(Some(cu1), "/Users/ray/.local/bin/agents-lean cursor-hook --workspace /r2").unwrap();
+        assert_eq!(cu2["hooks"]["beforeShellExecution"].as_array().unwrap().len(), 1);
+        assert_eq!(cu2["hooks"]["stop"].as_array().unwrap().len(), 1);
+
+        let gm1 = merge_gemini_settings_json(None, "/Users/ray/.local/bin/agents-lean gemini-hook --workspace /r1").unwrap();
+        let gm2 = merge_gemini_settings_json(Some(gm1), "/Users/ray/.local/bin/agents-lean gemini-hook --workspace /r2").unwrap();
+        assert_eq!(gm2["hooks"]["BeforeTool"].as_array().unwrap().len(), 1);
+        assert_eq!(gm2["hooks"]["AfterAgent"].as_array().unwrap().len(), 1);
     }
 
     #[test]

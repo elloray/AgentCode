@@ -669,8 +669,47 @@ fn parse_safe_sed_read(args: &[String], workspace_root: &Path) -> CanonicalActio
     }
 }
 
+fn looks_like_secret_path(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    let base = low.rsplit('/').next().unwrap_or(&low);
+    base == ".env"
+        || base.starts_with(".env.")
+        || base.contains(".env.")
+        || matches!(base, "id_rsa" | "id_ed25519" | "credentials.json" | ".npmrc" | ".netrc")
+        || base.ends_with(".pem")
+        || base.ends_with(".key")
+}
+
+fn looks_like_secret_glob(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return true;
+    }
+    // Pure exclusion globs (e.g. `!target`) only narrow the search space
+    if t.starts_with('!') {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    let base = low.rsplit('/').next().unwrap_or(&low);
+    if matches!(base, "*" | "**" | ".*" | "*.*") || base.starts_with(".*") {
+        return true;
+    }
+    low.contains(".env")
+        || low.contains("secret")
+        || low.contains("credential")
+        || low.contains("id_rsa")
+        || low.contains("id_ed25519")
+        || low.contains(".pem")
+        || low.contains(".key")
+        || low.contains(".npmrc")
+        || low.contains(".netrc")
+}
+
 /// Allow safe read-only `rg` / `grep` inside workspace while blocking secret-ignore bypass flags
-/// (`--no-ignore`, `-u`, `--hidden`, `--pre`, `-f`, etc.) and enforcing single-path canonicalization.
+/// (`--no-ignore`, `-u`, `--hidden`, `--pre`, `-f`, secret `-g`/`--glob`, and unknown flags).
 fn parse_safe_search(program: &str, args: &[String], workspace_root: &Path) -> CanonicalAction {
     let mut positional: Vec<&str> = Vec::new();
     let mut i = 0;
@@ -695,50 +734,38 @@ fn parse_safe_search(program: &str, args: &[String], workspace_root: &Path) -> C
                     tool_name: "bash:grep:recursive_blocked_use_rg".to_string(),
                 };
             }
-            let combined_short_forbidden = !a.starts_with("--")
-                && a.len() >= 2
-                && a[1..]
-                    .chars()
-                    .any(|c| matches!(c, 'u' | '.' | 'f' | 'z' | 'L' | 'R'));
-            let forbidden = combined_short_forbidden
-                || matches!(
-                    a,
-                    "-u" | "-uu"
-                        | "-uuu"
-                        | "--no-ignore"
-                        | "--no-ignore-vcs"
-                        | "--no-ignore-dot"
-                        | "--no-ignore-global"
-                        | "--no-ignore-parent"
-                        | "--no-ignore-files"
-                        | "--unrestricted"
-                        | "--hidden"
-                        | "-."
-                        | "--pre"
-                        | "--pre-glob"
-                        | "-f"
-                        | "--file"
-                        | "-z"
-                        | "--search-zip"
-                        | "-L"
-                        | "--follow"
-                        | "-R"
-                        | "--dereference-recursive"
-                )
-                || a.starts_with("--pre=")
-                || a.starts_with("--file=")
-                || a.starts_with("-f");
-            if forbidden {
-                return CanonicalAction::Unknown {
-                    tool_name: format!("bash:{program}:flag_blocked:{a}"),
+            // Inspect `-g`/`--glob`/`--iglob` (incl. `=` and inline forms) so globs cannot bypass `.gitignore` for secrets!
+            if matches!(a, "-g" | "--glob" | "--iglob") {
+                let Some(val) = args.get(i + 1) else {
+                    return CanonicalAction::Unknown {
+                        tool_name: format!("bash:{program}:missing_glob_arg"),
+                    };
                 };
+                if looks_like_secret_glob(val) {
+                    return CanonicalAction::Unknown {
+                        tool_name: format!("bash:{program}:secret_glob_blocked"),
+                    };
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = a
+                .strip_prefix("--glob=")
+                .or_else(|| a.strip_prefix("--iglob="))
+                .or_else(|| if a.starts_with("-g") && a.len() > 2 { Some(&a[2..]) } else { None })
+            {
+                if looks_like_secret_glob(val) {
+                    return CanonicalAction::Unknown {
+                        tool_name: format!("bash:{program}:secret_glob_blocked"),
+                    };
+                }
+                i += 1;
+                continue;
             }
             // Known safe flags taking 1 value argument
             let takes_val = matches!(
                 a,
-                "-g" | "--glob"
-                    | "-t"
-                    | "--type"
+                "-t" | "--type"
                     | "-T"
                     | "--type-not"
                     | "-A"
@@ -754,12 +781,54 @@ fn parse_safe_search(program: &str, args: &[String], workspace_root: &Path) -> C
                     | "--max-depth"
             );
             if takes_val {
+                if i + 1 >= args.len() {
+                    return CanonicalAction::Unknown {
+                        tool_name: format!("bash:{program}:missing_flag_arg:{a}"),
+                    };
+                }
                 i += 2;
                 continue;
             }
-            // Safe boolean flags (`-n`, `-i`, `-l`, `-c`, `-w`, `-F`, `-S`, `--files`, `-r`, `-H`, etc.)
-            i += 1;
-            continue;
+            // Safe explicit boolean flag allowlist (unknown flags fail closed!)
+            let is_safe_long_bool = matches!(
+                a,
+                "--files"
+                    | "--line-number"
+                    | "--ignore-case"
+                    | "--smart-case"
+                    | "--fixed-strings"
+                    | "--word-regexp"
+                    | "--count"
+                    | "--files-with-matches"
+                    | "--invert-match"
+                    | "--only-matching"
+                    | "--no-heading"
+                    | "--no-filename"
+                    | "--with-filename"
+                    | "--vimgrep"
+                    | "--json"
+                    | "--stats"
+                    | "--trim"
+                    | "--multiline"
+                    | "--color=never"
+                    | "--color=auto"
+                    | "--color=always"
+            ) || a.starts_with("--sort=");
+            let is_safe_short_bool = !a.starts_with("--")
+                && a.len() >= 2
+                && a[1..].chars().all(|c| {
+                    matches!(
+                        c,
+                        'n' | 'i' | 'l' | 'c' | 'w' | 'F' | 'S' | 'H' | 'h' | 'o' | 'q' | 'v' | 's' | 'I' | 'U'
+                    )
+                });
+            if is_safe_long_bool || is_safe_short_bool {
+                i += 1;
+                continue;
+            }
+            return CanonicalAction::Unknown {
+                tool_name: format!("bash:{program}:flag_blocked:{a}"),
+            };
         }
         positional.push(a);
         i += 1;
@@ -1080,6 +1149,22 @@ fn parse_safe_git(args: &[String], workspace_root: &Path) -> CanonicalAction {
                 return CanonicalAction::Unknown {
                     tool_name: format!("bash:git_{subcmd}_unsafe_arg_blocked"),
                 };
+            }
+            // If `git show HEAD:.env`, `git blame id_rsa`, or `git diff .env` targets a secret file,
+            // classify as `FsRead { path }` so Lean 4 `net/secret-taint` taints the session!
+            for a in rest {
+                if a.starts_with('-') {
+                    continue;
+                }
+                let candidate = a.rsplit_once(':').map(|(_, p)| p).unwrap_or(a.as_str());
+                if looks_like_secret_path(candidate) {
+                    if let Ok(path) = canonicalize_path(Path::new(candidate), workspace_root) {
+                        return CanonicalAction::FsRead { path };
+                    }
+                    return CanonicalAction::Unknown {
+                        tool_name: format!("bash:git_{subcmd}_secret_path_blocked"),
+                    };
+                }
             }
             CanonicalAction::GitRead {
                 repo,
@@ -1716,5 +1801,57 @@ mod tests {
             tested += 1;
         }
         assert!(tested >= 95);
+    }
+
+    #[test]
+    fn test_safe_exec_blocks_rg_secret_globs_and_taints_git_secret_reads() {
+        let ws = Path::new("/tmp/ag-safe-sec");
+        for blocked in [
+            "rg -g '.env' KEY",
+            "rg --glob=.env KEY",
+            "rg -g.env KEY",
+            "rg --iglob '*secret*' x",
+            "rg --glob '.*' KEY",
+            "rg --glob '*' KEY",
+            "rg --no-ignore-exclude KEY",
+            "rg --totally-unknown-flag KEY",
+            "rg --glob",
+        ] {
+            let act = canonicalize_shell_command(blocked, ws);
+            assert!(
+                matches!(act, CanonicalAction::Unknown { .. }),
+                "expected '{blocked}' to be blocked, got {act:?}"
+            );
+        }
+
+        // Normal safe code search with extension glob + exclusion glob remains allowed
+        let ok_rg = canonicalize_shell_command("rg -n --glob '*.rs' -g '!target' fn src", ws);
+        assert!(matches!(ok_rg, CanonicalAction::FsRead { .. }), "got {ok_rg:?}");
+
+        // `git show HEAD:.env` and `git blame id_rsa` classify as FsRead targeting the secret file
+        let git_env = canonicalize_shell_command("git show HEAD:.env", ws);
+        match git_env {
+            CanonicalAction::FsRead { path } => {
+                assert_eq!(path.last().map(|s| s.as_str()), Some(".env"));
+            }
+            other => panic!("expected FsRead(.env) for git show HEAD:.env, got {other:?}"),
+        }
+        let git_rsa = canonicalize_shell_command("git blame id_rsa", ws);
+        match git_rsa {
+            CanonicalAction::FsRead { path } => {
+                assert_eq!(path.last().map(|s| s.as_str()), Some("id_rsa"));
+            }
+            other => panic!("expected FsRead(id_rsa) for git blame id_rsa, got {other:?}"),
+        }
+
+        // Normal git diff / show remain GitRead
+        assert!(matches!(
+            canonicalize_shell_command("git diff src/main.rs", ws),
+            CanonicalAction::GitRead { .. }
+        ));
+        assert!(matches!(
+            canonicalize_shell_command("git show HEAD --stat", ws),
+            CanonicalAction::GitRead { .. }
+        ));
     }
 }

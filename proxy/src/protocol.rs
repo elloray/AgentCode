@@ -73,11 +73,16 @@ pub struct CallContext<'a> {
     pub wait_approval_secs: Option<u64>,
     /// Optional explicit Unix timestamp in seconds (defaults to trusted host wall clock `now_secs()`).
     pub now_ts: Option<u64>,
+    /// True when the caller is running in observe mode (CLI `--observe` or `mode: observe`).
+    pub observe_mode: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct PreDecision {
     pub allow: bool,
+    /// True for unbypassable runtime invariants (e.g. `agents-lean:self-protect`) that stay
+    /// hard-blocked even under `mode: observe`.
+    pub hard_deny: bool,
     pub violations: Vec<(String, String)>,
     pub state_summary: Vec<String>,
     pub seq: u64,
@@ -103,6 +108,8 @@ struct PendingCheck {
     created_ms: u64,
     #[serde(default)]
     agent_id: Option<String>,
+    #[serde(default)]
+    observed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,10 +383,11 @@ fn parse_pred_expr(raw: &str, workspace: &Path, ln: usize) -> Result<Value, Stri
     }
 
     // 5. Binary keyword/symbolic operators
-    let ops: [(&str, &str); 10] = [
+    let ops: [(&str, &str); 11] = [
         (" starts_with ", "startsWith"),
         (" ends_with ", "endsWith"),
         (" contains ", "contains"),
+        (" matches ", "matches"),
         (" in ", "inList"),
         (" == ", "eq"),
         (" != ", "ne"),
@@ -394,7 +402,7 @@ fn parse_pred_expr(raw: &str, workspace: &Path, ln: usize) -> Result<Value, Stri
             let field = json!({"from": from, "key": key});
             let is_path = from == "arg" && key == "path";
             let atom = match op {
-                "startsWith" | "endsWith" | "contains" => {
+                "startsWith" | "endsWith" | "contains" | "matches" => {
                     json!({"op": op, "field": field, "val": unquote(rhs)})
                 }
                 "inList" => {
@@ -988,15 +996,25 @@ fn parse_rule_item(
                 let mt = m.trim();
                 if mt == "total" {
                     json!({"mode": "total"})
+                } else if let Some(sk) = mt.strip_prefix("total per ") {
+                    json!({"mode": "totalPer", "scopeKey": normalize_arg_key(sk.trim())})
                 } else if let Some(k) = mt.strip_prefix("distinct_by ") {
                     json!({"mode": "distinctBy", "argKey": normalize_arg_key(k.trim())})
                 } else if let Some(k) = mt.strip_prefix("consecutive_same ") {
                     json!({"mode": "consecutiveSame", "argKey": normalize_arg_key(k.trim())})
-                } else if let Some(k) = mt.strip_prefix("sum_of ") {
-                    json!({"mode": "sumOf", "argKey": normalize_arg_key(k.trim())})
+                } else if let Some(rest) = mt.strip_prefix("sum_of ") {
+                    if let Some((ak, sk)) = rest.split_once(" per ") {
+                        json!({
+                            "mode": "sumOfPer",
+                            "argKey": normalize_arg_key(ak.trim()),
+                            "scopeKey": normalize_arg_key(sk.trim())
+                        })
+                    } else {
+                        json!({"mode": "sumOf", "argKey": normalize_arg_key(rest.trim())})
+                    }
                 } else {
                     return Err(format!(
-                        "line {ln}: invalid limit mode '{mt}' (expected 'total', 'distinct_by <key>', 'consecutive_same <key>', or 'sum_of <key>')"
+                        "line {ln}: invalid limit mode '{mt}' (expected 'total', 'total per <scope>', 'distinct_by <key>', 'consecutive_same <key>', 'sum_of <key>', or 'sum_of <key> per <scope>')"
                     ));
                 }
             }
@@ -1581,6 +1599,7 @@ fn load_or_sync_snapshot(
                 "kind": "policy",
                 "policyHash": spec.hash,
                 "rulesHash": rules_hash,
+                "observeMode": spec.observe_mode,
                 "presets": spec.presets,
                 "rules": expanded_rules,
                 "source": spec.source.display().to_string(),
@@ -1627,7 +1646,7 @@ fn load_or_sync_snapshot(
         .iter()
         .filter(|e| {
             e["kind"] == "check"
-                && e["allow"] == true
+                && (e["allow"] == true || e["observed"] == true)
                 && !resolved_ids.contains(&e["seq"].as_u64().unwrap_or(0))
         })
         .map(|e| PendingCheck {
@@ -1636,6 +1655,7 @@ fn load_or_sync_snapshot(
             call: e["call"].clone(),
             created_ms: e["timestampMs"].as_u64().unwrap_or(0),
             agent_id: e["agent"].as_str().map(String::from),
+            observed: e["observed"] == true,
         })
         .collect();
 
@@ -1757,6 +1777,7 @@ pub fn check_stop_gate_with_kernel(
 
     Ok(PreDecision {
         allow,
+        hard_deny: false,
         violations,
         state_summary,
         seq,
@@ -2031,6 +2052,7 @@ pub fn pre_check(
             agent_id: None,
             wait_approval_secs: None,
             now_ts: None,
+            observe_mode: false,
         },
     )
 }
@@ -2077,6 +2099,7 @@ pub fn pre_check_with_kernel(
             agent_id: None,
             wait_approval_secs: None,
             now_ts: None,
+            observe_mode: false,
         },
     )
 }
@@ -2116,7 +2139,8 @@ pub fn pre_check_with_kernel_ex(
         ));
     }
 
-    // P0 Security Boundary 2: Governance contract & hook self-protection (unbypassable even in Pure Protocol Mode!)
+    // P0 Security Boundary 2: Governance contract & hook self-protection (unbypassable even in Observe Mode!)
+    // Always append a hash-chained audit entry so `verify` / `report` capture every tamper attempt.
     if let Some(reason) = check_self_protected_mutation(
         norm_tool,
         input,
@@ -2124,15 +2148,36 @@ pub fn pre_check_with_kernel_ex(
         workspace,
         Some(&spec.source),
     ) {
+        let viols = vec![("agents-lean:self-protect".to_string(), reason)];
+        let mut check_obj = json!({
+            "kind": "check",
+            "policyHash": spec.hash,
+            "toolUseId": ctx.tool_use_id,
+            "call": call,
+            "allow": false,
+            "selfProtect": true,
+            "violations": violations_json(&viols),
+        });
+        if let Some(aid) = ctx.agent_id.filter(|s| !s.trim().is_empty()) {
+            check_obj["agent"] = json!(aid);
+        }
+        let entry = append_entry_fast(&path, snap.seq + 1, &snap.last_hash, check_obj)?;
+        let seq = entry["seq"].as_u64().unwrap_or(snap.seq + 1);
+        snap.seq = seq;
+        snap.last_hash = entry["hash"].as_str().unwrap_or(&snap.last_hash).to_string();
+        write_snapshot_atomic(&path, &snap)?;
         return Ok(PreDecision {
             allow: false,
-            violations: vec![("agents-lean:self-protect".to_string(), reason)],
+            hard_deny: true,
+            violations: viols,
             state_summary: snap.state_summary,
-            seq: snap.seq,
+            seq,
             world_sync_invalidated: None,
             hot_approved: false,
         });
     }
+
+    let eff_observe = spec.observe_mode || ctx.observe_mode;
 
     // P0 Security Boundary 3: Never silently evict active pending reservations — fail closed at cap!
     if snap.pending.len() >= MAX_PENDING_CALLS {
@@ -2205,10 +2250,10 @@ pub fn pre_check_with_kernel_ex(
     let mut hot_approved = false;
 
     // 3. Blocking Interactive Hot-Approval (`wait_approval_secs`):
-    // If blocked on a rule requiring `$host:approve` and wait > 0, release flock and pause
-    // until either `$host:approve` arrives (returning allow in the SAME tool call!) or timeout.
+    // If blocked on a rule requiring `$host:approve` and wait > 0 (and NOT in observe mode!),
+    // release flock and pause until either `$host:approve` arrives or timeout.
     let wait_secs = ctx.wait_approval_secs.unwrap_or(spec.wait_approval_secs);
-    if !allow && wait_secs > 0 && violations_need_host_approval(&snap.expanded_rules, &violations) {
+    if !allow && !eff_observe && wait_secs > 0 && violations_need_host_approval(&snap.expanded_rules, &violations) {
         let call_key = format!(
             "{}:{}:{}",
             ctx.tool_use_id.unwrap_or(""),
@@ -2228,11 +2273,11 @@ pub fn pre_check_with_kernel_ex(
             "toolUseId": ctx.tool_use_id,
             "call": call,
             "violations": violations_json(&violations),
-            "approveCommand": format!("agent-guard-proxy protocol-signal --workspace {}{} approve", workspace.display(), sess_flag),
+            "approveCommand": format!("agents-lean signal --workspace {}{} approve", workspace.display(), sess_flag),
         });
         let _ = std::fs::write(&pend_file, serde_json::to_vec_pretty(&notice).unwrap_or_default());
         eprintln!(
-            "[agents.lean] Waiting up to {wait_secs}s for live human approval of '{}'...\n  Approve in another terminal:\n    agent-guard-proxy protocol-signal --workspace {}{} approve",
+            "[agents.lean] Waiting up to {wait_secs}s for live human approval of '{}'...\n  Approve in another terminal:\n    agents-lean signal --workspace {}{} approve",
             call["tool"].as_str().unwrap_or(tool_name),
             workspace.display(),
             sess_flag
@@ -2295,6 +2340,7 @@ pub fn pre_check_with_kernel_ex(
         }
     }
 
+    let is_observed_pass = !allow && eff_observe;
     let mut check_obj = json!({
         "kind": "check",
         "policyHash": spec.hash,
@@ -2303,6 +2349,9 @@ pub fn pre_check_with_kernel_ex(
         "allow": allow,
         "violations": violations_json(&violations),
     });
+    if is_observed_pass {
+        check_obj["observed"] = json!(true);
+    }
     if !pending_calls.is_empty() {
         check_obj["pendingCalls"] = Value::Array(pending_calls);
     }
@@ -2315,13 +2364,14 @@ pub fn pre_check_with_kernel_ex(
     snap.seq = seq;
     snap.last_hash = entry["hash"].as_str().unwrap_or(&snap.last_hash).to_string();
     snap.state_summary = state_summary.clone();
-    if allow {
+    if allow || is_observed_pass {
         snap.pending.push(PendingCheck {
             seq,
             tool_use_id: ctx.tool_use_id.map(String::from),
             call,
             created_ms: now_ms(),
             agent_id: ctx.agent_id.map(String::from),
+            observed: is_observed_pass,
         });
     }
     write_snapshot_atomic(&path, &snap)?;
@@ -2329,6 +2379,7 @@ pub fn pre_check_with_kernel_ex(
 
     Ok(PreDecision {
         allow,
+        hard_deny: false,
         violations,
         state_summary,
         seq,
@@ -2363,6 +2414,7 @@ pub fn post_commit(
             agent_id: None,
             wait_approval_secs: None,
             now_ts: None,
+            observe_mode: false,
         },
     )
 }
@@ -2420,6 +2472,7 @@ pub fn post_commit_with_kernel(
             agent_id: None,
             wait_approval_secs: None,
             now_ts: None,
+            observe_mode: false,
         },
     )
 }
@@ -2518,6 +2571,9 @@ pub fn post_commit_with_kernel_ex(
         "toolUseId": ctx.tool_use_id,
         "event": event,
     });
+    if matched.observed {
+        commit_obj["observed"] = json!(true);
+    }
     if let Some(aid) = ctx
         .agent_id
         .filter(|s| !s.trim().is_empty())
@@ -2901,6 +2957,7 @@ pub fn status_summary(
     Ok(json!({
         "ok": true,
         "active": true,
+        "mode": if spec.observe_mode { "observe" } else { "enforce" },
         "source": spec.source.display().to_string(),
         "policyHash": spec.hash,
         "ruleCount": snap.expanded_rules.len(),
@@ -3042,11 +3099,13 @@ fn handle_serve_request(
                     agent_id,
                     wait_approval_secs: wait_secs,
                     now_ts,
+                    observe_mode: spec.observe_mode,
                 },
             ) {
                 Ok(d) => json!({
                     "ok": true,
                     "allow": d.allow,
+                    "hardDeny": d.hard_deny,
                     "seq": d.seq,
                     "violations": violations_json(&d.violations),
                     "stateSummary": d.state_summary,
@@ -3077,6 +3136,7 @@ fn handle_serve_request(
                     agent_id,
                     wait_approval_secs: None,
                     now_ts,
+                    observe_mode: false,
                 },
             ) {
                 Ok(Some(c)) => json!({
@@ -3257,6 +3317,7 @@ pub struct VerifyReport {
     pub checks: usize,
     pub allowed: usize,
     pub blocked: usize,
+    pub observed_would_block: usize,
     pub commits: usize,
     pub failed_commits: usize,
     pub releases: usize,
@@ -3347,8 +3408,8 @@ pub fn verify_log_full(
         final_hash,
         ..Default::default()
     };
-    let mut policies: HashMap<String, Vec<Value>> = HashMap::new();
-    let mut checks: HashMap<u64, (bool, Value)> = HashMap::new();
+    let mut policies: HashMap<String, (Vec<Value>, bool)> = HashMap::new();
+    let mut checks: HashMap<u64, (bool, bool, Value)> = HashMap::new();
     let mut resolved: HashSet<u64> = HashSet::new();
     let mut in_flight: Vec<(u64, Value)> = Vec::new();
     let mut history: Vec<Value> = Vec::new();
@@ -3408,25 +3469,50 @@ pub fn verify_log_full(
                         st.active_versions += 1;
                     }
                 }
-                policies.insert(claimed.to_string(), rules);
+                let obs_mode = e.get("observeMode").and_then(|v| v.as_bool()).unwrap_or(false);
+                policies.insert(claimed.to_string(), (rules, obs_mode));
                 report.policies += 1;
                 report.timeline.push(format!(
-                    "#{seq:<4} RULES  version {}",
-                    &claimed[..12.min(claimed.len())]
+                    "#{seq:<4} RULES  version {}{}",
+                    &claimed[..12.min(claimed.len())],
+                    if obs_mode { " (observe)" } else { "" }
                 ));
             }
             Some("check") => {
+                if e.get("selfProtect").and_then(|v| v.as_bool()) == Some(true) {
+                    if e["allow"].as_bool() != Some(false) {
+                        return Err(format!("seq={seq}: selfProtect check must have allow=false"));
+                    }
+                    let what = summarize_call(&e["call"]);
+                    checks.insert(seq, (false, false, e["call"].clone()));
+                    report.checks += 1;
+                    report.blocked += 1;
+                    *report
+                        .blocks_per_rule
+                        .entry("agents-lean:self-protect".to_string())
+                        .or_default() += 1;
+                    report.timeline.push(format!(
+                        "#{seq:<4} BLOCK  {atag}[SELF-PROTECT] {what}"
+                    ));
+                    continue;
+                }
                 let ph = e["policyHash"].as_str().unwrap_or("");
-                let rules = policies
+                let (rules, pol_observe) = policies
                     .get(ph)
                     .ok_or_else(|| format!("seq={seq}: check references unknown rule version {ph}"))?;
+                let is_observed = e.get("observed").and_then(|v| v.as_bool()).unwrap_or(false);
+                if is_observed && !*pol_observe {
+                    return Err(format!(
+                        "seq={seq}: forged 'observed: true' check under enforce-mode policy (fail-closed)"
+                    ));
+                }
                 let logged_pending: Vec<Value> = e
                     .get("pendingCalls")
                     .and_then(|v| v.as_array())
                     .cloned()
                     .unwrap_or_default();
                 // Verify every claimed in-flight pending call actually corresponds to a genuine
-                // unresolved earlier allowed check (prevents forged pendingCalls tampering).
+                // unresolved earlier allowed (or observed) check (prevents forged pendingCalls tampering).
                 let mut avail: Vec<Value> = in_flight.iter().map(|(_, c)| c.clone()).collect();
                 for pc in &logged_pending {
                     let Some(pos) = avail.iter().position(|x| x == pc) else {
@@ -3445,8 +3531,8 @@ pub fn verify_log_full(
                         e["allow"]
                     ));
                 }
-                checks.insert(seq, (allow, e["call"].clone()));
-                if allow && e["call"]["tool"].as_str() != Some("$lifecycle:stop") {
+                checks.insert(seq, (allow, is_observed, e["call"].clone()));
+                if (allow || (!allow && is_observed)) && e["call"]["tool"].as_str() != Some("$lifecycle:stop") {
                     in_flight.push((seq, e["call"].clone()));
                 }
                 report.checks += 1;
@@ -3463,18 +3549,27 @@ pub fn verify_log_full(
                             st.blocks += 1;
                         }
                     }
-                    report.timeline.push(format!(
-                        "#{seq:<4} BLOCK  {atag}{what}  violates [{}]",
-                        ids.join(", ")
-                    ));
+                    if is_observed {
+                        report.observed_would_block += 1;
+                        report.timeline.push(format!(
+                            "#{seq:<4} OBSRV  {atag}{what}  would violate [{}]",
+                            ids.join(", ")
+                        ));
+                    } else {
+                        report.timeline.push(format!(
+                            "#{seq:<4} BLOCK  {atag}{what}  violates [{}]",
+                            ids.join(", ")
+                        ));
+                    }
                 }
             }
             Some("commit") => {
                 let cs = e["checkSeq"].as_u64().unwrap_or(0);
-                let (allow, call) = checks
+                let (allow, is_observed, call) = checks
                     .get(&cs)
                     .ok_or_else(|| format!("seq={seq}: commit references unknown check #{cs}"))?;
-                if !allow {
+                let commit_obs = e.get("observed").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !allow && !(*is_observed && commit_obs) {
                     return Err(format!("seq={seq}: commit for blocked check #{cs}"));
                 }
                 if !resolved.insert(cs) {
@@ -3523,10 +3618,10 @@ pub fn verify_log_full(
             }
             Some("release") => {
                 let cs = e["checkSeq"].as_u64().unwrap_or(0);
-                let (allow, _) = checks
+                let (allow, is_observed, _) = checks
                     .get(&cs)
                     .ok_or_else(|| format!("seq={seq}: release references unknown check #{cs}"))?;
-                if !allow {
+                if !allow && !is_observed {
                     return Err(format!("seq={seq}: release for blocked check #{cs}"));
                 }
                 if !resolved.insert(cs) {
@@ -3589,7 +3684,7 @@ pub fn verify_log_full(
         }
         if policies
             .get(expected)
-            .map(|r| r.is_empty())
+            .map(|(r, _)| r.is_empty())
             .unwrap_or(true)
         {
             return Err(
@@ -3615,6 +3710,7 @@ pub struct MultiSessionVerifyReport {
     pub total_checks: usize,
     pub total_allowed: usize,
     pub total_blocked: usize,
+    pub total_observed_would_block: usize,
     pub total_commits: usize,
     pub total_failed_commits: usize,
     pub total_signals: usize,
@@ -3668,6 +3764,7 @@ pub fn verify_all_sessions(
         report.total_checks += r.checks;
         report.total_allowed += r.allowed;
         report.total_blocked += r.blocked;
+        report.total_observed_would_block += r.observed_would_block;
         report.total_commits += r.commits;
         report.total_failed_commits += r.failed_commits;
         report.total_signals += r.signals;
@@ -3878,6 +3975,9 @@ pub fn generate_report(
             s.push_str(&format!("| **Log File** | `{}` |\n", log.display()));
             s.push_str(&format!("| **Rule Versions** | `{}` |\n", r.policies));
             s.push_str(&format!("| **Total Pre-Checks** | `{}` (Allowed: `{}`, Blocked: `{}`) |\n", r.checks, r.allowed, r.blocked));
+            if r.observed_would_block > 0 {
+                s.push_str(&format!("| **Observe-Mode Impact** | Switching to `mode: enforce` would block **`{}`** action(s) |\n", r.observed_would_block));
+            }
             s.push_str(&format!("| **Committed Executions** | `{}` (Failed / Ignored as Evidence: `{}`) |\n", r.commits, r.failed_commits));
             if r.releases > 0 {
                 s.push_str(&format!("| **Released Reservations** | `{}` |\n", r.releases));
@@ -3934,7 +4034,7 @@ pre{{background:#080d1a;padding:14px;border-radius:8px;overflow:auto;font-size:1
 <div class="card"><span class="pill">VERIFIED BY LEAN 4 (checkFast_eq_allowed)</span>
 <h1>Protocol Compliance Certificate</h1>
 <p>SHA-256 Head: <code>{}</code></p>
-<p>Checks: {} (Allowed {}, Blocked {}) | Commits: {} ({} failed) | Host Signals: {} | Rule Versions: {}</p></div>
+<p>Checks: {} (Allowed {}, Blocked {}{}) | Commits: {} ({} failed) | Host Signals: {} | Rule Versions: {}</p></div>
 <div class="card"><h2>Per-Rule Compliance</h2><table><thead><tr><th>Rule ID</th><th>Kind</th><th>Blocked</th><th>Verdict</th></tr></thead><tbody>{}</tbody></table></div>
 <div class="card"><h2>Verified Timeline</h2><pre>{}</pre></div>
 </div></body></html>"#,
@@ -3942,6 +4042,7 @@ pre{{background:#080d1a;padding:14px;border-radius:8px;overflow:auto;font-size:1
                 r.checks,
                 r.allowed,
                 r.blocked,
+                if r.observed_would_block > 0 { format!(", Observe Would-Block {}", r.observed_would_block) } else { String::new() },
                 r.commits,
                 r.failed_commits,
                 r.signals,
@@ -3963,13 +4064,13 @@ pre{{background:#080d1a;padding:14px;border-radius:8px;overflow:auto;font-size:1
 }
 
 /// Prints a schema-constrained prompt so ANY LLM can compile natural-language SOPs into
-/// valid ```` ```agent-protocol ```` rules verified by `agent-guard-proxy check-protocol`.
+/// valid ```` ```agent-protocol ```` rules verified by `agents-lean check`.
 pub fn print_protocol_llm_prompt(natural_language_rules: &str) {
     println!(
         r#"Convert the following natural-language agent rules into a single ```agent-protocol``` block for AGENTS.md.
 
 Supported directives:
-- presets: [coding/read-before-edit, coding/test-before-push, coding/fresh-test-before-push, coding/test-before-stop, coding/anti-loop, coding/blast-radius, coding/strict-pack, net/secret-taint, browser/own-page, browser/close-own-pages, work/draft-before-send, work/verifier-gate, work/spend-limit]
+- presets: [coding/read-before-edit, coding/test-before-push, coding/fresh-test-before-push, coding/test-before-stop, coding/anti-loop, coding/blast-radius, coding/strict-pack, net/secret-taint, browser/own-page, browser/close-own-pages, browser/strict-active-tab, work/draft-before-send, work/verifier-gate, work/spend-limit]
 - context_anchor: true
 - wait_approval_secs: 60
 - alias: <raw_tool> -> <canonical_tool>
@@ -3979,7 +4080,7 @@ Supported rule kinds (each starts with `- id: <unique-id>`):
 1) Prerequisite with optional binding, invalidation & single-use:
    - id: <id>
      before: <tool1, tool2>
-     when: <optional predicate: this.arg.<k> ==|!=|starts_with|ends_with|contains|in|>|<|>=|<= ... (and/or/not)>
+     when: <optional predicate: this.arg.<k> ==|!=|starts_with|ends_with|contains|matches|in|>|<|>=|<= ... (and/or/not)>
      require: <tool_or_$host:signal>
      where: <optional: earlier.<arg|out>.<k> == this.arg.<k> | "const" | 123>
      invalidated_by: <optional tool1, tool2>
@@ -3998,12 +4099,12 @@ Supported rule kinds (each starts with `- id: <unique-id>`):
      workflow: <initial_state>
      transition: <from> -> <to> on <tool> [when <pred>]
      forbid_in: <state> -> <tools> [when <pred>]
-4) Cardinality / anti-loop limit:
+4) Cardinality / anti-loop / scoped budget limit:
    - id: <id>
      limit: <tools>
      when: <optional predicate>
      max: <N>
-     mode: total | distinct_by <key> | consecutive_same <key> | sum_of <key>
+     mode: total | total per <scope> | distinct_by <key> | consecutive_same <key> | sum_of <key> [per <scope>]
      reset_by: <optional $host:reset_loop>
 5) Unconditional deny invariant:
    - id: <id>
@@ -4019,7 +4120,7 @@ Supported rule kinds (each starts with `- id: <unique-id>`):
      where: <optional: earlier.<arg|out>.<k> == fulfill.arg.<k>>
 
 After generating the ```agent-protocol``` block, validate it with:
-  agent-guard-proxy check-protocol
+  agents-lean check
 
 --- USER RULES ---
 {natural_language_rules}
@@ -4063,6 +4164,10 @@ fn sample_fields_from_pred(pred: &Value, want_from: &str, out: &mut Map<String, 
                 "contains" => {
                     let sub = atom["val"].as_str().unwrap_or("");
                     json!(format!("x_{sub}_y"))
+                }
+                "matches" => {
+                    let pat = atom["val"].as_str().unwrap_or("*");
+                    json!(pat.replace('*', "demo"))
                 }
                 "inList" => atom["vals"]
                     .as_array()
@@ -4267,9 +4372,16 @@ pub fn preview_protocol(
                 let max_count = rule["maxCount"].as_u64().unwrap_or(1) as usize;
                 let mode = rule["limitMode"]["mode"].as_str().unwrap_or("total");
                 let arg_key = rule["limitMode"]["argKey"].as_str().unwrap_or("path");
+                let scope_key = rule["limitMode"]["scopeKey"].as_str().unwrap_or("scope");
                 let mut base_args = Map::new();
                 sample_fields_from_pred(&rule["target"]["pred"], "arg", &mut base_args);
-                if mode == "sumOf" {
+                if mode == "totalPer" {
+                    base_args.entry(scope_key.to_string()).or_insert_with(|| sample_bound_value(scope_key));
+                }
+                if mode == "sumOf" || mode == "sumOfPer" {
+                    if mode == "sumOfPer" {
+                        base_args.entry(scope_key.to_string()).or_insert_with(|| sample_bound_value(scope_key));
+                    }
                     let half = (max_count / 2).max(1) as i64;
                     let mut a_ok = base_args.clone();
                     a_ok.insert(arg_key.to_string(), json!(half));
@@ -5045,5 +5157,203 @@ presets: [coding/strict-pack]
         assert_ne!(s_enforce.hash, s_raw_shell.hash);
         assert_ne!(s_enforce.hash, s_more_safe.hash);
         assert_ne!(s_enforce.hash, s_more_test.hash);
+    }
+
+    #[test]
+    fn test_matches_and_scoped_limits_parse_and_enforce_live() {
+        let kb = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("kernel/.lake/build/bin/agent-guard-kernel");
+        if !kb.exists() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("ag-v32-proto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("AGENTS.md"),
+            r#"```agent-protocol
+- id: no-secret-ts
+  deny: Edit
+  when: this.arg.path matches "src/*/secret*.ts"
+- id: vendor-cap
+  limit: pay
+  max: 100
+  mode: sum_of amount per vendor
+- id: file-edit-cap
+  limit: Edit
+  max: 2
+  mode: total per path
+```
+"#,
+        )
+        .unwrap();
+
+        let spec = load_spec(&ws, None).unwrap().unwrap();
+        let mut kernel = KernelClient::spawn_raw(&kb).unwrap();
+        let init = kernel.protocol_init_fast(&spec.presets, &spec.raw_rules).unwrap();
+        let rules = init["rules"].as_array().unwrap();
+        let mut st = init["fastState"].clone();
+
+        // Multi-star matches blocks nested secret file, allows public file
+        let d_blk = kernel.protocol_eval_fast(rules, &st, &[], &json!({"tool":"Edit","args":{"path":"src/auth/secretKey.ts"}})).unwrap();
+        assert_eq!(d_blk["allow"], false);
+        let d_ok = kernel.protocol_eval_fast(rules, &st, &[], &json!({"tool":"Edit","args":{"path":"src/auth/public.ts"}})).unwrap();
+        assert_eq!(d_ok["allow"], true);
+
+        // Scoped budget: acme=60 ok, acme+50 blocked, other+90 ok!
+        let c1 = json!({"call":{"tool":"pay","args":{"vendor":"acme","amount":60}},"ok":true,"out":{},"ts":1});
+        st = kernel.protocol_commit_fast(rules, &st, &c1).unwrap()["fastState"].clone();
+        assert_eq!(kernel.protocol_eval_fast(rules, &st, &[], &json!({"tool":"pay","args":{"vendor":"acme","amount":50}})).unwrap()["allow"], false);
+        assert_eq!(kernel.protocol_eval_fast(rules, &st, &[], &json!({"tool":"pay","args":{"vendor":"other","amount":90}})).unwrap()["allow"], true);
+
+        // Scoped total: Edit a.rs twice -> 3rd blocked, Edit b.rs allowed!
+        let e1 = json!({"call":{"tool":"Edit","args":{"path":"src/a.rs"}},"ok":true,"out":{},"ts":2});
+        let e2 = json!({"call":{"tool":"Edit","args":{"path":"src/a.rs"}},"ok":true,"out":{},"ts":3});
+        st = kernel.protocol_commit_fast(rules, &st, &e1).unwrap()["fastState"].clone();
+        st = kernel.protocol_commit_fast(rules, &st, &e2).unwrap()["fastState"].clone();
+        assert_eq!(kernel.protocol_eval_fast(rules, &st, &[], &json!({"tool":"Edit","args":{"path":"src/a.rs"}})).unwrap()["allow"], false);
+        assert_eq!(kernel.protocol_eval_fast(rules, &st, &[], &json!({"tool":"Edit","args":{"path":"src/b.rs"}})).unwrap()["allow"], true);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_observe_mode_progression_self_protect_audit_and_anti_forgery() {
+        let kb = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("kernel/.lake/build/bin/agent-guard-kernel");
+        if !kb.exists() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("ag-v32-observe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("src_demo.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            ws.join("AGENTS.md"),
+            "```agent-protocol\nmode: observe\npresets: [coding/read-before-edit, coding/test-before-push]\n```\n",
+        )
+        .unwrap();
+
+        let sid = format!("obs-test-{}", std::process::id());
+        // 1. Self-protection mutation is hard_deny even in observe mode AND logged!
+        let sp = pre_check_ex(
+            &ws,
+            &kb,
+            None,
+            Some(&sid),
+            "Edit",
+            &json!({"file_path": "AGENTS.md"}),
+            CallContext {
+                tool_use_id: Some("t-sp"),
+                observe_mode: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!sp.allow && sp.hard_deny);
+
+        // 2. Observed blind Edit logs observed=true and commits into FastState!
+        let d_edit = pre_check_ex(
+            &ws,
+            &kb,
+            None,
+            Some(&sid),
+            "Edit",
+            &json!({"file_path": "src_demo.rs"}),
+            CallContext {
+                tool_use_id: Some("t-edit"),
+                observe_mode: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!d_edit.allow && !d_edit.hard_deny);
+        let c_edit = post_commit_ex(
+            &ws,
+            &kb,
+            None,
+            Some(&sid),
+            "Edit",
+            &json!({"file_path": "src_demo.rs"}),
+            Some(&json!({"ok": true})),
+            CallContext {
+                tool_use_id: Some("t-edit"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(c_edit.is_some());
+
+        // 3. Downstream git_push ALSO reports would-block because Edit progressed FastState!
+        let d_push = pre_check_ex(
+            &ws,
+            &kb,
+            None,
+            Some(&sid),
+            "git_push",
+            &json!({"branch": "main"}),
+            CallContext {
+                tool_use_id: Some("t-push"),
+                observe_mode: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!d_push.allow && !d_push.hard_deny);
+
+        let lp = log_path(&ws, Some(&sid)).unwrap();
+        let rep = verify_log(&lp, &kb).unwrap();
+        assert_eq!(rep.observed_would_block, 2);
+        assert_eq!(rep.blocks_per_rule.get("agents-lean:self-protect"), Some(&1));
+
+        // 4. Forging observed=true under an enforce-mode policy MUST fail verify_log!
+        let sid2 = format!("enf-forge-{}", std::process::id());
+        std::fs::write(
+            ws.join("AGENTS.md"),
+            "```agent-protocol\nmode: enforce\npresets: [coding/read-before-edit]\n```\n",
+        )
+        .unwrap();
+        let _ = pre_check_ex(
+            &ws,
+            &kb,
+            None,
+            Some(&sid2),
+            "Edit",
+            &json!({"file_path": "src_demo.rs"}),
+            CallContext {
+                tool_use_id: Some("t1"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let lp2 = log_path(&ws, Some(&sid2)).unwrap();
+        let mut entries = read_all_entries(&lp2).unwrap();
+        entries.last_mut().unwrap()["observed"] = json!(true);
+        // Re-chain hash so the ONLY violation is the forged observed flag
+        let mut prev = GENESIS_HASH.to_string();
+        for e in &mut entries {
+            e["prevHash"] = json!(prev);
+            let mut body = e.clone();
+            body.as_object_mut().unwrap().remove("hash");
+            let h = sha256_hex(body.to_string().as_bytes());
+            e["hash"] = json!(h);
+            prev = h;
+        }
+        let rewritten: String = entries.iter().map(|e| format!("{e}\n")).collect();
+        std::fs::write(&lp2, rewritten).unwrap();
+        assert!(verify_log(&lp2, &kb).is_err(), "forged observed=true in enforce mode must fail verify!");
+
+        let _ = reset_session(&ws, Some(&sid));
+        let _ = reset_session(&ws, Some(&sid2));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

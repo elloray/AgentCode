@@ -35,7 +35,9 @@ import AgentGuard
 #print axioms AgentGuard.Protocol.globMatchChars_self
 #print axioms AgentGuard.Protocol.matchesTool_wildcard
 #print axioms AgentGuard.Protocol.globMatchChars_prefix_star
+#print axioms AgentGuard.Protocol.globMatchMulti_star
 #print axioms AgentGuard.Protocol.sumOf_negative_or_missing_blocks
+#print axioms AgentGuard.Protocol.sumOfPer_negative_or_missing_blocks
 #print axioms AgentGuard.Protocol.sinceLatestTs_implies_fresh_ok_witness
 #print axioms AgentGuard.Protocol.ttl_expired_blocks
 #print axioms AgentGuard.Protocol.sinceBoundLatestTs_implies_fresh_ok_witness
@@ -50,6 +52,8 @@ import AgentGuard
 #print axioms AgentGuard.Protocol.reserve_consumeOnce_bound_ttl_blocks_when_exhausted
 #print axioms AgentGuard.Protocol.reserve_limitTotal_blocks_when_saturated
 #print axioms AgentGuard.Protocol.reserve_sumOf_blocks_when_over_budget
+#print axioms AgentGuard.Protocol.reserve_totalPer_blocks_when_saturated
+#print axioms AgentGuard.Protocol.reserve_sumOfPer_blocks_when_over_budget
 #print axioms AgentGuard.Protocol.reserve_distinctBy_blocks_when_saturated
 #print axioms AgentGuard.Protocol.reserve_consecutiveSame_blocks_when_saturated
 #print axioms AgentGuard.Protocol.explainFastWithPending_nil_iff

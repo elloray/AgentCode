@@ -119,6 +119,7 @@ def atomPredToJson : AtomPred → Json
   | .startsWith f pre => Json.mkObj [("op", .str "startsWith"), ("field", fieldToJson f), ("val", .str pre)]
   | .endsWith f suf => Json.mkObj [("op", .str "endsWith"), ("field", fieldToJson f), ("val", .str suf)]
   | .contains f sub => Json.mkObj [("op", .str "contains"), ("field", fieldToJson f), ("val", .str sub)]
+  | .matches f pat => Json.mkObj [("op", .str "matches"), ("field", fieldToJson f), ("val", .str pat)]
   | .inList f vals => Json.mkObj [("op", .str "inList"), ("field", fieldToJson f), ("vals", .arr (vals.map valToJson).toArray)]
   | .gt f n => Json.mkObj [("op", .str "gt"), ("field", fieldToJson f), ("val", .num n)]
   | .ge f n => Json.mkObj [("op", .str "ge"), ("field", fieldToJson f), ("val", .num n)]
@@ -135,6 +136,7 @@ def parseAtomPred (j : Json) : Except String AtomPred := do
   | "startsWith" => .startsWith f <$> (← j.getObjVal? "val").getStr?
   | "endsWith" => .endsWith f <$> (← j.getObjVal? "val").getStr?
   | "contains" => .contains f <$> (← j.getObjVal? "val").getStr?
+  | "matches" => .matches f <$> (← j.getObjVal? "val").getStr?
   | "inList" => do
     let arr ← (← j.getObjVal? "vals").getArr?
     let vs ← arr.toList.mapM parseVal
@@ -222,17 +224,24 @@ def parseOptBinding (j : Json) (key : String) : Except String (Option Binding) :
 
 def limitModeToJson : LimitMode → Json
   | .total => Json.mkObj [("mode", .str "total")]
+  | .totalPer sk => Json.mkObj [("mode", .str "totalPer"), ("scopeKey", .str sk)]
   | .distinctBy k => Json.mkObj [("mode", .str "distinctBy"), ("argKey", .str k)]
   | .consecutiveSame k => Json.mkObj [("mode", .str "consecutiveSame"), ("argKey", .str k)]
   | .sumOf k => Json.mkObj [("mode", .str "sumOf"), ("argKey", .str k)]
+  | .sumOfPer ak sk => Json.mkObj [("mode", .str "sumOfPer"), ("argKey", .str ak), ("scopeKey", .str sk)]
 
 def parseLimitMode (j : Json) : Except String LimitMode := do
   let m ← (← j.getObjVal? "mode").getStr?
   match m with
   | "total" => pure .total
+  | "totalPer" => .totalPer <$> (← j.getObjVal? "scopeKey").getStr?
   | "distinctBy" => .distinctBy <$> (← j.getObjVal? "argKey").getStr?
   | "consecutiveSame" => .consecutiveSame <$> (← j.getObjVal? "argKey").getStr?
   | "sumOf" => .sumOf <$> (← j.getObjVal? "argKey").getStr?
+  | "sumOfPer" => do
+    let ak ← (← j.getObjVal? "argKey").getStr?
+    let sk ← (← j.getObjVal? "scopeKey").getStr?
+    pure (.sumOfPer ak sk)
   | other => throw s!"unknown limit mode '{other}'"
 
 def wfTransitionToJson (t : WorkflowTransition) : Json :=
@@ -385,6 +394,7 @@ def ruleStateTag : RuleState → String
   | .tsBag _ => "tsBag"
   | .valTsMap _ => "valTsMap"
   | .valTsBag _ => "valTsBag"
+  | .valCountMap _ => "valCountMap"
 
 def ruleStateToJson : RuleState → Json
   | .stateless => Json.mkObj [("kind", .str "stateless")]
@@ -416,6 +426,16 @@ def ruleStateToJson : RuleState → Json
       ("kind", .str "valTsBag"),
       ("entries", .arr (xs.map fun (v, t) => Json.mkObj [("val", valToJson v), ("ts", .num (Int.ofNat t))]).toArray)
     ]
+  | .valCountMap xs =>
+    Json.mkObj [
+      ("kind", .str "valCountMap"),
+      ("entries", .arr (xs.map fun (v, n) => Json.mkObj [("val", valToJson v), ("n", .num (Int.ofNat n))]).toArray)
+    ]
+
+private def parseValCountEntry (j : Json) : Except String (Val × Nat) := do
+  let v ← parseVal (← j.getObjVal? "val")
+  let n ← (← j.getObjVal? "n").getNat?
+  pure (v, n)
 
 private def parseValTsEntry (j : Json) : Except String (Val × Nat) := do
   let v ← parseVal (← j.getObjVal? "val")
@@ -452,6 +472,9 @@ def parseRuleState (j : Json) : Except String RuleState := do
   | "valTsBag" => do
     let arr ← (← j.getObjVal? "entries").getArr?
     .valTsBag <$> arr.toList.mapM parseValTsEntry
+  | "valCountMap" => do
+    let arr ← (← j.getObjVal? "entries").getArr?
+    .valCountMap <$> arr.toList.mapM parseValCountEntry
   | other => throw s!"unknown RuleState kind '{other}'"
 
 def fastStateToJson (sts : FastState) : Json :=

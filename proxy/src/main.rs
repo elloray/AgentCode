@@ -45,7 +45,7 @@ fn usage() -> &'static str {
     agents-lean hook | post-hook | stop-hook | session-anchor | codex-hook | cursor-hook | gemini-hook
 
   Operations, Audit & Verification:
-    agents-lean status        [--workspace <DIR>] [--session <ID>]
+    agents-lean status        [--workspace <DIR>] [--session <ID>] [--json]
     agents-lean sessions      [--workspace <DIR>]
     agents-lean watch         [--workspace <DIR>] [--session <ID>] [--once]
     agents-lean signal        [--workspace <DIR>] [--session <ID>] <SIGNAL> [key=val ...]
@@ -265,6 +265,7 @@ struct CommonFlags {
     all_sessions: bool,
     force: bool,
     require_sig: bool,
+    json_output: bool,
     signing_key_file: Option<PathBuf>,
     listen_addr: Option<String>,
     upstream_url: Option<String>,
@@ -309,6 +310,7 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
     let mut all_sessions = false;
     let mut force = false;
     let mut require_sig = false;
+    let mut json_output = false;
     let mut signing_key_file: Option<PathBuf> = None;
     let mut listen_addr: Option<String> = None;
     let mut upstream_url: Option<String> = None;
@@ -465,6 +467,7 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
             "--all-sessions" => all_sessions = true,
             "--force" => force = true,
             "--require-sig" => require_sig = true,
+            "--json" => json_output = true,
             "--" => {
                 upstream = args[i + 1..].to_vec();
                 break;
@@ -516,6 +519,7 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, String> {
         all_sessions,
         force,
         require_sig,
+        json_output,
         signing_key_file,
         listen_addr,
         upstream_url,
@@ -994,11 +998,12 @@ fn cmd_exec(args: &[String]) -> i32 {
                 agent_id: flags.agent_id.as_deref(),
                 wait_approval_secs: flags.wait_approval_secs,
                 now_ts: None,
+                observe_mode: is_observe,
             },
         ) {
             Ok(Some(dec)) => {
                 proto_active = true;
-                if !dec.allow && !is_observe {
+                if !dec.allow && (dec.hard_deny || !is_observe) {
                     let ids: Vec<&str> = dec.violations.iter().map(|(i, _)| i.as_str()).collect();
                     let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
                     eprintln!(
@@ -1082,6 +1087,7 @@ fn cmd_exec(args: &[String]) -> i32 {
                     agent_id: flags.agent_id.as_deref(),
                     wait_approval_secs: None,
                     now_ts: None,
+                    observe_mode: false,
                 },
             );
         }
@@ -1114,7 +1120,44 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
         flags.agents_md.as_deref(),
         flags.session.as_deref(),
     )?;
-    println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+    if flags.json_output {
+        println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    if resp["active"] != true {
+        println!("agents.lean status: inactive ({})", resp["message"].as_str().unwrap_or("no ```agent-protocol block"));
+        return Ok(());
+    }
+    let pol_hash = resp["policyHash"].as_str().unwrap_or("?");
+    let short_hash = &pol_hash[..12.min(pol_hash.len())];
+    let tracked = resp["trackedFiles"].as_array().map(|a| a.len()).unwrap_or(0);
+    println!("agents.lean status");
+    println!(
+        "  Policy  : {} (mode={}, {} rule(s), hash={short_hash})",
+        resp["source"].as_str().unwrap_or("?"),
+        resp["mode"].as_str().unwrap_or("enforce"),
+        resp["ruleCount"].as_u64().unwrap_or(0),
+    );
+    println!(
+        "  Session : {} (seq=#{}, pending={}, tracked_files={tracked})",
+        flags.session.as_deref().unwrap_or("default"),
+        resp["seq"].as_u64().unwrap_or(0),
+        resp["pendingChecks"].as_u64().unwrap_or(0),
+    );
+    println!("  Log     : {}", resp["log"].as_str().unwrap_or("?"));
+    if let Some(arr) = resp["stateSummary"].as_array() {
+        if arr.is_empty() {
+            println!("  State   : clean (no active obligations, taints, or limits hit)");
+        } else {
+            println!("  State   :");
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    println!("    - {s}");
+                }
+            }
+        }
+    }
+    println!("  (Pass --json for machine-readable output)");
     Ok(())
 }
 
@@ -1274,6 +1317,12 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         println!("Workspace      : {}", flags.workspace.display());
         println!("Sessions       : {} verified", mr.sessions.len());
         println!("Total checks   : {} (allowed {}, blocked {})", mr.total_checks, mr.total_allowed, mr.total_blocked);
+        if mr.total_observed_would_block > 0 {
+            println!(
+                "Observe mode   : switching to 'mode: enforce' would block {} action(s)",
+                mr.total_observed_would_block
+            );
+        }
         println!("VERDICT        : PASS (all sessions reproduced by Lean 4)");
         return Ok(());
     }
@@ -1292,6 +1341,12 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     println!("Log            : {}", log.display());
     println!("Entries        : {}", r.entries);
     println!("Checks         : {} (allowed {}, blocked {})", r.checks, r.allowed, r.blocked);
+    if r.observed_would_block > 0 {
+        println!(
+            "Observe mode   : switching to 'mode: enforce' would block {} action(s)",
+            r.observed_would_block
+        );
+    }
     println!("Committed calls: {} ({} failed)", r.commits, r.failed_commits);
     println!("Host signals   : {}", r.signals);
     for (id, n) in &r.blocks_per_rule {

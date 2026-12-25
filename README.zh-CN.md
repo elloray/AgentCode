@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563eb.svg" alt="License: MIT" height="20" /></a>
   <a href="kernel/lean-toolchain"><img src="https://img.shields.io/badge/Lean%204-v4.37.1-7c3aed.svg" alt="Lean 4 v4.37.1" height="20" /></a>
   <a href="proxy/Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.85%2B-ea580c.svg" alt="Rust" height="20" /></a>
-  <a href="scripts/verify-proofs.sh"><img src="https://img.shields.io/badge/Lean%204%20%E8%AF%81%E6%98%8E-31%20%E6%9D%A1%E6%A0%B8%E5%BF%83%E5%8D%8F%E8%AE%AE%E5%AE%9A%E7%90%86%20%7C%200%20sorry-16a34a.svg" alt="31 条核心协议定理" height="20" /></a>
+  <a href="scripts/verify-proofs.sh"><img src="https://img.shields.io/badge/Lean%204%20%E8%AF%81%E6%98%8E-35%20%E6%9D%A1%E6%A0%B8%E5%BF%83%E5%8D%8F%E8%AE%AE%E5%AE%9A%E7%90%86%20%7C%200%20sorry-16a34a.svg" alt="35 条核心协议定理" height="20" /></a>
   <a href="evals/EVAL_RESULTS.md"><img src="https://img.shields.io/badge/%E5%A4%9A%E9%A2%86%E5%9F%9F%20Eval-15%2F15%20%7C%200%20%E6%BC%8F%E6%94%BE-0891b2.svg" alt="Eval 15/15 0 漏放" height="20" /></a>
   <a href="scripts/fuzz_differential.py"><img src="https://img.shields.io/badge/%E5%B7%AE%E5%88%86%E6%A8%A1%E7%B3%8A%E6%B5%8B%E8%AF%95-10%2C000%20%E6%AC%A1%20%7C%200%20%E5%B7%AE%E5%BC%82-0d9488.svg" alt="10,000 次 0 差异" height="20" /></a>
 </p>
@@ -29,7 +29,7 @@
 
 **agents.lean v3.0.0** 彻底去掉历史包袱，只保留**一套纯 `agent-protocol` Lean 4 内核**（总计 **~5.0 MB**：2.3 MB Rust 代理 + 2.7 MB Lean 4 内核，0 后台常驻进程，0 MB 空闲内存）：
 
-- **任意领域一套 Lean 4 规则代数（6 种原语）**：用 [`Protocol.lean`](kernel/AgentGuard/Protocol.lean) 表达 Coding、浏览器、办公/业务或任意 MCP Agent 的规范——`requireSince`（前置依赖 + 单/多字段复合绑定 + TTL + 单次消耗）、`forbidAfter`（污点隔离）、`workflow`（状态机）、`limit`（次数 / 去重 / 连续防循环 / `sum_of` 累计预算）、`deny` 与 `obligate`（Stop-Gate 结束前收尾门禁）。
+- **任意领域一套 Lean 4 规则代数（6 种原语）**：用 [`Protocol.lean`](kernel/AgentGuard/Protocol.lean) 表达 Coding、浏览器、办公/业务或任意 MCP Agent 的规范——`requireSince`（前置依赖 + 单/多字段复合绑定 + TTL + 单次消耗）、`forbidAfter`（污点隔离）、`workflow`（状态机）、`limit`（次数 / 按维度 `total per` / 去重 / 连续防循环 / `sum_of` 与 `sum_of per` 分组预算）、`deny`（含多通配符 `matches`）与 `obligate`（Stop-Gate 结束前收尾门禁）。
 - **一条命令接好你的日常环境（`agents-lean setup --write`）**：自动生成 `AGENTS.md`（检测锁文件/迁移目录与 `cargo check`/`clippy`/`tsc`/`ruff`/`go vet`/`lake build` 等日常检查命令）、只读扫描项目与用户级 MCP 真实工具、幂等包裹未受保护的 **stdio 与远程 HTTP/SSE** MCP Server（零常驻 `proxy --upstream-url` 桥接，请求头安全走 `env`）、自动挂载检测到的 Claude Code / Codex CLI / Cursor / Gemini CLI 项目级钩子，并完成 Lean 4 静态审计与工具名拼写检查。
 - **真实浏览器 & 四端防绕过 + 抗压缩**：直接适配真实 `chrome-devtools-mcp`（含 `structuredContent.pages` 前后台页签、`pageId` 越权拦截、`take_snapshot`/`take_screenshot`/`upload_file`/`handle_dialog` 与分页 `pageIdx` 隔离）及 Playwright MCP；Claude / Codex / Cursor / Gemini 四端全量支持 `SessionStart` + `PreCompact` / `PreCompress` + `Pre` + `Post` + `Stop` 门禁与 `context_anchor` 工作记忆锚点；Safe-Exec 拦截 `grep -r` 绕过，并支持 macOS Seatbelt / Linux Landlock OS 级沙箱。
 - **可回溯、可验真**：每条决策写入 SHA-256 哈希链日志（可选 `agents-lean keygen` 启用 HMAC-SHA256 防伪签名），随时用 `agents-lean verify` 全量 Lean 4 重放并导出 HTML/Markdown 合规证书或锚定 Git Commit Trailer。
@@ -164,7 +164,7 @@ agents-lean reset --session s1                               # 清空指定会�
 
 | 验证项 | 结果 |
 | :--- | :---: |
-| Lean 4 形式化证明（`./scripts/verify-proofs.sh`） | **31 条核心协议定理 · 0 `sorryAx`**（19 jobs） |
+| Lean 4 形式化证明（`./scripts/verify-proofs.sh`） | **35 条核心协议定理 · 0 `sorryAx`**（19 jobs） |
 | 真实 `chrome-devtools-mcp@1.17.0` 在线代理拦截 | **40 个工具自动发现 · 5 类越权操作全部硬拦截** |
 | 多领域 Eval（[`evals/EVAL_RESULTS.md`](evals/EVAL_RESULTS.md)，15 任务） | **15 / 15 完成 · 0 / 18 违规漏放 · 15 / 15 离线重放通过** |
 | 差分模糊测试（[`scripts/fuzz_differential.py`](scripts/fuzz_differential.py)） | **10,000 次 0 差异（3,577 checks/s）· 25 / 25 会话重放通过** |

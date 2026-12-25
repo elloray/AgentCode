@@ -204,6 +204,16 @@ pub fn diff_protocol_expanded_rules(base_rules: &[Value], head_rules: &[Value]) 
         }
         match bkind {
             "limit" => {
+                if br["limitMode"] != hr["limitMode"] {
+                    regressions.push(PolicyDiffItem {
+                        severity: "REGRESSION",
+                        category: "protocol_limit".to_string(),
+                        detail: format!(
+                            "changed limit '{id}' mode from {} -> {}",
+                            br["limitMode"], hr["limitMode"]
+                        ),
+                    });
+                }
                 let bmax = br["maxCount"].as_u64().unwrap_or(0);
                 let hmax = hr["maxCount"].as_u64().unwrap_or(0);
                 if hmax > bmax {

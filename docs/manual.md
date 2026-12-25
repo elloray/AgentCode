@@ -2,7 +2,7 @@
 
 **English** · [简体中文](manual.zh-CN.md)
 
-**agents.lean v3.1.0** enforces arbitrary-domain agent rules (Coding, Browser, Office/WorkAgent, and custom MCPs) through a **single pure `agent-protocol` Lean 4 kernel** (~5.0 MB total, 0 background daemons, 31 core protocol theorems, 0 `sorryAx`).
+**agents.lean v3.2.0** enforces arbitrary-domain agent rules (Coding, Browser, Office/WorkAgent, and custom MCPs) through a **single pure `agent-protocol` Lean 4 kernel** (~5.0 MB total, 0 background daemons, 35 core protocol theorems, 0 `sorryAx`).
 
 Rules and runtime state live **outside the model's prompt context**: compaction, long horizons, or hallucinations cannot drop rules, bypass invariants, or forge evidence.
 
@@ -93,8 +93,8 @@ agents-lean signal phase phase=implement
 # Live terminal cockpit (y approve / t test_pass / c reset-loop / d declassify / s status)
 agents-lean watch [--session <ID>]
 
-# Inspect O(1) Lean 4 state, active obligations, and tracked items
-agents-lean status [--session <ID>]
+# Inspect O(1) Lean 4 state, active obligations, and tracked items (human-readable by default)
+agents-lean status [--session <ID>] [--json]
 
 # List all isolated sessions in this workspace (canonical IDs like s-<12hex> work directly)
 agents-lean sessions
@@ -166,8 +166,8 @@ wait_approval_secs: 60
 - id: spend-cap
   limit: charge, purchase, transfer_funds
   max: 5000
-  mode: sum_of amount
-  message: "Total session spend cannot exceed 5000."
+  mode: sum_of amount per vendor
+  message: "Per-vendor session spend cannot exceed 5000."
 
 - id: approve-prod-delete
   before: delete_*
@@ -198,12 +198,12 @@ wait_approval_secs: 60
 
 ### The Six Proven Lean 4 Primitives
 
-1. **Prerequisite (`require` / `before`)** — `requireSince`: tool B must succeed before tool A. Supports `when`, `where` (`earlier.arg.X == this.arg.Y` or `earlier.out.X == this.arg.Y`), `invalidated_by`, `consume_once`, and `valid_for_secs`.
+1. **Prerequisite (`require` / `before`)** — `requireSince`: tool B must succeed before tool A. Supports `when` (incl. multi-star `matches` globs like `"src/*/secret*.ts"`), `where` (`earlier.arg.X == this.arg.Y` or `earlier.out.X == this.arg.Y`), `invalidated_by`, `consume_once`, and `valid_for_secs`.
 2. **Causal Prohibition (`after` / `forbid`)** — `forbidAfter`: after trigger A succeeds (optionally filtered by `after_when`), forbid B until `cleared_by` (e.g. `$host:declassify`).
 3. **Obligation / Stop-Gate (`obligate` / `fulfill`)** — `obligate`: after A succeeds, B must be fulfilled (with optional `where`) before ending the turn (`$lifecycle:stop`).
 4. **Workflow Automaton (`workflow`)** — explicit state machine with `transition: s1 -> s2 on <event> [when <pred>]` and `forbid_in: <state> -> <tools>`.
-5. **Quota / Anti-Loop / Budget (`limit`)** — `max` with `mode`: `total` | `distinct_by <key>` | `consecutive_same <key>` | `sum_of <key>`, and optional `reset_by`.
-6. **Direct Prohibition (`deny`)** — unconditional or `when`-conditioned hard block (supports tool globs like `slack_*`).
+5. **Quota / Anti-Loop / Budget (`limit`)** — `max` with `mode`: `total` | `total per <scope>` | `distinct_by <key>` | `consecutive_same <key>` | `sum_of <key>` | `sum_of <key> per <scope>`, and optional `reset_by`.
+6. **Direct Prohibition (`deny`)** — unconditional or `when`-conditioned hard block (supports tool globs like `slack_*` and field globs via `matches`).
 
 ---
 

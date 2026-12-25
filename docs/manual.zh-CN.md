@@ -2,7 +2,7 @@
 
 [English](manual.md) · **简体中文**
 
-**agents.lean v3.1.0** 通过**唯一一套纯 `agent-protocol` Lean 4 内核**（总计 ~5.0 MB，0 后台常驻进程，31 条核心协议定理，0 `sorryAx`），将 Coding、浏览器、办公/业务 WorkAgent 与任意 MCP 的规范转化为数学可证、绕不过、可回溯的运行时硬护栏。
+**agents.lean v3.2.0** 通过**唯一一套纯 `agent-protocol` Lean 4 内核**（总计 ~5.0 MB，0 后台常驻进程，35 条核心协议定理，0 `sorryAx`），将 Coding、浏览器、办公/业务 WorkAgent 与任意 MCP 的规范转化为数学可证、绕不过、可回溯的运行时硬护栏。
 
 规则与运行状态保存在**模型上下文之外**：上下文压缩、长对话漂移或模型幻觉都无法丢规则、跳过校验或伪造证据。
 
@@ -93,8 +93,8 @@ agents-lean signal phase phase=implement
 # 实时监控台（y 审批 / t 测试通过 / c 解除循环 / d 去污 / s 查看状态）
 agents-lean watch [--session <ID>]
 
-# 查看当前 Lean 4 状态、待办义务与已追踪对象
-agents-lean status [--session <ID>]
+# 查看当前 Lean 4 状态、待办义务与已追踪对象（默认人类可读，脚本加 --json）
+agents-lean status [--session <ID>] [--json]
 
 # 列出当前工作区全部隔离会话（支持直接传 s-<12hex>）
 agents-lean sessions
@@ -166,8 +166,8 @@ wait_approval_secs: 60
 - id: spend-cap
   limit: charge, purchase, transfer_funds
   max: 5000
-  mode: sum_of amount
-  message: "单会话累计支出不得超过 5000。"
+  mode: sum_of amount per vendor
+  message: "单会话对同一供应商累计支出不得超过 5000。"
 
 - id: approve-prod-delete
   before: delete_*
@@ -198,12 +198,12 @@ wait_approval_secs: 60
 
 ### 六类 Lean 4 已证规则原语
 
-1. **前置依赖（`before` / `require`）** — `requireSince`：调 A 前 B 必须已成功。支持 `when`、`where`（`earlier.arg.X == this.arg.Y` 或 `earlier.out.X == this.arg.Y`）、`invalidated_by`、`consume_once`、`valid_for_secs`。
+1. **前置依赖（`before` / `require`）** — `requireSince`：调 A 前 B 必须已成功。支持 `when`（含多通配符 `matches` 如 `"src/*/secret*.ts"`）、`where`（`earlier.arg.X == this.arg.Y` 或 `earlier.out.X == this.arg.Y`）、`invalidated_by`、`consume_once`、`valid_for_secs`。
 2. **因果禁忌（`after` / `forbid`）** — `forbidAfter`：触发 A 成功后（可选 `after_when`）禁止 B，直到 `cleared_by`（如 `$host:declassify`）。
 3. **义务门禁（`obligate` / `fulfill`）** — `obligate`：A 成功后，结束回合（`$lifecycle:stop`）前必须完成 B（支持 `where` 绑定）。
 4. **工作流状态机（`workflow`）** — 定义初始状态、`transition: s1 -> s2 on <事件> [when <条件>]` 以及 `forbid_in: <状态> -> <工具>`。
-5. **上限与防循环（`limit`）** — `max` 配合 `mode`：`total` | `distinct_by <key>` | `consecutive_same <key>` | `sum_of <key>`，可选 `reset_by`。
-6. **直接禁止（`deny`）** — 无条件或带 `when` 条件的硬拦截（原生支持 `slack_*` 等通配符）。
+5. **上限与防循环（`limit`）** — `max` 配合 `mode`：`total` | `total per <scope>` | `distinct_by <key>` | `consecutive_same <key>` | `sum_of <key>` | `sum_of <key> per <scope>`，可选 `reset_by`。
+6. **直接禁止（`deny`）** — 无条件或带 `when` 条件的硬拦截（原生支持 `slack_*` 等通配符与 `matches` 字段匹配）。
 
 ---
 
