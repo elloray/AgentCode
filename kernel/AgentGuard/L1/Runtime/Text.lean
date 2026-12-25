@@ -31,9 +31,13 @@ def simple : Char → Option Char
   | 't' => some '\t'
   | _ => none
 
-def scan (acc : String) : List Char → Option (String × List Char)
+/-- The scanner uses the same decoding rules for characters in
+the executable and in the evidence checker. Parameterizing the accumulator
+lets us compare the two implementations without a second grammar. -/
+def scanWith {α : Type} (emit : α → Char → α) (finish : α → String)
+    (acc : α) : List Char → Option (String × List Char)
   | [] => none
-  | '"' :: tail => some (acc,tail)
+  | '"' :: tail => some (finish acc,tail)
   | '\\' :: 'u' :: a :: b :: c :: d :: tail =>
     match quad a b c d with
     | none => none
@@ -44,18 +48,37 @@ def scan (acc : String) : List Char → Option (String × List Char)
           match quad e f g h with
           | some low =>
             if 0xdc00 ≤ low ∧ low < 0xe000 then
-              scan (acc.push (Char.ofNat (0x10000 + (n-0xd800)*1024 + low-0xdc00))) rest
+              scanWith emit finish (emit acc (Char.ofNat (0x10000 + (n-0xd800)*1024 + low-0xdc00))) rest
             else none
           | none => none
         | _ => none
       else if 0xdc00 ≤ n ∧ n < 0xe000 then none
-      else scan (acc.push (Char.ofNat n)) tail
+      else scanWith emit finish (emit acc (Char.ofNat n)) tail
   | '\\' :: c :: tail =>
     match simple c with
-    | some x => scan (acc.push x) tail
+    | some x => scanWith emit finish (emit acc x) tail
     | none => none
   | '\\' :: [] => none
-  | c :: tail => if c.toNat < 32 then none else scan (acc.push c) tail
+  | c :: tail => if c.toNat < 32 then none else scanWith emit finish (emit acc c) tail
+
+/-- The original one-character-at-a-time string specification. -/
+def scan (s : String) := scanWith String.push id s
+
+def scanRev (acc : List Char) : List Char → Option (String × List Char) :=
+  scanWith (fun cells c => c :: cells) (fun cells => String.ofList cells.reverse) acc
+
+/-- Build the decoded string only once when reducing long program texts
+in the kernel. This preserves rejection, all escapes (including surrogate
+pairs), the exact value and the unconsumed suffix for every possible input. -/
+theorem scanRev_eq (acc : List Char) (xs : List Char) :
+    scanRev acc xs = scan (String.ofList acc.reverse) xs := by
+  unfold scanRev scan
+  fun_induction scanWith (fun cells c => c :: cells) (fun cells => String.ofList cells.reverse) acc xs <;>
+    simp_all [scanWith]
+  all_goals try (intros; omega)
+  split
+  · omega
+  · split <;> first | rfl | omega
 
 def digits (n : Nat) : Nat → List Char → Option (Nat × List Char)
   | 0, c :: xs => if c.isDigit then none else some (n,c::xs)
@@ -91,7 +114,7 @@ def group {α : Type} (next : Reader α) (endChar : Char) (input : List Char) :
 
 def property (value : Reader Json) : Reader (String × Json) := fun input => do
   let '"' :: xs := input | none
-  let (key,rest) ← scan "" xs
+  let (key,rest) ← scanRev [] xs
   let ':' :: tail := spaces rest | none
   let (v,more) ← value (spaces tail)
   return ((key,v),more)
@@ -103,7 +126,7 @@ def value : Nat → Reader Json
   | _+1, 't' :: 'r' :: 'u' :: 'e' :: xs => some (.bool true,xs)
   | _+1, 'f' :: 'a' :: 'l' :: 's' :: 'e' :: xs => some (.bool false,xs)
   | _+1, '"' :: xs => do
-    let (s,rest) ← scan "" xs
+    let (s,rest) ← scanRev [] xs
     return (.str s,rest)
   | n+1, '[' :: xs => do
     let (items,rest) ← group (value n) ']' xs

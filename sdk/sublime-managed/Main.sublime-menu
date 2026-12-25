@@ -1,0 +1,9 @@
+[
+  {"id":"agentcode_l1","caption":"AgentCode L1","children":[
+    {"caption":"Save managed buffer","command":"agent_code_save"},
+    {"caption":"Load current version","command":"agent_code_reload"},
+    {"caption":"Check with clangd","command":"agent_code_check"},
+    {"caption":"Run project tests","command":"agent_code_test"},
+    {"caption":"Seal tested snapshot and exit","command":"agent_code_stop"}
+  ]}
+]

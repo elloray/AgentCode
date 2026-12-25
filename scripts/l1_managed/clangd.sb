@@ -1,0 +1,13 @@
+;; clangd receives one unsaved C/C++ buffer on its private LSP connection.
+(version 1)
+(deny default)
+(allow process-exec (literal (param "CLANGD")))
+(allow sysctl-read)
+(allow file-read* file-map-executable
+  (literal "/") (subpath "/System/Library") (subpath "/System/Cryptexes")
+  (subpath "/System/Volumes/Preboot/Cryptexes") (subpath "/usr/lib") (subpath "/usr/share")
+  (literal (param "CLANGD")) (subpath (param "LIBS")))
+(allow file-read-metadata (literal "/private") (literal "/private/tmp")
+  (literal "/dev") (literal "/usr") (literal "/usr/bin"))
+(allow file-read* file-write* (subpath (param "SCRATCH")) (literal "/dev/null"))
+(allow file-read* (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/zero"))

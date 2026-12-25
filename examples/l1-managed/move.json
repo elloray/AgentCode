@@ -1,0 +1,8 @@
+{
+  "files": ["AGENT-PROTOCOL.md", "src/notes.txt"],
+  "vacant": ["archive/notes.txt"],
+  "tests": [
+    {"kind":"text","key":"src/notes.txt","expected":null},
+    {"kind":"text","key":"archive/notes.txt","expected":"reviewed note\n"}
+  ]
+}

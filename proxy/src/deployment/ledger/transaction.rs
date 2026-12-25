@@ -44,6 +44,14 @@ struct Confirmed<'s, 'r> {
 }
 
 pub(super) fn dispatch(session: &mut Session<'_>, source: Source) -> Result<Option<Value>> {
+    dispatch_input(session, source, None)
+}
+
+pub(super) fn dispatch_input(
+    session: &mut Session<'_>,
+    source: Source,
+    client: Option<crate::deployment::process::ClientEnvelope<'_>>,
+) -> Result<Option<Value>> {
     ensure(
         session.ledger.records.len() < MAX_RECORDS,
         "supervisor ledger capacity reached",
@@ -60,7 +68,7 @@ pub(super) fn dispatch(session: &mut Session<'_>, source: Source) -> Result<Opti
     session.published.validate(&session.roots)?;
     let Some(next) = session
         .kernel
-        .prepare(b, &session.state, &request, &actual)?
+        .prepare(b, &session.state, &request, &actual, client)?
     else {
         return Ok(None);
     };

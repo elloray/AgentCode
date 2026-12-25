@@ -1,4 +1,7 @@
 import AgentGuard.L1.Runtime.Supervisor
+import AgentGuard.L1.Runtime.Client
+import AgentGuard.L1.Runtime.Topology
+import AgentGuard.L1.Runtime.Managed
 
 /-!
 A concrete, successful execution. All data here are synthetic, including
@@ -101,5 +104,20 @@ theorem recovery_impossible (rest : List Signal) :
     have failed := frozen_after_loss
     cases phase : (Supervisor.execute setup blocked).stage <;> simp [phase,isFrozen] at failed ⊢
   exact Supervisor.frozen ok locked rest
+
+def clientReadPacket := r#"{"id":1,"revision":0,"action":{"op":"read","key":"x"}}"#
+def clientPushPacket := r#"{"id":1,"revision":0,"action":{"op":"push","branch":"main","force":false}}"#
+def clientDupKeyPacket := r#"{"id":1,"i\u0064":1,"revision":0,"action":{"op":"read","key":"x"}}"#
+
+def clientReadWire := packet "prepare" "0" read prior
+def clientPushWire := packet "prepare" "0" push prior
+
+theorem client_envelope_witness :
+    Client.check ⟨0,1,0,clientReadPacket,clientReadWire⟩ = true ∧
+    Client.check ⟨0,2,0,clientReadPacket,clientReadWire⟩ = false ∧
+    Client.check ⟨0,1,256,clientReadPacket,clientReadWire⟩ = false ∧
+    Client.check ⟨0,1,0,clientPushPacket,clientPushWire⟩ = false ∧
+    Client.check ⟨0,1,0,clientDupKeyPacket,clientReadWire⟩ = false := by
+  decide +kernel
 
 end AgentGuard.L1.Runtime.Witness

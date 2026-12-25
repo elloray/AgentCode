@@ -1,6 +1,6 @@
 # L1 数学证明与生产接入执行计划
 
-后续执行计划见 [L1.6 至 L1.10 权限与部署验证](l1-deployment-plan.zh-CN.md)。
+后续执行计划见 [L1.6 至 L1.10 权限与部署验证](l1-deployment-plan.zh-CN.md)和 [L1.11 至 L1.16 受管工作区](l1-managed-plan.zh-CN.md)。[Codex 与编辑器接入手册](l1-managed.zh-CN.md)提供实机步骤。
 
 开始于 2026 年 12 月 25 日。开发基线为 `9fafa13` 加开始时的本地工作树。保留已有工作，不改受保护的策略、工作流、迁移或锁文件。
 

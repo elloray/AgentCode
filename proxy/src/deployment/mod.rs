@@ -6,6 +6,7 @@ mod ledger;
 mod process;
 mod release;
 mod schema;
+mod topology;
 
 use ledger::Session;
 use release::Release;
@@ -25,12 +26,15 @@ fn ensure(ok: bool, msg: &'static str) -> Result<()> {
 
 pub(super) const HELP: &str = "\
 agents-lean l1 <operation> --store DIR --anchor DIR --expect-build SHA256
-  init      --workspace DIR --config FILE.json
-  run       --expect-head SHA256 --agent FILE.js
-  approve   --expect-head SHA256 --branch BRANCH
-  verify    [--expect-head SHA256] [--require-stopped]
-  finalize  --expect-head PARENT_SHA256
-  export    --expect-head SHA256 --dest NEW_DIR
+  init           --workspace DIR --config FILE.json
+  run            --expect-head SHA256 --agent FILE.js
+  client         --expect-head SHA256 [--timeout-secs N]
+  serve          --expect-head SHA256 --socket NEW_SOCK --allow-peer-pid PID [--timeout-secs N]
+  approve        --expect-head SHA256 --branch BRANCH
+  verify         [--expect-head SHA256] [--require-stopped]
+  finalize       --expect-head PARENT_SHA256
+  export         --expect-head SHA256 --dest NEW_DIR
+  check-topology --expect-build SHA256 --manifest FILE.json
 Use scripts/l1_deploy.py to measure and verify the release before exec.
 Requires the measured macOS worker. Existing proxy/exec modes are separate.";
 
@@ -92,6 +96,17 @@ fn command(args: &[String]) -> Result<()> {
         "build a measured package with scripts/l1_deploy.py",
     )?;
     let release = Release::load(flags.take("--expect-build")?)?;
+    if op == "check-topology" {
+        let manifest = flags.file("--manifest", "json")?;
+        flags.done()?;
+        let out = topology::verify_plan_bytes(&files::read(&manifest, schema::MAX_FRAME)?)?;
+        println!("{out}");
+        ensure(
+            out.get("confined").and_then(serde_json::Value::as_bool) == Some(true),
+            "authority topology not confined",
+        )?;
+        return Ok(());
+    }
     let store = Path::new(flags.take("--store")?);
     let anchor = Path::new(flags.take("--anchor")?);
     let mut denied = 0;
@@ -115,7 +130,7 @@ fn command(args: &[String]) -> Result<()> {
         ensure(
             matches!(
                 op.as_str(),
-                "run" | "verify" | "approve" | "export" | "finalize"
+                "run" | "verify" | "approve" | "export" | "finalize" | "client" | "serve"
             ),
             HELP,
         )?;
@@ -128,6 +143,23 @@ fn command(args: &[String]) -> Result<()> {
             ensure(schema::valid_hash(head), "invalid independent head")?;
         }
         let require_stop = op == "verify" && flags.0.remove("--require-stopped").is_some();
+        let timeout = if matches!(op.as_str(), "client" | "serve") {
+            Some(ledger::parse_client_timeout(
+                flags.0.remove("--timeout-secs"),
+            )?)
+        } else {
+            None
+        };
+        let socket_path = if op == "serve" {
+            Some(files::target(Path::new(flags.take("--socket")?))?)
+        } else {
+            None
+        };
+        let allow_pid = if op == "serve" {
+            Some(ledger::parse_peer_pid(flags.take("--allow-peer-pid")?)?)
+        } else {
+            None
+        };
         let code = if op == "run" {
             let input = flags.file("--agent", "js")?;
             Some(
@@ -155,6 +187,18 @@ fn command(args: &[String]) -> Result<()> {
             expected,
             op == "finalize",
         )?;
+        if op == "client" {
+            return session.client(timeout.expect("timeout"));
+        }
+        if let Some(sock) = socket_path {
+            let report = session.serve(
+                &sock,
+                allow_pid.ok_or("missing approved peer")?,
+                timeout.expect("timeout"),
+            )?;
+            println!("{}", session.serve_summary(&report));
+            return Ok(());
+        }
         if let Some(program) = code {
             denied = session.run(&program)?;
         }

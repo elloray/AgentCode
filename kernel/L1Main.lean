@@ -1,4 +1,6 @@
 import AgentGuard.L1.Runtime.Wire
+import AgentGuard.L1.Runtime.Client
+import AgentGuard.L1.Runtime.Managed
 
 /-! No compatibility commands in the measured service. IO and byte
 rendering end at the pure boot/route boundary that the proofs import. -/
@@ -19,13 +21,20 @@ def supervised (stdin stdout : IO.FS.Stream) (b : L1.Runtime.Setup) :
     let raw ← stdin.getLine
     if raw.isEmpty then return ()
     let line ← complete raw
-    let some (next,out) := L1.Runtime.Wire.transmit b s line |
+    let answer := if line.startsWith "client " then
+      L1.Runtime.Client.transmit b s (line.drop 7).toString
+    else L1.Runtime.Wire.transmit b s line
+    let some (next,out) := answer |
       throw (IO.userError "L1 reply validation failed")
     stdout.putStrLn out
     stdout.flush
     supervised stdin stdout b remaining next
 
 def main (args : List String) : IO Unit := do
+  if args == ["--l1-managed"] then
+    let line ← complete (← (← IO.getStdin).getLine)
+    (← IO.getStdout).putStrLn (L1.Runtime.Managed.evaluate line)
+    return ()
   unless args == ["--l1-runtime"] do
     throw (IO.userError "the measured kernel requires --l1-runtime")
   let stdin ← IO.getStdin

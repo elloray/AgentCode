@@ -1,0 +1,18 @@
+;; The untrusted program receives only the selected source and arguments.
+;; Expected outputs, user directories, test plans and the vault are unavailable.
+(version 1)
+(deny default)
+(allow process-exec (literal (param "PYTHON")))
+(allow sysctl-read)
+(allow file-read-metadata
+  (literal "/Applications") (literal "/Applications/Xcode.app")
+  (literal "/Applications/Xcode.app/Contents")
+  (literal "/Applications/Xcode.app/Contents/Developer")
+  (literal "/Applications/Xcode.app/Contents/Developer/Library")
+  (literal "/Applications/Xcode.app/Contents/Developer/Library/Frameworks"))
+(allow file-read* file-map-executable
+  (literal "/") (subpath "/System/Library") (subpath "/System/Cryptexes")
+  (subpath "/System/Volumes/Preboot/Cryptexes") (subpath "/usr/lib") (subpath "/usr/share")
+  (subpath (param "RUNTIME")) (literal (param "PYTHON")))
+(allow file-read* (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/zero"))
+(allow file-read* file-write* (literal "/dev/null"))

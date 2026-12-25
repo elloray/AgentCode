@@ -196,7 +196,7 @@ def bind(data, pin):
     return {name: sha(data / name) for name in sorted(EVIDENCE)}
 
 
-def check_proof(inputs, out, base):
+def check_proof(inputs, out, base, *, template=TEMPLATE, roots=ROOTS, managed=False):
     """Regenerate from a fresh source copy. No compiler reads a user-supplied Lean file."""
     kernel = base / "kernel"
     kernel.mkdir()
@@ -208,9 +208,9 @@ def check_proof(inputs, out, base):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / "kernel" / name, target)
         require(sha(target) == expected, "source changed during copy")
-    shutil.copyfile(TEMPLATE, kernel / "Observed.lean")
+    shutil.copyfile(template, kernel / "Observed.lean")
     shutil.copytree(inputs, kernel / "data")
-    changes = counterexamples(kernel)
+    changes = {} if managed else counterexamples(kernel)
     logs = out / "logs"
     logs.mkdir()
 
@@ -225,22 +225,26 @@ def check_proof(inputs, out, base):
             proc.check_returncode()
         return text
 
-    run("build", "build", "AgentGuard.L1.Runtime.Supervisor")
+    target = "Managed" if managed else "Supervisor"
+    run("build", "build", "AgentGuard.L1.Runtime." + target)
     text = run("observed", "env", "lean", "-o", ".lake/build/lib/lean/Observed.olean", str(kernel / "Observed.lean"))
     require("warning:" not in text, "unexpected Lean warning")
     run("fresh", "env", "leanchecker", "--fresh", "-v", "Observed")
-    print("Lean accepted the deployment, 5 records, 12 byte-exact replies, file, export and Git blob", flush=True)
+    if managed:
+        print("Lean accepted all managed sessions, handoff and publication", flush=True)
+    else:
+        print("Lean accepted the deployment, 5 records, 12 byte-exact replies, file, export and Git blob", flush=True)
     path = out / "observation.ndjson"
     with path.open("xb") as dst, (logs / "export.log").open("xb") as err:
-        subprocess.run(["lake", "env", "leanexport", "Observed", "--", *ROOTS],
+        subprocess.run(["lake", "env", "leanexport", "Observed", "--", *roots],
                        cwd=kernel, stdout=dst, stderr=err, check=True, timeout=600)
-    info = verify_l1.inventory(path, set(ROOTS))
+    info = verify_l1.inventory(path, set(roots))
     verify_l1.check_runtime(info)
     config = logs / "nanoda.json"
     save(config, dict(use_stdin=True, num_threads=4, stack_size_bytes=134217728,
                       permitted_axioms=sorted(verify_l1.STANDARD), unpermitted_axiom_hard_error=True,
                       nat_extension=True, string_extension=True, print_success_message=True,
-                      pp_to_stdout=True, pp_declars=ROOTS))
+                      pp_to_stdout=True, pp_declars=roots))
     with path.open("rb") as src:
         report = run("nanoda", "env", "nanoda_bin", str(config), stdin=src)
     require(re.search(r"Checked [1-9][0-9]* declarations with no errors", report),
@@ -248,13 +252,17 @@ def check_proof(inputs, out, base):
     require("Lean default kernel accepts the solution" in
             run("leanchecker", "env", "leanchecker", "--from-export", str(path)),
             "leanchecker did not report success")
+    # Escaped source packets can require more unfolding than Lean4Lean's
+    # default per-reduction budget. Keep the same roots, axioms and checks.
+    fuel = ["--config:lazyDelta=100000"] if managed else []
     require(re.search(r"checked [1-9][0-9]* declarations",
-                      run("lean4lean", "env", "lean4lean", "--import", str(path))),
+                      run("lean4lean", "env", "lean4lean", *fuel, "--import", str(path))),
             "Lean4Lean did not report success")
     require(sha(path) == info["sha256"] and verify_l1.sources() == sources, "proof or sources changed")
     print("Nanoda, leanchecker and Lean4Lean accepted the run proof", flush=True)
-    print("Six negative controls proved as separate theorems", flush=True)
-    return dict(sources=sources, template=sha(kernel / "Observed.lean"), roots=ROOTS,
+    if not managed:
+        print("Six negative controls proved as separate theorems", flush=True)
+    return dict(sources=sources, template=sha(kernel / "Observed.lean"), roots=roots,
                 counterexamples=changes, proof=info)
 
 

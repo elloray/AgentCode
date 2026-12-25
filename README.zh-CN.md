@@ -6,6 +6,8 @@
 
 需要将权限限制落实到进程和受管资源时，参阅 [L1.6 至 L1.10 执行计划](docs/l1-deployment-plan.zh-CN.md)和[受管运行环境](docs/l1-runtime.zh-CN.md)。专用 macOS 发行包隔离 JavaScript Agent，检查实际文件、测试回执及本地 Git 引用。普通 CLI、IDE 和 SDK 的保证范围各自独立。
 
+要运行实际客户端，参阅 [L1.11 至 L1.16 执行计划](docs/l1-managed-plan.zh-CN.md)和[受管工作区手册](docs/l1-managed.zh-CN.md)。[专用启动器](scripts/l1_workspace.py)可在 macOS 上接入本地 Codex App Server、Vim、Sublime Text 和 Xcode 的 clangd。VS Code 保留[适配器](sdk/vscode-managed/README.md)。保证范围限于受管实例和独占资源，原工作树及其他桌面会话保持原权限。
+
 ## 从本仓库试用
 
 ```sh

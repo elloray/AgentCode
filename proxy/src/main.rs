@@ -51,7 +51,7 @@ fn usage() -> &'static str {
     agents-lean syntax
 
   Runtime Enforcement:
-    agents-lean l1            <init|run|verify|approve|finalize|export> --expect-build SHA256 --store DIR --anchor DIR
+    agents-lean l1            <init|run|client|serve|verify|approve|finalize|export|check-topology> --expect-build SHA256 ...
     agents-lean proxy         [--workspace <DIR>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--os-sandbox] [--observe] [--upstream-url <HTTP(S)_URL> [--header <K:V>]] [-- <MCP_CMD...>]
     agents-lean proxy-http    --listen <HOST:PORT> --upstream <HTTP(S)_URL> [--header <K:V>] [--workspace <DIR>] [--session <ID>] [--agent <ID>] [--wait-approval <SECS>] [--observe]
     agents-lean task          [--model MODEL] [--effort LEVEL] [--json] [--] <GOAL>

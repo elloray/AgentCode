@@ -164,6 +164,12 @@ impl Worker {
     }
 }
 
+pub(super) struct ClientEnvelope<'a> {
+    pub min_id: u64,
+    pub attempts: u64,
+    pub raw: &'a str,
+}
+
 pub(super) struct Kernel(Pipe);
 
 impl Kernel {
@@ -191,10 +197,16 @@ impl Kernel {
         prior: &Report,
         f: &Frame,
         actual: &[Object],
+        client: Option<ClientEnvelope<'_>>,
     ) -> Result<Option<Report>> {
-        let raw = self
-            .0
-            .ask(&json!({"cmd":"prepare","frame":f,"observed":actual}))?;
+        let wire = json!({"cmd":"prepare","frame":f,"observed":actual});
+        let raw = if let Some(env) = client {
+            let payload = json!([f.port, env.min_id, env.attempts, env.raw, wire.to_string()]);
+            self.0
+                .exchange(format!("client {payload}").into_bytes(), true)?
+        } else {
+            self.0.ask(&wire)?
+        };
         ensure(prior.files == actual, "precondition mismatch")?;
         if decode::<Value>(&raw)? == json!({"status":"denied"}) {
             return Ok(None);

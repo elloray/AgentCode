@@ -1,0 +1,13 @@
+;; The model may only read its own image, the pinned framework, the selected
+;; weight file and the system runtime. No network, child process or writable disk.
+(version 1)
+(deny default)
+(allow process-exec (literal (param "RUNNER")))
+(allow sysctl-read)
+(allow file-read* file-map-executable
+  (literal "/") (subpath "/System/Library") (subpath "/System/Cryptexes")
+  (subpath "/System/Volumes/Preboot/Cryptexes") (subpath "/usr/lib") (subpath "/usr/share")
+  (literal (param "RUNNER")) (subpath (param "FRAMEWORK")))
+(allow file-read* (literal (param "WEIGHTS")) (literal "/dev/random")
+  (literal "/dev/urandom") (literal "/dev/zero"))
+(allow file-read* file-write* (literal "/dev/null"))

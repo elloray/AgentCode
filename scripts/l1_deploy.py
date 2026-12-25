@@ -229,7 +229,13 @@ def main():
         if name == "verify":
             mode.add_argument("--replay", action="store_true")
         if name == "exec":
-            mode.add_argument("operation", choices=("init", "run", "verify", "export", "finalize", "approve"))
+            mode.add_argument(
+                "operation",
+                choices=(
+                    "init", "run", "client", "serve", "verify",
+                    "export", "finalize", "approve", "check-topology",
+                ),
+            )
             mode.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     require(not args.release.is_symlink(), "release root must not be a link")

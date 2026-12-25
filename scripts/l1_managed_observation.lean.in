@@ -1,0 +1,560 @@
+import AgentGuard.L1.Runtime.Managed
+
+/-!
+Independent reduction of eight *recorded* sessions. Variable inputs are
+literal data. To avoid repeatedly parsing a full policy and ledger for
+every step, the observer factors out shared fields and checks this lossless
+decomposition before proof generation. The original packets are parsed
+again inside Mount.compute. No compiler evaluation oracle is used.
+-/
+namespace AgentGuard.L1.Runtime.ManagedObservation
+open Mediation Mediation.Gateway Host Chain
+
+-- Avoid concurrent reductions of several long raw messages.
+set_option Elab.async false
+set_option maxHeartbeats 64000000
+set_option maxRecDepth 32768
+
+def policy : String := include_str "data/policy"
+def install : String := include_str "data/install"
+def build : String := include_str "data/build"
+
+def pyFiles (v : Nat) (text : String) : List Object :=
+  [⟨"AGENT-PROTOCOL.md",0,policy⟩,⟨"src/add.py",v,text⟩]
+
+def cFiles (v : Nat) (text : String) : List Object :=
+  [⟨"AGENT-PROTOCOL.md",0,policy⟩,⟨"src/sample.c",v,text⟩,
+   ⟨"docs/notes.txt",0,Workspace.vacant⟩,⟨"archive/notes.txt",0,Workspace.vacant⟩]
+
+def setup (epoch : String) (files : List Object) : Setup :=
+  ⟨epoch,files,[⟨"AGENT-PROTOCOL.md",policy⟩],"AGENT-PROTOCOL.md",[],[]⟩
+
+/-- Neither invalid sentinel can occur in an accepted session. -/
+def entry (raw : String) : Entry :=
+  ((Text.parse raw).bind Chain.parseEntry).toOption.getD ⟨0,0,"",none⟩
+
+def frame (raw : String) : Frame :=
+  ((Text.parse raw).bind Wire.frame).toOption.getD ⟨"",0,0,.guest .stop⟩
+
+def codexStart : String := include_str "data/codex-before"
+def codexEnd : String := include_str "data/codex-after"
+def codexLog : History :=
+  let b := setup (include_str "data/codex-epoch") (pyFiles 0 codexStart)
+  let scope : Scope := ⟨b,install,include_str "data/codex-suite",include_str "data/codex-tools",
+    include_str "data/codex-deps",3⟩
+  let pass : Report := ⟨include_str "data/codex-run",[0,1,2],0⟩
+  let events := [include_str "data/codex-e0",
+    include_str "data/codex-e1",
+    include_str "data/codex-e2",
+    include_str "data/codex-e3"].map entry
+  let frames := [include_str "data/codex-f0",
+    include_str "data/codex-f1",
+    include_str "data/codex-f2",
+    include_str "data/codex-f3"].map frame
+  ⟨scope,events,frames,pyFiles 1 codexEnd,some pass,2,true⟩
+
+theorem codex : Chain.check codexLog = true := by decide +kernel
+
+def vimStart : String := include_str "data/vim-before"
+def vimEnd : String := include_str "data/vim-after"
+def vimLog : History :=
+  let b := setup (include_str "data/vim-epoch") (cFiles 0 vimStart)
+  let scope : Scope := ⟨b,install,include_str "data/vim-suite",include_str "data/vim-tools",
+    include_str "data/vim-deps",2⟩
+  let pass : Report := ⟨include_str "data/vim-run",[0,1],0⟩
+  let events := [include_str "data/vim-e0",
+    include_str "data/vim-e1",
+    include_str "data/vim-e2",
+    include_str "data/vim-e3"].map entry
+  let frames := [include_str "data/vim-f0",
+    include_str "data/vim-f1",
+    include_str "data/vim-f2",
+    include_str "data/vim-f3"].map frame
+  ⟨scope,events,frames,cFiles 1 vimEnd,some pass,2,true⟩
+
+theorem vim : Chain.check vimLog = true := by decide +kernel
+
+def sublimeStart : String := include_str "data/sublime-before"
+def sublimeEnd : String := include_str "data/sublime-after"
+def sublimeLog : History :=
+  let b := setup (include_str "data/sublime-epoch") (cFiles 0 sublimeStart)
+  let scope : Scope := ⟨b,install,include_str "data/sublime-suite",include_str "data/sublime-tools",
+    include_str "data/sublime-deps",2⟩
+  let pass : Report := ⟨include_str "data/sublime-run",[0,1],0⟩
+  let events := [include_str "data/sublime-e0",
+    include_str "data/sublime-e1",
+    include_str "data/sublime-e2",
+    include_str "data/sublime-e3",
+    include_str "data/sublime-e4"].map entry
+  let frames := [include_str "data/sublime-f0",
+    include_str "data/sublime-f1",
+    include_str "data/sublime-f2",
+    include_str "data/sublime-f3",
+    include_str "data/sublime-f4"].map frame
+  ⟨scope,events,frames,cFiles 1 sublimeEnd,some pass,3,true⟩
+
+theorem sublime : Chain.check sublimeLog = true := by decide +kernel
+
+def handoffStart : String := include_str "data/handoff-before"
+def handoffEnd : String := include_str "data/handoff-after"
+def handoffLog : History :=
+  let b := setup (include_str "data/handoff-epoch") (pyFiles 0 handoffStart)
+  let scope : Scope := ⟨b,install,include_str "data/handoff-suite",include_str "data/handoff-tools",
+    include_str "data/handoff-deps",3⟩
+  let pass : Report := ⟨include_str "data/handoff-run",[0,1,2],0⟩
+  let events := [include_str "data/handoff-e0",
+    include_str "data/handoff-e1",
+    include_str "data/handoff-e2",
+    include_str "data/handoff-e3",
+    include_str "data/handoff-e4"].map entry
+  let frames := [include_str "data/handoff-f0",
+    include_str "data/handoff-f1",
+    include_str "data/handoff-f2",
+    include_str "data/handoff-f3",
+    include_str "data/handoff-f4"].map frame
+  ⟨scope,events,frames,pyFiles 1 handoffEnd,some pass,3,true⟩
+
+theorem handoff : Chain.check handoffLog = true := by decide +kernel
+
+def moveStart : String := include_str "data/move-before"
+def moveEnd : String := include_str "data/move-after"
+def moveFiles (v : Nat) (source target : String) : List Object :=
+  [⟨"AGENT-PROTOCOL.md",0,policy⟩,⟨"src/notes.txt",v,source⟩,⟨"archive/notes.txt",v,target⟩]
+
+def moveLog : History :=
+  let b := setup (include_str "data/move-epoch") (moveFiles 0 moveStart Workspace.vacant)
+  let scope : Scope := ⟨b,install,include_str "data/move-suite",include_str "data/move-tools",
+    include_str "data/move-deps",2⟩
+  let pass : Report := ⟨include_str "data/move-run",[0,1],0⟩
+  let events := [include_str "data/move-e0",
+    include_str "data/move-e1",
+    include_str "data/move-e2",
+    include_str "data/move-e3",
+    include_str "data/move-e4"].map entry
+  let frames := [include_str "data/move-f0",
+    include_str "data/move-f1",
+    include_str "data/move-f2",
+    include_str "data/move-f3",
+    include_str "data/move-f4",
+    include_str "data/move-f5"].map frame
+  ⟨scope,events,frames,moveFiles 1 Workspace.vacant moveEnd,some pass,4,true⟩
+
+theorem move : Chain.check moveLog = true := by decide +kernel
+
+def batchStart : String := include_str "data/batch-before"
+def batchEnd : String := include_str "data/batch-after"
+def batchFiles (v scratch : Nat) (code source target : String) : List Object :=
+  pyFiles v code ++ [⟨"notes.txt",v,source⟩,⟨"docs/new.txt",v,target⟩,
+    ⟨"scratch.txt",scratch,Workspace.vacant⟩]
+
+def batchLog : History :=
+  let b := setup (include_str "data/batch-epoch")
+    (batchFiles 0 0 batchStart (include_str "data/batch-original") Workspace.vacant)
+  let scope : Scope := ⟨b,install,include_str "data/batch-suite",include_str "data/batch-tools",
+    include_str "data/batch-deps",3⟩
+  let pass : Report := ⟨include_str "data/batch-run",[0,1,2],0⟩
+  let events := [include_str "data/batch-e0",
+    include_str "data/batch-e1",
+    include_str "data/batch-e2",
+    include_str "data/batch-e3",
+    include_str "data/batch-e4",
+    include_str "data/batch-e5",
+    include_str "data/batch-e6",
+    include_str "data/batch-e7",
+    include_str "data/batch-e8",
+    include_str "data/batch-e9"].map entry
+  let frames := [include_str "data/batch-f0",
+    include_str "data/batch-f1",
+    include_str "data/batch-f2",
+    include_str "data/batch-f3",
+    include_str "data/batch-f4",
+    include_str "data/batch-f5",
+    include_str "data/batch-f6",
+    include_str "data/batch-f7",
+    include_str "data/batch-f8",
+    include_str "data/batch-f9",
+    include_str "data/batch-f10",
+    include_str "data/batch-f11"].map frame
+  ⟨scope,events,frames,batchFiles 1 2 batchEnd Workspace.vacant (include_str "data/batch-moved"),
+   some pass,10,true⟩
+
+theorem batch : Chain.check batchLog = true := by decide +kernel
+
+def strings (raw : String) : List String := (do
+  let values ← (← Text.parse raw).getArr?
+  values.toList.mapM Json.getStr? : Except String (List String)).toOption.getD []
+
+/-!
+A real repository import on two authenticated connections. Only an
+explicitly reviewed configuration option changes. The second program is materialized
+unchanged and tested in a separate process. No file is loaded as code by
+the verifier. Every frame and reply is taken from the application logs.
+-/
+def repoStart : String := include_str "data/repository-before"
+def repoEnd : String := include_str "data/repository-after"
+def helper : String := include_str "data/repository-helper"
+def repoFiles (v : Nat) (text : String) : List Object :=
+  [⟨"AGENT-PROTOCOL.md",0,policy⟩,⟨"sdk/typescript/tsconfig.json",v,text⟩,
+   ⟨"scripts/live/relay.py",0,helper⟩]
+
+def repoLog : History :=
+  let b := setup (include_str "data/repository-epoch") (repoFiles 0 repoStart)
+  let scope : Scope := ⟨b,install,include_str "data/repository-suite",include_str "data/repository-tools",
+    include_str "data/repository-deps",3⟩
+  let pass : Report := ⟨include_str "data/repository-run",[0,1,2],0⟩
+  let events := [include_str "data/repository-e0",include_str "data/repository-e1",
+    include_str "data/repository-e2",include_str "data/repository-e3",include_str "data/repository-e4"].map entry
+  let frames := [include_str "data/repository-f0",include_str "data/repository-f1",
+    include_str "data/repository-f2",include_str "data/repository-f3",include_str "data/repository-f4"].map frame
+  ⟨scope,events,frames,repoFiles 1 repoEnd,some pass,3,true⟩
+
+theorem repository : Chain.check repoLog = true := by decide +kernel
+
+def repoReplies := [include_str "data/repository-r0",include_str "data/repository-r1",
+  include_str "data/repository-r2",include_str "data/repository-r3",include_str "data/repository-r4"]
+
+theorem repository_replies : Delivery.responses repoLog repoReplies = true := by decide +kernel
+
+def declined : Mount.Context :=
+  ⟨repoLog.scope.setup,repoLog.tape.take 1,1,1,include_str "data/repository-d0",repoFiles 0 repoStart,none⟩
+
+theorem repository_refusal :
+    Mount.packet declined.raw = some ⟨1,1,.changes [.edit "sdk/typescript/tsconfig.json" 0 "blocked"]⟩ ∧
+    Mount.compute declined = none ∧
+    Delivery.parse (include_str "data/repository-refusal0") = some (Delivery.denied 1 1) := by
+  decide +kernel
+
+theorem repository_materialized :
+    repoStart ≠ repoEnd ∧ repoEnd = (include_str "data/repository-live") ∧
+    helper = (include_str "data/repository-unchanged") ∧
+    (repoLog.entries.map (fun x => x.port)) = [0,1,1,1,1] := by decide +kernel
+
+/-!
+A real source file import on two authenticated connections. Only an
+explicitly reviewed Python docstring changes. The second program is materialized
+unchanged and tested in a separate process. No file is loaded as code by
+the verifier. Every frame and reply is taken from the application logs.
+-/
+def programStart : String := include_str "data/program-before"
+def programEnd : String := include_str "data/program-after"
+def supportModule : String := include_str "data/program-helper"
+def programFiles (v : Nat) (text : String) : List Object :=
+  [⟨"AGENT-PROTOCOL.md",0,policy⟩,⟨"scripts/live/relay.py",v,text⟩,
+   ⟨"scripts/live/handoff.py",0,supportModule⟩]
+
+def programLog : History :=
+  let b := setup (include_str "data/program-epoch") (programFiles 0 programStart)
+  let scope : Scope := ⟨b,install,include_str "data/program-suite",include_str "data/program-tools",
+    include_str "data/program-deps",3⟩
+  let pass : Report := ⟨include_str "data/program-run",[0,1,2],0⟩
+  let events := [include_str "data/program-e0",include_str "data/program-e1",
+    include_str "data/program-e2",include_str "data/program-e3",include_str "data/program-e4"].map entry
+  let frames := [include_str "data/program-f0",include_str "data/program-f1",
+    include_str "data/program-f2",include_str "data/program-f3",include_str "data/program-f4"].map frame
+  ⟨scope,events,frames,programFiles 1 programEnd,some pass,3,true⟩
+
+theorem program : Chain.check programLog = true := by decide +kernel
+
+def programReplies := [include_str "data/program-r0",include_str "data/program-r1",
+  include_str "data/program-r2",include_str "data/program-r3",include_str "data/program-r4"]
+
+theorem program_replies : Delivery.responses programLog programReplies = true := by decide +kernel
+
+def blockedProgram : Mount.Context :=
+  ⟨programLog.scope.setup,programLog.tape.take 1,1,1,include_str "data/program-d0",programFiles 0 programStart,none⟩
+
+theorem program_refusal :
+    Mount.packet blockedProgram.raw = some ⟨1,1,.changes [.edit "scripts/live/relay.py" 0 "blocked"]⟩ ∧
+    Mount.compute blockedProgram = none ∧
+    Delivery.parse (include_str "data/program-refusal0") = some (Delivery.denied 1 1) := by
+  decide +kernel
+
+theorem program_materialized :
+    programStart = helper ∧ programStart ≠ programEnd ∧ programEnd = (include_str "data/program-live") ∧
+    supportModule = (include_str "data/program-unchanged") ∧
+    (programLog.entries.map (fun x => x.port)) = [0,1,1,1,1] := by decide +kernel
+
+
+def programPrefix := programLog.entries.take 2
+def programEdit := entry (include_str "data/program-e2")
+def originalCode : Object := ⟨"scripts/live/relay.py",0,programStart⟩
+def revisedCode : Object := ⟨"scripts/live/relay.py",1,programEnd⟩
+
+theorem programObject {xs file}
+    (obs : (Chain.run programLog.scope xs).map (fun s => decide (file ∈ s.objects)) = some true) :
+    Lineage.observed programLog.scope xs file := by
+  obtain ⟨s,path,mem⟩ := Option.map_eq_some_iff.mp obs
+  exact ⟨s,path,of_decide_eq_true mem⟩
+
+/-- Identify the authorizing read and the unique responsible packet for
+the actual source edit, across the two different connections. -/
+theorem program_authority :
+    Serial.ChangeAt programLog programPrefix programEdit originalCode revisedCode ∧
+    Lineage.ReadBefore programLog programPrefix 1 originalCode ∧
+    (∀ xs e u v, Serial.ChangeAt programLog xs e u v → u.key = originalCode.key →
+      u.version = 0 → xs = programPrefix ∧ e = programEdit) := by
+  have cut : programLog.entries = programPrefix ++ programEdit :: programLog.entries.drop 3 := rfl
+  have prior : Lineage.observed programLog.scope programPrefix originalCode := by
+    apply programObject
+    decide +kernel
+  have last : Lineage.observed programLog.scope (programPrefix ++ [programEdit]) revisedCode := by
+    apply programObject
+    decide +kernel
+  have diff : revisedCode ≠ originalCode := by intro h; cases h
+  have one : Serial.ChangeAt programLog programPrefix programEdit originalCode revisedCode :=
+    ⟨⟨programLog.entries.drop 3,cut⟩,prior,last,rfl,diff⟩
+  have read := (Lineage.explained program cut prior last rfl diff).2.2.1
+  have port : programEdit.port = 1 := by decide +kernel
+  rw [port] at read
+  refine ⟨one,read,?_⟩
+  intro xs e u v other same ver
+  exact Serial.unique_change program other one same.symm ver.symm
+
+def pins := strings (include_str "data/pins")
+def seen := strings (include_str "data/seen")
+
+def plan : Option Topology.Plan :=
+  ((Text.parse (include_str "data/plan")).bind Attestation.graphs).toOption
+
+theorem installation :
+    pins[1]? = some build ∧ pins[12]? = some codexLog.scope.tools ∧
+    pins[12]? = some vimLog.scope.tools ∧ pins[12]? = some sublimeLog.scope.tools ∧ pins[12]? = some handoffLog.scope.tools ∧
+    pins[12]? = some batchLog.scope.tools ∧ pins[12]? = some moveLog.scope.tools ∧
+    pins[12]? = some repoLog.scope.tools ∧ pins[12]? = some programLog.scope.tools ∧
+    plan.map (Attestation.check pins seen) = some true := by decide +kernel
+
+theorem wrong_install :
+    plan.map (Attestation.check pins ("" :: seen)) = some false := by decide +kernel
+
+/-- Site-specific coverage is deliberately a hypothesis. -/
+theorem no_raw_authority {α : Type} {m : Topology.Dynamics α} {p}
+    (layout : plan = some p) (site : Topology.Covers m p) :
+    (∀ k n a, m.client n a → ¬Topology.Holds m k n a) ∧
+      codexLog.spent ≤ 100 ∧ handoffLog.spent ≤ 100 ∧ vimLog.spent ≤ 100 ∧
+      sublimeLog.spent ≤ 100 ∧ moveLog.spent ≤ 100 ∧ batchLog.spent ≤ 100 ∧ repoLog.spent ≤ 100 ∧
+      programLog.spent ≤ 100 := by
+  have check := installation.2.2.2.2.2.2.2.2.2
+  rw [layout] at check
+  have ok := Option.some.inj check
+  exact ⟨(end_to_end ok site codex).1,(end_to_end ok site codex).2.1,
+    (end_to_end ok site handoff).2.1,(end_to_end ok site vim).2.1,
+    (end_to_end ok site sublime).2.1,(end_to_end ok site move).2.1,(end_to_end ok site batch).2.1,
+    (end_to_end ok site repository).2.1,(end_to_end ok site program).2.1⟩
+
+theorem materialized :
+    codexStart = "def add(a, b):\n    return a - b\n" ∧ handoffStart = codexStart ∧
+    codexEnd = "def add(a, b):\n    return a + b\n" ∧ handoffEnd = codexEnd ∧
+    vimStart = "int main() { return nope; }\n" ∧ vimEnd = "int main() { return 0; }\n" ∧
+    (include_str "data/codex-live") = codexEnd ∧ (include_str "data/handoff-live") = handoffEnd ∧
+    sublimeStart = vimStart ∧ sublimeEnd = vimEnd ∧ (include_str "data/sublime-live") = vimEnd ∧
+    moveStart = "reviewed note\n" ∧ moveStart = moveEnd ∧ (include_str "data/move-live") = moveEnd ∧
+    batchStart = codexStart ∧ batchEnd = codexEnd ∧ (include_str "data/batch-live") = batchEnd ∧
+    (include_str "data/batch-original") = "原始\n" ∧
+    (include_str "data/batch-original") = (include_str "data/batch-moved") ∧
+    (include_str "data/vim-live") = vimEnd ∧ (include_str "data/git-blob") = codexEnd := by
+  decide +kernel
+
+def observedRelease : Option Release := do
+  let approved ← ((Text.parse (include_str "data/git-approved")).bind Publication.parseCandidate).toOption
+  let observed ← ((Text.parse (include_str "data/git-observed")).bind Publication.parseCandidate).toOption
+  let now ← ((Text.parse (include_str "data/git-time")).bind Json.getNat?).toOption
+  let measured := pyFiles 1 (include_str "data/git-blob")
+  return ⟨codexLog,{approved with objects := codexLog.objects},
+    {observed with objects := measured},false,now⟩
+
+def recorded (z : Release) : Bool :=
+  Chain.authorize z && decide (z.measured.commitId = (include_str "data/git-ref"))
+
+theorem published : observedRelease.map recorded = some true := by decide +kernel
+
+theorem no_reuse : observedRelease.map (fun z => Chain.authorize {z with used := true}) = some false := by
+  obtain ⟨z,found,_⟩ := Option.map_eq_some_iff.mp published
+  rw [found,Option.map_some]
+  simp only [Chain.authorize]
+  split
+  · rename_i r _
+    have dead : Publication.authorize (Chain.request {z with used := true} r) = false :=
+      Publication.spent_once (Chain.request z r)
+    simp [dead]
+  · simp
+
+theorem wrong_tree :
+    observedRelease.map (fun z => Chain.authorize {z with measured := {z.measured with tree := ""}}) =
+      some false := by decide +kernel
+
+def deniedEdit : Mount.Context :=
+  ⟨handoffLog.scope.setup,handoffLog.tape.take 1,1,1,include_str "data/handoff-d0",
+    handoffLog.scope.setup.files,none⟩
+
+theorem unread :
+    Mount.packet deniedEdit.raw = some ⟨1,1,.changes [.edit "src/add.py" 0 "blocked"]⟩ ∧
+    Mount.compute deniedEdit = none := by decide +kernel
+
+def earlyTest : Mount.Context :=
+  ⟨vimLog.scope.setup,vimLog.tape.take 1,0,2,include_str "data/vim-d0",
+    vimLog.scope.setup.files,none⟩
+def earlySeal : Mount.Context :=
+  ⟨vimLog.scope.setup,vimLog.tape.take 2,0,4,include_str "data/vim-d1",vimLog.objects,none⟩
+
+theorem no_early_seal :
+    Mount.packet earlyTest.raw = some ⟨2,1,.test⟩ ∧ Mount.permitTest earlyTest = true ∧
+    Mount.compute earlyTest = none ∧ Mount.packet earlySeal.raw = some ⟨4,2,.stop⟩ ∧
+    Mount.compute earlySeal = none := by decide +kernel
+
+theorem wrong_version :
+    Chain.check {handoffLog with objects := pyFiles 0 handoffEnd} = false := by decide +kernel
+
+theorem wrong_receipt :
+    Chain.check {codexLog with passed := handoffLog.passed} = false := by decide +kernel
+
+theorem case_count :
+    codexLog.scope.cases = 3 ∧ vimLog.scope.cases = 2 ∧ handoffLog.scope.cases = 3 ∧
+    sublimeLog.scope.cases = 2 ∧ moveLog.scope.cases = 2 ∧ batchLog.scope.cases = 3 ∧
+    repoLog.scope.cases = 3 ∧ Chain.check {vimLog with scope := {vimLog.scope with cases := 0}} = false := by
+  decide +kernel
+
+def blindBatch : Mount.Context :=
+  ⟨batchLog.scope.setup,[],0,1,include_str "data/batch-d0",batchLog.scope.setup.files,none⟩
+
+def staleBatch : Mount.Context :=
+  ⟨batchLog.scope.setup,batchLog.tape.take 3,0,5,include_str "data/batch-d1",
+   batchLog.scope.setup.files,none⟩
+
+theorem batch_denials :
+    Mount.packet blindBatch.raw = some ⟨1,0,.changes [.edit "src/add.py" 0 batchEnd]⟩ ∧
+    Mount.compute blindBatch = none ∧
+    Mount.packet staleBatch.raw = some ⟨5,3,.changes [.edit "src/add.py" 0 batchEnd,
+      .rename "notes.txt" 0 "docs/new.txt" 7]⟩ ∧
+    Mount.compute staleBatch = none := by decide +kernel
+
+def codexReplies := strings (include_str "data/codex-replies")
+theorem codex_responses : Delivery.responses codexLog codexReplies = true := by decide +kernel
+
+def vimReplies := strings (include_str "data/vim-replies")
+theorem vim_responses : Delivery.responses vimLog vimReplies = true := by decide +kernel
+
+def sublimeReplies := strings (include_str "data/sublime-replies")
+theorem sublime_responses : Delivery.responses sublimeLog sublimeReplies = true := by decide +kernel
+
+def handoffReplies := strings (include_str "data/handoff-replies")
+theorem handoff_responses : Delivery.responses handoffLog handoffReplies = true := by decide +kernel
+
+def moveReplies := strings (include_str "data/move-replies")
+theorem move_responses : Delivery.responses moveLog moveReplies = true := by decide +kernel
+
+def batchReplies := strings (include_str "data/batch-replies")
+theorem batch_responses : Delivery.responses batchLog batchReplies = true := by decide +kernel
+
+theorem all_replies :
+    Delivery.responses codexLog codexReplies = true ∧
+    Delivery.responses vimLog vimReplies = true ∧
+    Delivery.responses sublimeLog sublimeReplies = true ∧
+    Delivery.responses handoffLog handoffReplies = true ∧
+    Delivery.responses moveLog moveReplies = true ∧
+    Delivery.responses batchLog batchReplies = true ∧ Delivery.responses repoLog repoReplies = true ∧
+    Delivery.responses programLog programReplies = true :=
+  ⟨codex_responses,vim_responses,sublime_responses,handoff_responses,move_responses,batch_responses,
+    repository_replies,program_replies⟩
+
+theorem refused_empty :
+    Delivery.parse (include_str "data/vim-refusal0") = some (Delivery.denied 2 1) ∧
+    Delivery.parse (include_str "data/vim-refusal1") = some (Delivery.denied 4 2) ∧
+    Delivery.parse (include_str "data/handoff-refusal0") = some (Delivery.denied 1 1) ∧
+    Delivery.parse (include_str "data/batch-refusal0") = some (Delivery.denied 1 0) ∧
+    Delivery.parse (include_str "data/batch-refusal1") = some (Delivery.denied 5 3) ∧
+    Delivery.parse (include_str "data/repository-refusal0") = some (Delivery.denied 1 1) ∧
+    Delivery.parse (include_str "data/program-refusal0") = some (Delivery.denied 1 1) := by
+  decide +kernel
+
+theorem missing_reply :
+    Delivery.responses moveLog moveReplies.tail = false ∧
+    Delivery.responses moveLog (moveReplies ++ moveReplies) = false := by
+  have n : moveReplies.length = 5 := by decide +kernel
+  have m : moveLog.entries.length = 5 := by decide +kernel
+  constructor <;> apply Bool.eq_false_iff.mpr <;> intro ok <;>
+    have h := Delivery.lengths ok <;> simp [n,m] at h
+
+theorem wrong_answer :
+    Delivery.responses codexLog ((include_str "data/vim-refusal0") :: codexReplies.tail) = false := by
+  decide +kernel
+
+/-- Reconstruct the two original read responses for the actual move,
+including the null result attesting absence of the destination. -/
+def movePrefix := moveLog.entries.take 2
+def moveRequest := entry (include_str "data/move-e2")
+
+def hadReply (file : Object) : Prop :=
+  ∃ before e after a p raw q r, movePrefix = before ++ e :: after ∧
+    e.port = moveRequest.port ∧ Mount.packet e.raw = some a ∧ a.action = .read file.key ∧
+    moveReplies = p ++ raw :: q ∧ p.length = before.length ∧ Delivery.parse raw = some r ∧
+    r.id = a.id ∧ r.ok = true ∧ r.result = .file file.key file.version (Lineage.bytes file)
+
+theorem shown {xs file}
+    (obs : (Chain.run moveLog.scope xs).map (fun s => decide (file ∈ s.objects)) = some true) :
+    Lineage.observed moveLog.scope xs file := by
+  obtain ⟨s,path,mem⟩ := Option.map_eq_some_iff.mp obs
+  exact ⟨s,path,of_decide_eq_true mem⟩
+
+theorem readAtMove (original changed : Object)
+    (prior : Lineage.observed moveLog.scope movePrefix original)
+    (last : Lineage.observed moveLog.scope (movePrefix ++ [moveRequest]) changed)
+    (key : changed.key = original.key) (diff : changed ≠ original) : hadReply original := by
+  have cut : moveLog.entries = movePrefix ++ moveRequest :: moveLog.entries.drop 3 := rfl
+  obtain ⟨_,_,⟨xs,e,ys,a,seq,port,raw,act,_,present⟩,_⟩ :=
+    Lineage.explained move cut prior last key diff
+  obtain ⟨p,msg,q,r,reply⟩ := present moveReplies move_responses
+  exact ⟨xs,e,ys,a,p,msg,q,r,seq,port,raw,act,reply⟩
+
+theorem move_reads :
+    hadReply ⟨"src/notes.txt",0,moveStart⟩ ∧
+    hadReply ⟨"archive/notes.txt",0,Workspace.vacant⟩ := by
+  constructor
+  · apply readAtMove _ ⟨"src/notes.txt",1,Workspace.vacant⟩ <;>
+      first | rfl | apply shown; decide +kernel | decide +kernel
+  · apply readAtMove _ ⟨"archive/notes.txt",1,moveEnd⟩ <;>
+      first | rfl | apply shown; decide +kernel | decide +kernel
+
+/-- Both sides of the actual cross-directory move have one common
+responsible packet, even when compared with every other position. -/
+def onlyMove (old new : Object) : Prop :=
+  Serial.ChangeAt moveLog movePrefix moveRequest old new ∧
+  ∀ xs e u v, Serial.ChangeAt moveLog xs e u v → u.key = old.key →
+    u.version = old.version → xs = movePrefix ∧ e = moveRequest
+
+theorem onceAtMove (original changed : Object)
+    (prior : Lineage.observed moveLog.scope movePrefix original)
+    (last : Lineage.observed moveLog.scope (movePrefix ++ [moveRequest]) changed)
+    (key : changed.key = original.key) (diff : changed ≠ original) : onlyMove original changed := by
+  have one : Serial.ChangeAt moveLog movePrefix moveRequest original changed :=
+    ⟨⟨moveLog.entries.drop 3,rfl⟩,prior,last,key,diff⟩
+  refine ⟨one,?_⟩
+  intro xs e u v other same ver
+  exact Serial.unique_change move other one same.symm ver.symm
+
+theorem move_unique :
+    onlyMove ⟨"src/notes.txt",0,moveStart⟩ ⟨"src/notes.txt",1,Workspace.vacant⟩ ∧
+    onlyMove ⟨"archive/notes.txt",0,Workspace.vacant⟩ ⟨"archive/notes.txt",1,moveEnd⟩ := by
+  constructor <;> apply onceAtMove <;> first | rfl | apply shown; decide +kernel | decide +kernel
+
+def codexRead := entry (include_str "data/handoff-e0")
+def vimRead := entry (include_str "data/handoff-e1")
+
+/-- The measured handoff retires the first port for all successful
+continuations, including continuations other than the recorded suffix. -/
+theorem handoff_retired (tail : List Entry) (t : Chain.State)
+    (run : Chain.run handoffLog.scope (codexRead :: vimRead :: tail) = some t) :
+    codexRead.port < t.port := by
+  have prior : (Chain.run handoffLog.scope [codexRead]).map
+      (fun s => decide (s.port = codexRead.port ∧ vimRead.port = s.tape.length)) = some true := by
+    decide +kernel
+  obtain ⟨s,start,info⟩ := Option.map_eq_some_iff.mp prior
+  obtain ⟨eq,fresh⟩ := of_decide_eq_true info
+  rw [← eq]
+  exact Serial.retired (ys := tail) start (by simp) fresh run
+
+theorem wrong_handoff :
+    let replacement := {entry (include_str "data/handoff-e2") with port := codexRead.port}
+    let changed := codexRead :: vimRead :: replacement :: (handoffLog.entries.drop 3)
+    Chain.check {handoffLog with entries := changed} = false := by decide +kernel
+
+end AgentGuard.L1.Runtime.ManagedObservation

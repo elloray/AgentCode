@@ -8,6 +8,8 @@
 
 原始工作区只用于初始化。导入后，即使原文件发生变化，受管资源仍然是私有副本。运行时不会将结果覆盖回原目录。普通 `exec`、钩子、IDE、SDK、Codex CLI 和其他同账号进程有各自的权限边界。将它们当作本部署的一部分需要各自的隔离与精化证明。
 
+从受管入口运行 Codex、Vim、Sublime Text 或 clangd 时，请使用[受管工作区手册](l1-managed.zh-CN.md)和[分项验收记录](l1-managed-plan.zh-CN.md)。下文的独立 JavaScript 工作进程和低层协议可单独验证。它们没有受管工作区的多文件可见性和项目用例门槛，不能把这些低层入口直接交给客户。
+
 ## 从源码复现
 
 需要 Python 3.11 或以上、与 `kernel/lean-toolchain` 匹配的 Lean、Lake、`leanexport`、`nanoda_bin`、`leanchecker`、`lean4lean`，以及包含 JavaScriptCore、Git、Python 3 和 Clang 的 Apple 开发工具。Cargo 必须能从本机缓存按锁文件离线构建。请在受信源码副本的根目录运行。以下示例仅操作新目录及本地 Git 接收端。
@@ -61,6 +63,14 @@ Agent 文件是一个求值后得到函数的 JavaScript 表达式。每次调�
 | `{"op":"stop"}` | 修改后需要当前版本的测试通过。停止后新请求被拒绝，才可导出到新目录。 |
 
 强制更新仅接受独立操作员的 `approve --branch <分支> --expect-head <当前头>`，同时需要相同的 `--store`、`--anchor` 和构建引用。审批与分支及当前发布对象绑定，编辑或发布后失效。客户端没有审批命令。能调用操作员 CLI 的主体属于管理权限域，不能把这个入口再交给 Agent。
+
+### 受控客户端通道（L1.11）与权限拓扑检查
+
+除内置 JavaScript 工作进程外，受测发行包还提供三种操作员接口。
+
+- `l1 serve --expect-head <头> --socket <新路径> --allow-peer-pid <PID> [--timeout-secs <1..300>]`：在操作者独占且无组或其他访问权限的目录中建立 `0600` 的 Unix 域套接字。必须指定已认证进程的 PID，通过 macOS `getpeereid` 和 `LOCAL_PEERPID` 直接由内核核验对端 UID/PID（拒绝自冒充或非授权对端），不向对端泄露可信 `head`、`port` 或 `epoch`。请求必须携带严格递增的整数 `id`、`revision` 与本地动作（仅允许 `read`/`edit`/`test`/`stop`，禁止 `push`/`fetch`），单连接最多 256 次尝试，闲置超时立即关闭套接字并释放卷锁（若已写入 `pending` 则保持冻结），最终仅向操作员标准输出返回最新可信 `head` 与对端身份摘要。
+- `l1 client --expect-head <头> [--timeout-secs <1..300>]`：面向可信操作员代理的受控标准输入/输出管道，同样经由 [Lean 双重解码与连接状态机](../kernel/AgentGuard/L1/Runtime/Client.lean) 校验 `port`、单调 `minId`、尝试上限和原始字节绑定。
+- `l1 check-topology --expect-build <构建摘要> --manifest <拓扑.json>`：对照 [跨阶段权限图定理](../kernel/AgentGuard/L1/Runtime/Topology.lean) 检查七类权限的传递闭合性，拒绝任何可将根权限传递至不可信主体的配置并输出反例路径。
 
 工作进程只能在消息管道上提出请求。工作进程和内核使用不同的通道。内核消息由监管程序形成，绑定当前会话、连接端口和序号。控制台审批入口归操作者持有。[专用解析器](../kernel/AgentGuard/L1/Runtime/Text.lean)限制 16 层递归、每个容器 128 项，整数限定为无符号 64 位。内核的单条消息上限为 8 MiB，每次进程最多处理 4,096 条启动后的消息。未完整结束的行不会获得许可。
 

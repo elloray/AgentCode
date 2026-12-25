@@ -1,0 +1,177 @@
+/-!
+Corollaries about accepted histories and a concrete two-client handoff.
+The offline verifier appends this file to its local ManagedObservation
+template. The selected records enter only as literal input data.
+-/
+namespace AgentGuard.L1.Runtime.ManagedObservation.Access
+open Mediation Mediation.Gateway Host Chain
+
+set_option Elab.async false
+set_option maxHeartbeats 64000000
+set_option maxRecDepth 32768
+
+/-- An original read request for this key on this connection. The checked
+history establishes that the request was accepted. -/
+def ReadPacket (q : Entry) (port : Nat) (key : String) : Prop :=
+  q.port = port ∧ ∃ a, Mount.packet q.raw = some a ∧ a.action = .read key
+
+/-- A negative result for *all* old and new objects and all proposed
+operations. The rest of the prefix and any later suffix are unrestricted.
+The hypothesis only mentions earlier raw requests, not the policy verdict
+for the new action. -/
+theorem cannot_change_unread {h : History} {xs : List Entry} {e : Entry} {old new : Object}
+    (ok : Chain.check h = true)
+    (missing : ∀ q ∈ xs, ¬ReadPacket q e.port old.key) :
+    ¬Serial.ChangeAt h xs e old new := by
+  intro change
+  obtain ⟨ys,cut⟩ := change.cut
+  have required := (Lineage.explained ok cut change.before change.after change.key change.delta).2.2.1
+  obtain ⟨before,q,after,a,split,port,raw,action,_,_⟩ := required
+  have member : q ∈ xs := by rw [split]; simp
+  exact missing q member ⟨port,a,raw,action⟩
+
+/-- A read of an earlier version never suffices for a second mutation. Locate
+the new reading request strictly *between* the two changing entries, even if
+the client is the same, unrelated keys are edited or the text was restored. -/
+theorem reread_between {h : History} {xs middle : List Entry} {e f : Entry}
+    {old revised prior final : Object}
+    (ok : Chain.check h = true)
+    (a : Serial.ChangeAt h xs e old revised)
+    (b : Serial.ChangeAt h (xs ++ e :: middle) f prior final)
+    (same : prior.key = old.key) :
+    ∃ ys q zs, middle = ys ++ q :: zs ∧ ReadPacket q f.port old.key ∧
+      Lineage.observed h.scope (xs ++ e :: ys) prior := by
+  obtain ⟨suffix,cut⟩ := b.cut
+  obtain ⟨_,_,read,t,_,_,_,path,_⟩ :=
+    Lineage.explained ok cut b.before b.after b.key b.delta
+  obtain ⟨before,q,zs,p,split,port,raw,action,seen,_⟩ := read
+  have req : ReadPacket q f.port old.key := ⟨port,p,raw,by rw [action,same]⟩
+  have rise := Serial.later_version ok a b same (by simp)
+  have late : ¬before <+: xs := by
+    intro short
+    rw [split] at path
+    obtain ⟨s,u,head,step,_⟩ := Chain.cut path
+    obtain ⟨s',head',mem⟩ := seen
+    obtain rfl := Option.some.inj (head.symm.trans head')
+    obtain ⟨v,_,_,run,_,_,objects,_⟩ := Chain.each_change step
+    rw [objects] at mem
+    have stamp := congrArg Object.version (Lineage.member mem)
+    simp only [objectAt,same] at stamp
+    have value : Serial.version h.scope s old.key = prior.version := by
+      simpa only [Serial.version,run,Option.map_some,Option.getD_some] using stamp.symm
+    obtain ⟨w,_,pre,_,initial,_⟩ := Serial.endpoints ok a
+    have le := Serial.prefix_versions short head pre old.key
+    rw [value,initial] at le
+    exact (Nat.not_le.mpr rise) le
+  rcases List.append_eq_append_iff.mp split with ⟨r,rfl,tail⟩ | ⟨r,w,_⟩
+  · cases r with
+    | nil => exact (late ⟨[],by simp⟩).elim
+    | cons x ys =>
+      obtain ⟨rfl,rest⟩ := List.cons.inj tail
+      exact ⟨ys,q,zs,rest,req,seen⟩
+  · exact (late ⟨r,w.symm⟩).elim
+
+theorem no_consecutive_changes {h : History} {xs : List Entry} {e f : Entry}
+    {old revised prior final : Object}
+    (ok : Chain.check h = true) (a : Serial.ChangeAt h xs e old revised)
+    (b : Serial.ChangeAt h (xs ++ [e]) f prior final) : prior.key ≠ old.key := by
+  intro same
+  obtain ⟨ys,q,zs,split,_⟩ := reread_between (middle := []) ok a b same
+  have impossible := congrArg List.length split
+  simp at impossible
+
+def first : Entry := entry (include_str "data/program-e0")
+def second : Entry := entry (include_str "data/program-e1")
+
+private theorem first_port : first.port = 0 := by decide +kernel
+
+/-- A different payload cannot turn the first client's read into the second
+client's authority. Even the kind of operation and the later history may differ. -/
+theorem first_client_cannot_delegate {h : History} {e : Entry} {old new : Object}
+    (ok : Chain.check h = true) (next : e.port = 1) :
+    ¬Serial.ChangeAt h [first] e old new := by
+  apply cannot_change_unread ok
+  intro q mem read
+  have which := List.mem_singleton.mp mem
+  have ports := read.1
+  rw [which,first_port,next] at ports
+  cases ports
+
+private theorem position {x y q : Entry} {xs zs : List Entry}
+    (split : [x,y] = xs ++ q :: zs) (other : x.port ≠ q.port) :
+    xs = [x] ∧ q = y ∧ zs = [] := by
+  cases xs with
+  | nil =>
+    have eq : x = q := (List.cons.inj split).1
+    exact (other (congrArg Entry.port eq)).elim
+  | cons a t =>
+    obtain ⟨e,tail⟩ := List.cons.inj split
+    cases t with
+    | nil =>
+      obtain ⟨f,g⟩ := List.cons.inj tail
+      exact ⟨congrArg (fun z => [z]) e.symm, f.symm, g.symm⟩
+    | cons b more =>
+      have bad : [] = more ++ q :: zs := (List.cons.inj tail).2
+      have count := congrArg List.length bad
+      simp at count
+
+private theorem second_packet :
+    Mount.packet second.raw = some ⟨2,1,.read "scripts/live/relay.py"⟩ := by decide +kernel
+
+private theorem content : Lineage.bytes originalCode = some programStart := by decide +kernel
+
+/-- The witness is forced to be the *second* successful request and its
+corresponding public response, even if a different valid reply list is given.
+The initial Codex read does not suffice. -/
+theorem precise_read :
+    second.port = 1 ∧ Lineage.observed programLog.scope [first] originalCode ∧
+    ∀ rs, Delivery.responses programLog rs = true → ∃ r,
+      (rs[1]?).bind Delivery.parse = some r ∧ r.id = 2 ∧ r.ok = true ∧
+      r.result = .file "scripts/live/relay.py" 0 (some programStart) := by
+  obtain ⟨before,q,after,a,split,port,packet,_,seen,replies⟩ := program_authority.2.1
+  change [first,second] = before ++ q :: after at split
+  have other : first.port ≠ q.port := by rw [first_port,port]; decide
+  obtain ⟨rfl,rfl,rfl⟩ := position split other
+  rw [second_packet] at packet
+  obtain rfl := Option.some.inj packet
+  refine ⟨port,seen,?_⟩
+  intro rs valid
+  obtain ⟨p,raw,tail,r,eq,len,parsed,id,allowed,payload⟩ := replies rs valid
+  have one : p.length = 1 := len
+  have singleton : ∃ head, p = [head] := by
+    cases p with
+    | nil => cases one
+    | cons hd rest =>
+      have empty : rest = [] := by simpa using one
+      exact ⟨hd,by rw [empty]⟩
+  obtain ⟨head,rfl⟩ := singleton
+  rw [content] at payload
+  refine ⟨r,?_,id,allowed,payload⟩
+  rw [eq]
+  exact parsed
+
+theorem actual_reply :
+    ∃ r, Delivery.parse (include_str "data/program-r1") = some r ∧
+      r.id = 2 ∧ r.ok = true ∧
+      r.result = .file "scripts/live/relay.py" 0 (some programStart) := by
+  exact precise_read.2.2 programReplies program_replies
+
+/-- The concrete edit has a unique target frame, cannot be replayed after its
+commit and satisfies the very same nine intent clauses at its actual position. -/
+theorem actual_permission :
+    ∃ s ans f v, Chain.run programLog.scope programPrefix = some s ∧
+      Mount.compute (Chain.context programLog.scope s programEdit) = some ans ∧
+      (ans.frames.filterMap Workspace.target).count originalCode.key = 1 ∧ f ∈ ans.frames ∧
+      f.port = 1 ∧ f.source = .guest (.edit "scripts/live/relay.py" 0 programEnd) ∧
+      replay programLog.scope.setup (s.tape ++ ans.frames) = some v ∧
+      (∀ j, Workspace.validate programLog.scope.setup v j ans.frames = none) ∧
+      ∃ l r u, ans.frames = l ++ f :: r ∧ replay programLog.scope.setup (s.tape ++ l) = some u ∧
+        Project.Intent.Permitted (history u.gate.monitor) (describe (f.base+1) f.input) := by
+  have c := program_authority.1
+  obtain ⟨ys,cut⟩ := c.cut
+  obtain ⟨_,_,_,s,ans,f,v,path,plan,once,member,port,src,res,used,allowed⟩ :=
+    Lineage.explained program cut c.before c.after c.key c.delta
+  have actor : programEdit.port = 1 := by decide +kernel
+  exact ⟨s,ans,f,v,path,plan,once,member,port.trans actor,src,res,used,allowed⟩
+
+end AgentGuard.L1.Runtime.ManagedObservation.Access

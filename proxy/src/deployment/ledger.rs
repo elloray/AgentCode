@@ -1,7 +1,10 @@
 //! One protected anchor per volume. The directory locks span bootstrap,
 //! replay, dispatch, readback and publication. Replayed grants are compared
 //! but never sent to any backend. Unacknowledged I/O cannot be retried.
+mod client;
 mod transaction;
+
+pub(super) use client::{parse_pid as parse_peer_pid, parse_timeout as parse_client_timeout};
 
 use super::{
     Result, backend, ensure, files,
@@ -306,7 +309,7 @@ impl<'a> Session<'a> {
         for rec in &ledger.records {
             let frame = &rec.frame;
             let issued = kernel
-                .prepare(b, &state, frame, &state.files)?
+                .prepare(b, &state, frame, &state.files, None)?
                 .ok_or("replay refused")?;
             published.account(rec, &state, b)?;
             state = kernel.confirm(&issued, frame, &issued.files, rec.receipt.test_count())?;

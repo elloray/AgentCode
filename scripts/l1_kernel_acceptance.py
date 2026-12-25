@@ -185,6 +185,21 @@ class Kernel(unittest.TestCase):
                 self.assertEqual(result[-1]["status"],"confirmed")
                 self.assertEqual(result[-1]["files"],after)
 
+    def test_long_string_rejects_bad_suffix(self):
+        # The proof-friendly scanner must still inspect the *end* of a
+        # multi-kilobyte string, including escaped surrogate pairs.
+        read = req(0, READ)
+        text = ('{"a":"👋"}\n\\' * 340) + "marker"
+        edit = req(1, dict(EDIT, text=text))
+        raw = json.dumps(edit, ensure_ascii=True, separators=(",", ":"))
+        self.assertEqual(raw.count("marker"), 1)
+        for suffix in (r"\udfff", r"\ud800\u1234", r"\ud800\ud800", r"\u00xz", r"\#"):
+            bad = raw.replace("marker", suffix)
+            result = self.feed(read, ack(read), bad, raw)
+            self.assertEqual(result[-2:], [{"status": "fault"}] * 2)
+        valid = self.feed(read, ack(read), raw)
+        self.assertEqual(valid[-1]["frame"], edit["frame"])
+
     def test_differential_sessions(self):
         """Check each response, including file bytes and outstanding grant."""
         files = [*START, dict(START[0], key="nested/b.txt"), dict(START[0], key="AGENTS.md")]
@@ -327,6 +342,78 @@ class Kernel(unittest.TestCase):
                          req(1,dict(READ,key="missing")),req(1,EDIT))
         self.assertEqual(rows[2:5],[{"status":"denied"}]*3)
         self.assertEqual(rows[-1]["status"],"issued")
+
+    def test_managed_response_guard(self):
+        def check(op, args):
+            run = subprocess.run([KERNEL, "--l1-managed"], input=json.dumps([op, args]) + "\n",
+                                 capture_output=True, text=True, timeout=8, check=True)
+            self.assertEqual(run.stderr, "")
+            return json.loads(run.stdout)
+
+        config = dict(SETUP, hosts=[], branches=[])
+        packet = json.dumps(dict(id=9, revision=0, action=READ))
+        context = [config, [], 0, 1, packet, START, None]
+        pin = "f"*64
+        acked = [context, pin, pin, [req(0, READ)["frame"]], START]
+        yes = dict(id=9, ok=True, revision=1, stopped=False, result=START[0])
+        no = dict(yes, ok=False, revision=0, result=None)
+        self.assertIs(check("reply", [acked, json.dumps(yes)]), True)
+        self.assertIs(check("refuse", [9, 0, json.dumps(no)]), True)
+        for override in [dict(id=8), dict(revision=2), dict(stopped=True), dict(ok=False),
+                         dict(result=START[1]), dict(result=dict(START[0], text=None)),
+                         dict(result=dict(START[0], version=1)), dict(result=dict(START[0], private=True)),
+                         dict(result={"executed": 1}), dict(head=pin), dict(result=None)]:
+            self.assertIsNone(check("reply", [acked, json.dumps(dict(yes, **override))]))
+        for bad in [no | {"result": START[0]}, no | {"ok": True}, no | {"head": pin}, yes]:
+            self.assertIsNone(check("refuse", [9, 0, json.dumps(bad)]))
+        for changed in [[context, pin, "e"*64, acked[3], START],
+                        [context, pin, pin, [], START], [context, pin, pin, acked[3], AFTER]]:
+            self.assertIsNone(check("reply", [changed, json.dumps(yes)]))
+        self.assertIsNone(check("reply", [acked, json.dumps(yes)[:-1] + ',"id":9}']))
+
+    def test_client_envelope_protocol(self):
+        def client_line(port, min_id, attempts, raw, wire):
+            if not isinstance(raw, str):
+                raw = json.dumps(raw, separators=(",", ":"))
+            if not isinstance(wire, str):
+                wire = json.dumps(wire, separators=(",", ":"))
+            return "client " + json.dumps([port, min_id, attempts, raw, wire], separators=(",", ":"))
+
+        read_raw = {"id": 1, "revision": 0, "action": READ}
+        read_wire = req(0, READ)
+        edit_raw = {"id": 2, "revision": 1, "action": EDIT}
+        edit_wire = req(1, EDIT)
+        rows = self.feed(
+            client_line(0, 1, 0, read_raw, read_wire),
+            ack(read_wire),
+            client_line(0, 2, 1, edit_raw, edit_wire),
+            ack(edit_wire, AFTER),
+        )
+        self.assertEqual([r["status"] for r in rows], ["issued", "confirmed", "issued", "confirmed"])
+        self.assertEqual(rows[3]["files"], AFTER)
+
+        # Every malformed, replayed, over-limit, mismatched, or non-local envelope must fail closed.
+        push_action = {"op": "push", "branch": "main", "force": False}
+        fetch_action = {"op": "fetch", "host": "docs.rs"}
+        bad_lines = [
+            client_line(0, 2, 0, read_raw, read_wire),  # replayed id < minId
+            client_line(0, 1, 256, read_raw, read_wire),  # over attempt cap
+            client_line(0, 1, 0, {"id": 1, "revision": 0, "action": push_action}, req(0, push_action)),
+            client_line(0, 1, 0, {"id": 1, "revision": 0, "action": fetch_action}, req(0, fetch_action)),
+            client_line(1, 1, 0, read_raw, read_wire),  # port mismatch
+            client_line(0, 1, 0, {"id": (1 << 64) - 1, "revision": 0, "action": READ}, read_wire),
+            client_line(0, 1, 0, {"id": 1, "revision": 1, "action": READ}, read_wire),  # revision mismatch
+            client_line(0, 1, 0, r'{"id":1,"i\u0064":1,"revision":0,"action":{"op":"read","key":"work.txt"}}', read_wire),
+            client_line(0, 1, 0, {"id": 1, "revision": 0, "action": READ, "port": 0}, read_wire),
+            client_line(0, 1, 0, {"id": 1, "revision": 0, "action": READ}, req(0, EDIT)),  # action mismatch
+            "client [0,1,0]",
+        ]
+        boot = json.dumps(BOOT, separators=(",", ":"))
+        for bad in bad_lines:
+            p = subprocess.run([KERNEL, "--l1-runtime"], input=boot + "\n" + bad + "\n",
+                               text=True, capture_output=True, timeout=8)
+            self.assertNotEqual(p.returncode, 0, bad)
+            self.assertNotIn('"issued"', p.stdout, bad)
 
 
 if __name__ == "__main__":

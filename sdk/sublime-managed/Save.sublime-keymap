@@ -1,0 +1,4 @@
+[
+  {"keys":["super+s"],"command":"agent_code_save",
+   "context":[{"key":"setting.agentcode_l1","operator":"equal","operand":true}]}
+]

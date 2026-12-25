@@ -1,0 +1,23 @@
+;; Only a disposable working directory and the private local Responses listener.
+(version 1)
+(deny default)
+(allow process-exec (literal (param "AGENT")))
+(allow sysctl-read)
+;; Codex checks its managed preference domain at startup. Denial silently
+;; selects defaults in some releases. The launcher also checks the provider.
+(allow ipc-posix-shm-read-data (ipc-posix-name (param "USER_PREFS") "apple.cfprefs.daemonv1"))
+(allow mach-lookup (global-name "com.apple.cfprefsd.agent")
+  (global-name "com.apple.cfprefsd.daemon") (local-name "com.apple.cfprefsd.agent"))
+(allow user-preference-read (preference-domain "com.openai.codex"))
+(allow file-read* file-map-executable
+  (literal "/") (subpath "/System/Library") (subpath "/System/Cryptexes")
+  (subpath "/System/Volumes/Preboot/Cryptexes") (subpath "/usr/lib") (subpath "/usr/share")
+  (subpath "/Library/Apple") (subpath "/private/var/db/timezone")
+  (literal "/private/etc/localtime") (literal (param "AGENT")))
+(allow file-read-metadata
+  (literal "/private") (literal "/private/tmp") (literal "/etc") (literal "/private/etc")
+  (literal "/private/etc/codex") (literal "/Applications/ChatGPT.app")
+  (literal "/dev") (literal "/usr") (literal "/Applications"))
+(allow file-read* file-write* (subpath (param "SCRATCH")) (literal "/dev/null"))
+(allow file-read* (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/zero"))
+(allow network-outbound (remote tcp (param "MODEL")))

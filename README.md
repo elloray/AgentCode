@@ -6,6 +6,8 @@ Define your own tool contracts, business rules and metarules. Lean 4 checks the 
 
 The [L1.6–L1.10 plan](docs/l1-deployment-plan.zh-CN.md) and [deployment guide](docs/l1-runtime.zh-CN.md) cover a separate measured macOS package. It runs JavaScript agents in a confined process and checks the managed volume, test receipts and private Git refs. Its guarantees apply only to that deployment.
 
+For Codex App Server, Vim, Sublime Text and Apple's clangd, see the [L1.11–L1.16 plan](docs/l1-managed-plan.zh-CN.md) and [managed workspace guide](docs/l1-managed.zh-CN.md). The [macOS launcher](scripts/l1_workspace.py) creates confined client instances and a private, versioned volume. The [VS Code provider](sdk/vscode-managed/README.md) has a Node contract test only. Ordinary desktop sessions and the source directory retain their existing permissions.
+
 ## Try it in this repository
 
 ```sh

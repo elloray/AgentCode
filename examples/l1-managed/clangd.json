@@ -1,0 +1,8 @@
+{
+  "files": ["AGENT-PROTOCOL.md", "src/sample.c"],
+  "vacant": ["docs/notes.txt", "archive/notes.txt"],
+  "tests": [
+    {"kind":"clangd","key":"src/sample.c"},
+    {"kind":"text","key":"src/sample.c","expected":"int main() { return 0; }\n"}
+  ]
+}

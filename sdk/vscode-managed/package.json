@@ -1,0 +1,21 @@
+{
+  "name": "agentcode-l1-managed",
+  "displayName": "AgentCode L1 Managed Workspace",
+  "publisher": "agentcode",
+  "version": "0.1.0",
+  "private": true,
+  "engines": { "vscode": "^1.89.0" },
+  "main": "./extension.cjs",
+  "extensionKind": ["workspace"],
+  "activationEvents": ["onFileSystem:guard"],
+  "capabilities": {
+    "virtualWorkspaces": { "supported": true },
+    "untrustedWorkspaces": { "supported": false }
+  },
+  "contributes": {
+    "commands": [
+      { "command": "agentcode.l1.test", "title": "AgentCode L1 Run project tests" },
+      { "command": "agentcode.l1.stop", "title": "AgentCode L1 Seal tested snapshot" }
+    ]
+  }
+}

@@ -1,0 +1,7 @@
+[
+  {"caption":"AgentCode L1 — Save managed buffer","command":"agent_code_save"},
+  {"caption":"AgentCode L1 — Load current version","command":"agent_code_reload"},
+  {"caption":"AgentCode L1 — Check with clangd","command":"agent_code_check"},
+  {"caption":"AgentCode L1 — Run project tests","command":"agent_code_test"},
+  {"caption":"AgentCode L1 — Seal tested snapshot and exit","command":"agent_code_stop"}
+]

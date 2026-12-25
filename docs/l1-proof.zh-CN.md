@@ -8,6 +8,8 @@
 
 对于从初态成功重放的任意有限前缀，Lean 证明每次派发都满足派发前的独立规则语义，即使尚未收到回执。系统保留在途票据，阻止释放、重发、开始下一次操作和正常结束。需要原操作的真实回执才能继续。缺少回执时会持续阻塞。**L1 保证的是执行安全性。任务能否完成须另行评估。**
 
+[L1.11 至 L1.16](l1-managed-plan.zh-CN.md)进一步核对客户连接、跨文件快照、项目测试、本地发布以及七段真实客户端会话。受管历史的组合结论见 [Chain.end_to_end 和 publication_provenance](../kernel/AgentGuard/L1/Runtime/Chain.lean)，同一版本在整个会话中只能用作一次变更的前值，证明见 [Serial.unique_change 和 one_use](../kernel/AgentGuard/L1/Runtime/Serial.lean)。实机范围见[接入手册](l1-managed.zh-CN.md)。
+
 ## 从本仓库复现
 
 下面的例子在仓库根目录执行。它使用新建的临时宿主目录和独立密钥，读取本仓库的 README，正常结束并按刚取得的日志头重验。示例不会安装钩子或替换已有密钥。临时目录含测试密钥，请按私有数据保管。

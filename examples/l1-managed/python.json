@@ -1,0 +1,9 @@
+{
+  "files": ["AGENT-PROTOCOL.md", "src/add.py"],
+  "vacant": [],
+  "tests": [
+    {"kind":"python","key":"src/add.py","function":"add","args":[7,4],"expected":11},
+    {"kind":"python","key":"src/add.py","function":"add","args":[-5,2],"expected":-3},
+    {"kind":"python","key":"src/add.py","function":"add","args":[0,-6],"expected":-6}
+  ]
+}
