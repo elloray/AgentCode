@@ -1,12 +1,6 @@
 # 通用行为规范示例（`AGENTS.md`）
 
-领域无关的 Agent 行为规范（适用于 Coding / 浏览器 / 办公 / 任意 MCP 与自研 WorkAgent）。
-所有规范统一编译为 6 类通用规则原语，由 Lean 4 增量内核 O(1) 强制校验（定理 `checkFast_eq_allowed` 证明与全量日志规范 100% 等价，0 `sorry`）：
-
-- 规则与状态保存在模型上下文之外，上下文压缩或幻觉不会丢规则；
-- 只有真实执行成功的调用才记作前置证据（失败调用不算数）；
-- 支持通过双向 MCP 代理、Claude Code / Cursor / Gemini CLI Hook 或 `protocol-serve` 接入；
-- 事后随时可用 `agents-lean verify` / `agents-lean report` 离线重放并生成逐条规范合规证明书。
+下列配置由 Lean 4 展开和检查。可使用同目录的 `trace.sample.json` 验证预期行为。
 
 ```agent-protocol
 # 1. 可选内置预设（直接展开为同一套通用规则 IR）
@@ -76,7 +70,7 @@ alias: write_file -> Write
 常用命令：
 ```sh
 agents-lean check                                 # Lean 4 静态规则审计（查死锁/重名/不可达状态）
-agents-lean status                                # 查看当前 O(1) 状态与抗压缩锚点
+agents-lean status                                # 查看当前增量状态与抗压缩锚点
 agents-lean simulate --agents-md examples/AGENTS.protocol.md --trace examples/trace.sample.json
 agents-lean verify                                # 离线校验 SHA-256 哈希链并用 Lean 逐条重放
 agents-lean report --format html --out cert.html

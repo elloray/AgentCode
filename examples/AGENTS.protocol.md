@@ -1,12 +1,6 @@
 # Universal Protocol Rules Example (`AGENTS.md`)
 
-Domain-independent behavior protocols for ANY agent (Coding, Browser, Office/WorkAgent, MCP),
-enforced in O(1) by the compiled Lean 4 kernel (`kernel/AgentGuard/Protocol.lean`, proven
-equivalent to full-history semantics by `theorem checkFast_eq_allowed`, 0 `sorry`).
-
-Rules live outside the model's prompt context — context compaction or hallucination can
-never drop them, failed calls never count as evidence (`witness_ok`), and every decision
-is replayable offline with `agents-lean verify` / `agents-lean report`.
+The compiled Lean 4 kernel expands these rules. Run `simulate` with the adjacent `trace.sample.json` to check the example decisions.
 
 ```agent-protocol
 # Optional built-in presets (compiled into the exact same Universal Rule IR)
@@ -77,7 +71,7 @@ alias: write_file -> Write
 Useful commands:
 ```sh
 agents-lean check                                 # Static Lean 4 audit (deadlocks, dup IDs, unreachable states)
-agents-lean status                                # Live O(1) state summary & context anchor
+agents-lean status                                # Incremental state summary and context anchor
 agents-lean simulate --agents-md examples/AGENTS.protocol.md --trace examples/trace.sample.json
 agents-lean verify                                # Offline SHA-256 + Lean 4 replay
 agents-lean report --format html --out cert.html

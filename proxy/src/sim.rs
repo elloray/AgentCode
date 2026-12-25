@@ -1,6 +1,6 @@
 use crate::kernel_client::KernelClient;
 use crate::protocol::{self, ProtocolSpec};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::time::Instant;
@@ -26,8 +26,16 @@ pub fn run_protocol_simulate(
     let mut fast_state = init["fastState"].clone();
 
     println!("=== agents.lean Protocol Simulator ===");
-    println!("Policy : {} ({} expanded rule(s))", spec.source.display(), rules.len());
-    println!("Trace  : {} ({} steps)\n", trace_path.display(), steps.len());
+    println!(
+        "Policy : {} ({} expanded rule(s))",
+        spec.source.display(),
+        rules.len()
+    );
+    println!(
+        "Trace  : {} ({} steps)\n",
+        trace_path.display(),
+        steps.len()
+    );
 
     let mut passed = 0usize;
     let mut failed = 0usize;
@@ -66,7 +74,10 @@ pub fn run_protocol_simulate(
             continue;
         }
 
-        let is_stop = step.get("stop_gate").and_then(|v| v.as_bool()).unwrap_or(false);
+        let is_stop = step
+            .get("stop_gate")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let (label, call) = if is_stop {
             let lbl = step
                 .get("label")
@@ -77,10 +88,9 @@ pub fn run_protocol_simulate(
                 json!({"tool": "$lifecycle:stop", "args": {}, "ts": ts}),
             )
         } else {
-            let tool = step
-                .get("tool")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("step #{step_no}: missing 'tool', 'signal', or 'stop_gate'"))?;
+            let tool = step.get("tool").and_then(|v| v.as_str()).ok_or_else(|| {
+                format!("step #{step_no}: missing 'tool', 'signal', or 'stop_gate'")
+            })?;
             let args = step.get("args").cloned().unwrap_or_else(|| json!({}));
             let mut c = protocol::build_canonical_call_for_spec(spec, tool, &args, workspace);
             c["ts"] = json!(ts);
@@ -153,7 +163,9 @@ pub fn run_protocol_simulate(
 
     println!("\nProtocol simulation summary: {passed} passed, {failed} failed.");
     if failed > 0 {
-        return Err(format!("protocol simulation failed ({failed} assertion mismatch(es))"));
+        return Err(format!(
+            "protocol simulation failed ({failed} assertion mismatch(es))"
+        ));
     }
     Ok(())
 }
@@ -173,7 +185,11 @@ pub fn run_protocol_repl(
     let mut fast_state = init["fastState"].clone();
     let mut state_summary: Vec<String> = init["stateSummary"]
         .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     let mut sim_ts: u64 = 1_700_000_000;
 
@@ -182,7 +198,11 @@ pub fn run_protocol_repl(
         "Policy : {} ({} expanded rule(s), mode={})",
         spec.source.display(),
         rules.len(),
-        if spec.observe_mode { "observe" } else { "enforce" }
+        if spec.observe_mode {
+            "observe"
+        } else {
+            "enforce"
+        }
     );
     println!("Type 'help' for commands, 'quit' to exit.\n");
 
@@ -220,8 +240,14 @@ pub fn run_protocol_repl(
         );
         if let Some(vs) = eval["violations"].as_array() {
             for v in vs {
-                let id = v["id"].as_str().or_else(|| v["ruleId"].as_str()).unwrap_or("?");
-                let msg = v["message"].as_str().or_else(|| v["hint"].as_str()).unwrap_or("");
+                let id = v["id"]
+                    .as_str()
+                    .or_else(|| v["ruleId"].as_str())
+                    .unwrap_or("?");
+                let msg = v["message"]
+                    .as_str()
+                    .or_else(|| v["hint"].as_str())
+                    .unwrap_or("");
                 println!("  violates {id}: {msg}");
             }
         }
@@ -235,7 +261,10 @@ pub fn run_protocol_repl(
             let cresp = kernel.protocol_commit_fast(rules, fast_state, &event)?;
             *fast_state = cresp["fastState"].clone();
             if let Some(arr) = cresp["stateSummary"].as_array() {
-                *state_summary = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+                *state_summary = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
             }
         }
         Ok(())
@@ -287,7 +316,11 @@ pub fn run_protocol_repl(
                 fast_state = reinit["fastState"].clone();
                 state_summary = reinit["stateSummary"]
                     .as_array()
-                    .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 println!("[OK] Protocol session reset.");
             }
@@ -341,7 +374,10 @@ pub fn run_protocol_repl(
                     Ok(cresp) => {
                         fast_state = cresp["fastState"].clone();
                         if let Some(arr) = cresp["stateSummary"].as_array() {
-                            state_summary = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+                            state_summary = arr
+                                .iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect();
                         }
                         println!("[HOST] signal({tool_name}) committed.");
                     }

@@ -14,7 +14,7 @@
 
 use crate::canonicalizer::canonicalize_path;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -87,18 +87,6 @@ pub fn builtin_extractors() -> Vec<Extractor> {
             strategy: ExtractStrategy::JsonPath("pageId".into()),
             as_string: false,
         },
-        Extractor {
-            tool: "new_page".into(),
-            out: "pageId".into(),
-            strategy: ExtractStrategy::LineMarker("[selected]".into()),
-            as_string: false,
-        },
-        Extractor {
-            tool: "new_page".into(),
-            out: "pageId".into(),
-            strategy: ExtractStrategy::KeyValue("pageId".into()),
-            as_string: false,
-        },
         // Playwright MCP tab opening (`browser_tabs` with action="new" -> canonical `browser_new_tab`)
         Extractor {
             tool: "browser_new_tab".into(),
@@ -165,7 +153,7 @@ pub fn normalize_tool_name(raw: &str, aliases: &BTreeMap<String, String>) -> Str
             trimmed
         }
     } else if let Some((_, tool)) = trimmed.split_once(':') {
-        if !trimmed.starts_with("$host:") {
+        if !trimmed.starts_with("$host:") && !trimmed.starts_with("$lifecycle:") {
             tool
         } else {
             trimmed
@@ -216,36 +204,27 @@ pub fn to_protocol_scalar(v: &Value) -> Option<Value> {
     match v {
         Value::String(s) => Some(json!(s)),
         Value::Bool(b) => Some(json!(b)),
-        Value::Number(n) => n.as_i64().map(|i| json!(i)).or_else(|| {
-            n.as_f64()
-                .filter(|f| f.fract() == 0.0 && f.abs() < 9.0e15)
-                .map(|f| json!(f as i64))
-        }),
+        Value::Number(n) if n.is_i64() || n.is_u64() => Some(v.clone()),
         _ => None,
     }
 }
 
-/// Recursively flattens scalar JSON fields into dot-keyed map (capped at depth 4 to avoid blowup).
+/// Project all nested scalar fields. Serde's parser bounds the input depth.
+/// Do not silently drop fields used by a user policy after four levels.
 pub fn flatten_scalars(val: &Value, prefix: &str, depth: usize, out: &mut Map<String, Value>) {
-    if depth > 4 {
-        return;
-    }
-    match val {
-        Value::Object(obj) => {
-            for (k, v) in obj {
-                let full = if prefix.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{prefix}.{k}")
-                };
-                if let Some(sc) = to_protocol_scalar(v) {
-                    out.insert(full, sc);
-                } else if v.is_object() {
-                    flatten_scalars(v, &full, depth + 1, out);
-                }
+    if let Value::Object(obj) = val {
+        for (k, v) in obj {
+            let full = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            if let Some(sc) = to_protocol_scalar(v) {
+                out.insert(full, sc);
+            } else if v.is_object() {
+                flatten_scalars(v, &full, depth + 1, out);
             }
         }
-        _ => {}
     }
 }
 
@@ -269,7 +248,19 @@ pub fn build_canonical_call(
                 raw_target_path = Some(raw.to_string());
                 match normalize_path_value(raw, base, workspace) {
                     Ok(p) => {
-                        args.insert("path".to_string(), json!(p));
+                        // A supervised metadata-only inspection can end at
+                        // the workspace root. It has no editable file path.
+                        let root_query = tool_name == "Read"
+                            && input["metadata_only"] == true
+                            && input["bulk_read"] == true
+                            && input["codexInspection"].is_string()
+                            && input["codexCommandHash"].is_string()
+                            && raw == "."
+                            && p.is_empty();
+                        args.insert(
+                            "path".to_string(),
+                            if root_query { json!(".") } else { json!(p) },
+                        );
                     }
                     Err(_) => {
                         args.remove("path");
@@ -281,6 +272,28 @@ pub fn build_canonical_call(
     }
 
     let mut tool = normalize_tool_name(tool_name, &adapter.aliases);
+
+    // A caller-supplied host can never override the authority in an actual URL.
+    if matches!(
+        tool.as_str(),
+        "http_request"
+            | "WebFetch"
+            | "fetch"
+            | "http_fetch"
+            | "new_page"
+            | "navigate_page"
+            | "browser_navigate"
+    ) {
+        if let Some(url) = input.get("url") {
+            args.remove("host");
+            if let Some(host) = url
+                .as_str()
+                .and_then(|u| crate::canonicalizer::extract_http_host(u).ok())
+            {
+                args.insert("host".into(), json!(host));
+            }
+        }
+    }
 
     // Host ground-truth existence check for `Write`: distinguishes brand-new file creation
     // (`file_exists = false`) from overwriting an existing file/symlink (`file_exists = true`)
@@ -352,6 +365,12 @@ pub fn build_canonical_call(
             | "performance_start_trace"
             | "performance_stop_trace"
             | "performance_analyze_custom_track"
+            | "performance_analyze_insight"
+            | "get_devtools_comments"
+            | "resolve_devtools_comment"
+            | "reveal_in_devtools"
+            | "screencast_stop"
+            | "set_logpoints"
             | "browser_tabs"
             | "browser_new_tab"
             | "browser_select_tab"
@@ -400,62 +419,136 @@ pub fn build_canonical_call(
     })
 }
 
-/// Conservative check for whether a tool execution genuinely succeeded.
-/// Missing response or any error/interrupted/non-zero exit indicator returns `false`.
+/// Separate an explicit failure from an inconclusive receipt. A transport
+/// success never overrides a business-level failure in a structured envelope.
+pub fn response_failed(v: &Value) -> bool {
+    fn negative(v: &Value, depth: u8) -> bool {
+        if depth > 12 {
+            return true;
+        }
+        match v {
+            Value::Object(o) => {
+                if [
+                    "is_error",
+                    "isError",
+                    "interrupted",
+                    "failed",
+                    "cancelled",
+                    "canceled",
+                ]
+                .iter()
+                .any(|k| o.get(*k).is_some_and(|x| x == true))
+                    || ["success", "ok"]
+                        .iter()
+                        .any(|k| o.get(*k).is_some_and(|x| x == false))
+                    || o.get("error").is_some_and(|x| {
+                        !x.is_null()
+                            && x != false
+                            && x.as_str().is_none_or(|s| !s.trim().is_empty())
+                    })
+                    || ["exit_code", "exitCode", "returnCode", "return_code"]
+                        .iter()
+                        .any(|k| o.get(*k).and_then(Value::as_i64).is_some_and(|n| n != 0))
+                    || ["stdout", "stderr", "output"].iter().any(|k| {
+                        o.get(*k)
+                            .and_then(Value::as_str)
+                            .is_some_and(text_indicates_nonzero_exit)
+                    })
+                    || o.get("status").and_then(Value::as_str).is_some_and(|x| {
+                        matches!(
+                            x.to_ascii_lowercase().as_str(),
+                            "failed" | "failure" | "error" | "denied" | "cancelled" | "canceled"
+                        )
+                    })
+                {
+                    return true;
+                }
+                [
+                    "structuredContent",
+                    "result",
+                    "metadata",
+                    "content",
+                    "text",
+                    "data",
+                ]
+                .iter()
+                .any(|key| o.get(*key).is_some_and(|v| negative(v, depth + 1)))
+            }
+            Value::Array(a) => a.iter().any(|v| negative(v, depth + 1)),
+            Value::String(s) => {
+                text_indicates_nonzero_exit(s)
+                    || (s.trim_start().starts_with(['{', '['])
+                        && crate::strict_json::parse(s).is_ok_and(|j| negative(&j, depth + 1)))
+            }
+            _ => false,
+        }
+    }
+    v == false || negative(v, 0)
+}
+
 pub fn response_succeeded(resp: Option<&Value>) -> bool {
     let Some(v) = resp else {
         return false;
     };
-    if let Some(o) = v.as_object() {
-        for key in ["is_error", "isError", "interrupted", "failed"] {
-            if o.get(key).and_then(|x| x.as_bool()) == Some(true) {
+    if response_failed(v) {
+        return false;
+    }
+    match v {
+        Value::Object(o) => {
+            if o.is_empty()
+                || [
+                    "ok",
+                    "success",
+                    "failed",
+                    "interrupted",
+                    "is_error",
+                    "isError",
+                ]
+                .iter()
+                .any(|k| o.get(*k).is_some_and(|x| !x.is_boolean()))
+                || ["exit_code", "exitCode", "returnCode", "return_code"]
+                    .iter()
+                    .any(|k| o.get(*k).is_some_and(|x| x.as_i64() != Some(0)))
+                || o.get("status").is_some_and(|x| {
+                    !matches!(x.as_str(), Some("ok" | "success" | "completed" | "done"))
+                })
+            {
                 return false;
             }
+            [
+                "ok", "success", "edited", "sent", "written", "deleted", "created", "deployed",
+            ]
+            .iter()
+            .any(|k| o.get(*k).is_some_and(|x| x == true))
+                || ["exit_code", "exitCode", "returnCode", "return_code"]
+                    .iter()
+                    .any(|k| o.get(*k).and_then(Value::as_i64) == Some(0))
+                || o.get("isError") == Some(&Value::Bool(false))
+                || o.get("is_error") == Some(&Value::Bool(false))
+                || o.get("content")
+                    .is_some_and(|v| v.is_string() || v.is_array())
+                || o.get("structuredContent").is_some_and(Value::is_object)
+                || o.get("metadata")
+                    .is_some_and(|m| response_succeeded(Some(m)))
+                || o.get("status").is_some()
+                || o.get("draftId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                || o.get("pageId")
+                    .is_some_and(|v| v.is_u64() || v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                || matches!(
+                    o.get("verdict").and_then(Value::as_str),
+                    Some("pass" | "fail")
+                )
         }
-        if o.get("success").and_then(|x| x.as_bool()) == Some(false) {
-            return false;
+        Value::String(s) if s.trim_start().starts_with('{') => {
+            crate::strict_json::parse(s).is_ok_and(|j| response_succeeded(Some(&j)))
         }
-        if let Some(err) = o.get("error") {
-            match err {
-                Value::Null | Value::Bool(false) => {}
-                Value::String(s) if s.trim().is_empty() => {}
-                _ => return false,
-            }
-        }
-        for key in ["exit_code", "exitCode", "returnCode", "return_code"] {
-            if let Some(code) = o.get(key).and_then(|x| x.as_i64()) {
-                if code != 0 {
-                    return false;
-                }
-            }
-        }
-        if let Some(meta) = o.get("metadata").and_then(|m| m.as_object()) {
-            for key in ["exit_code", "exitCode", "returnCode", "return_code"] {
-                if let Some(code) = meta.get(key).and_then(|x| x.as_i64()) {
-                    if code != 0 {
-                        return false;
-                    }
-                }
-            }
-        }
-        for key in ["stdout", "stderr", "output"] {
-            if let Some(s) = o.get(key).and_then(|x| x.as_str()) {
-                if text_indicates_nonzero_exit(s) {
-                    return false;
-                }
-            }
-        }
-    } else if let Some(s) = v.as_str() {
-        if text_indicates_nonzero_exit(s) {
-            return false;
-        }
+        _ => false,
     }
-    true
 }
 
-/// Detect explicit non-zero shell exit banners in plain-text tool outputs (e.g. Codex CLI
-/// `"Exit code: 1\nOutput:..."` or Claude `"Exit code 101"`).
-pub fn text_indicates_nonzero_exit(s: &str) -> bool {
+pub(crate) fn text_indicates_nonzero_exit(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     for prefix in ["exit code:", "exit code ", "exit_code:", "exit_code="] {
         let mut rest = lower.as_str();
@@ -507,7 +600,7 @@ fn lookup_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
-fn first_int(s: &str) -> Option<i64> {
+fn first_int(s: &str) -> Option<Value> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -519,9 +612,13 @@ fn first_int(s: &str) -> Option<i64> {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            if let Ok(n) = s[start..i].parse::<i64>() {
-                return Some(n);
-            }
+            // Never scan onward to another token after an overflowing ID.
+            let token = &s[start..i];
+            return token
+                .parse::<i64>()
+                .map(Value::from)
+                .or_else(|_| token.parse::<u64>().map(Value::from))
+                .ok();
         }
         i += 1;
     }
@@ -529,34 +626,29 @@ fn first_int(s: &str) -> Option<i64> {
 }
 
 fn first_token(s: &str) -> Option<String> {
-    let trimmed = s.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\''));
+    let trimmed =
+        s.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\''));
     let tok: String = trimmed
         .chars()
-        .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | '"' | '\'' | '}' | ']' | ')'))
+        .take_while(|c| {
+            !c.is_whitespace() && !matches!(c, ',' | ';' | '"' | '\'' | '}' | ']' | ')')
+        })
         .collect();
-    if tok.is_empty() {
-        None
-    } else {
-        Some(tok)
-    }
+    if tok.is_empty() { None } else { Some(tok) }
 }
 
 fn parse_extracted_token(raw: &str, as_string: bool) -> Option<Value> {
     if as_string {
         first_token(raw).map(|s| json!(s))
     } else if let Some(n) = first_int(raw) {
-        Some(json!(n))
+        Some(n)
     } else {
         first_token(raw).map(|s| json!(s))
     }
 }
 
 fn extract_kv_from_text(text: &str, key: &str, as_string: bool) -> Option<Value> {
-    let patterns = [
-        format!("\"{key}\":"),
-        format!("{key}:"),
-        format!("{key}="),
-    ];
+    let patterns = [format!("\"{key}\":"), format!("{key}:"), format!("{key}=")];
     for line in text.lines() {
         for pat in &patterns {
             if let Some(pos) = line.find(pat.as_str()) {
@@ -570,12 +662,22 @@ fn extract_kv_from_text(text: &str, key: &str, as_string: bool) -> Option<Value>
     None
 }
 
-/// Extract structured & text return values from a tool response using `AdapterConfig`
-/// (with optional call arguments so `new_page(background=true)` selects the newest tab ID
-/// from real `chrome-devtools-mcp@1.17.0` `structuredContent.pages`).
+#[cfg(test)]
+fn browser_page_ids(response: Option<&Value>) -> Option<Vec<u64>> {
+    crate::protocol::chrome_inventory(response?)
+}
+
+#[cfg(test)]
+pub fn new_page_id(before: &[u64], after: &[u64]) -> Option<u64> {
+    if after.len() != before.len() + 1 || !before.iter().all(|i| after.contains(i)) {
+        return None;
+    }
+    after.iter().find(|i| !before.contains(i)).copied()
+}
+
 pub fn extract_tool_outputs_with_args(
     normalized_tool: &str,
-    call_args: Option<&Value>,
+    _call_args: Option<&Value>,
     resp: Option<&Value>,
     adapter: &AdapterConfig,
 ) -> Map<String, Value> {
@@ -586,54 +688,12 @@ pub fn extract_tool_outputs_with_args(
 
     // If raw is a JSON-encoded string, parse it into structured Value when possible.
     let parsed_resp = match raw {
-        Value::String(s) => serde_json::from_str::<Value>(s)
+        Value::String(s) => crate::strict_json::parse(s)
             .ok()
             .filter(|v| v.is_object() || v.is_array())
             .unwrap_or_else(|| raw.clone()),
         other => other.clone(),
     };
-
-    // 0. Real `chrome-devtools-mcp@1.17.0` `structuredContent.pages` extractor for `new_page` / `browser_new_tab`:
-    //    - Foreground (`background != true`): pick the entry with `selected == true`.
-    //    - Background (`background == true`): pick the maximum numeric `id` (the newly opened tab).
-    if matches!(normalized_tool, "new_page" | "browser_new_tab") {
-        let pages_opt = parsed_resp
-            .get("structuredContent")
-            .and_then(|sc| sc.get("pages"))
-            .or_else(|| {
-                parsed_resp
-                    .get("result")
-                    .and_then(|r| r.get("structuredContent"))
-                    .and_then(|sc| sc.get("pages"))
-            })
-            .and_then(|p| p.as_array());
-        if let Some(pages) = pages_opt {
-            let is_bg = call_args
-                .and_then(|a| a.get("background"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let picked = if is_bg {
-                pages
-                    .iter()
-                    .filter_map(|p| p.get("id").and_then(|v| v.as_i64()))
-                    .max()
-            } else {
-                pages
-                    .iter()
-                    .find(|p| p.get("selected").and_then(|v| v.as_bool()) == Some(true))
-                    .and_then(|p| p.get("id").and_then(|v| v.as_i64()))
-                    .or_else(|| {
-                        pages
-                            .iter()
-                            .filter_map(|p| p.get("id").and_then(|v| v.as_i64()))
-                            .max()
-                    })
-            };
-            if let Some(pid) = picked {
-                out.insert("pageId".to_string(), json!(pid));
-            }
-        }
-    }
 
     // 1. Automatically flatten scalar fields from top-level object & `structuredContent`.
     flatten_scalars(&parsed_resp, "", 0, &mut out);
@@ -650,8 +710,12 @@ pub fn extract_tool_outputs_with_args(
         if (trimmed.starts_with('{') && trimmed.ends_with('}'))
             || (trimmed.starts_with('[') && trimmed.ends_with(']'))
         {
-            if let Ok(jv) = serde_json::from_str::<Value>(trimmed) {
-                flatten_scalars(&jv, "", 0, &mut out);
+            if let Ok(jv) = crate::strict_json::parse(trimmed) {
+                let mut from_text = Map::new();
+                flatten_scalars(&jv, "", 0, &mut from_text);
+                for (key, val) in from_text {
+                    out.entry(key).or_insert(val);
+                }
                 json_candidates.push(jv);
             }
         }
@@ -677,16 +741,15 @@ pub fn extract_tool_outputs_with_args(
                     if ex.as_string {
                         first_token(line).map(|s| json!(s))
                     } else {
-                        first_int(line).map(|n| json!(n))
+                        first_int(line)
                     }
                 }),
-            ExtractStrategy::AfterPrefix(prefix) => texts
-                .iter()
-                .flat_map(|t| t.lines())
-                .find_map(|line| {
+            ExtractStrategy::AfterPrefix(prefix) => {
+                texts.iter().flat_map(|t| t.lines()).find_map(|line| {
                     let pos = line.find(prefix.as_str())?;
                     parse_extracted_token(&line[pos + prefix.len()..], ex.as_string)
-                }),
+                })
+            }
             ExtractStrategy::KeyValue(key) => texts
                 .iter()
                 .find_map(|t| extract_kv_from_text(t, key, ex.as_string)),
@@ -726,10 +789,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn integer_evidence_must_be_exact() {
+        assert_eq!(first_int("id=18446744073709551615"), Some(json!(u64::MAX)));
+        assert_eq!(first_int("id=18446744073709551616, other=4"), None);
+        assert_eq!(to_protocol_scalar(&json!(1.0)), None);
+        assert_eq!(to_protocol_scalar(&json!(u64::MAX)), Some(json!(u64::MAX)));
+    }
+
+    #[test]
     fn test_flatten_and_normalize_nested_call() {
         let ws = std::env::temp_dir();
         let mut cfg = AdapterConfig::with_builtins();
-        cfg.aliases.insert("browser_nav".into(), "navigate_page".into());
+        cfg.aliases
+            .insert("browser_nav".into(), "navigate_page".into());
 
         let call = build_canonical_call(
             "mcp__chrome-devtools__browser_nav",
@@ -750,15 +822,22 @@ mod tests {
 
         // 1. Plain text [selected] marker (Chrome DevTools)
         let r1 = json!([{"type": "text", "text": "## Pages\n1: https://a.com\n9: https://b.com [selected]"}]);
-        assert_eq!(extract_tool_outputs("new_page", Some(&r1), &cfg)["pageId"], 9);
+        assert_eq!(browser_page_ids(Some(&r1)), Some(vec![1, 9]));
+        assert!(!extract_tool_outputs("new_page", Some(&r1), &cfg).contains_key("pageId"));
 
         // 2. Structured MCP result
         let r2 = json!({"structuredContent": {"pageId": 12}});
-        assert_eq!(extract_tool_outputs("new_page", Some(&r2), &cfg)["pageId"], 12);
+        assert_eq!(
+            extract_tool_outputs("new_page", Some(&r2), &cfg)["pageId"],
+            12
+        );
 
         // 3. Embedded JSON string in text content (WorkAgent draft tool)
         let r3 = json!({"content": [{"type": "text", "text": "{\"draftId\": \"dr_42\"}"}]});
-        assert_eq!(extract_tool_outputs("create_draft", Some(&r3), &cfg)["draftId"], "dr_42");
+        assert_eq!(
+            extract_tool_outputs("create_draft", Some(&r3), &cfg)["draftId"],
+            "dr_42"
+        );
 
         // 4. Custom AfterPrefix extractor
         let mut custom = AdapterConfig::default();
@@ -769,7 +848,10 @@ mod tests {
             as_string: true,
         });
         let r4 = json!({"content": [{"type": "text", "text": "OK\nCreated ticket: JIRA-108"}]});
-        assert_eq!(extract_tool_outputs("open_ticket", Some(&r4), &custom)["ticketId"], "JIRA-108");
+        assert_eq!(
+            extract_tool_outputs("open_ticket", Some(&r4), &custom)["ticketId"],
+            "JIRA-108"
+        );
     }
 
     // --- Real-Ecosystem Adapter Contract Test Matrix (Golden Fixtures) ---
@@ -823,7 +905,10 @@ mod tests {
 
         // Cross-agent file tool canonicalization (Gemini/Cursor/MCP FS)
         assert_eq!(normalize_tool_name("read_text_file", &cfg.aliases), "Read");
-        assert_eq!(normalize_tool_name("replace_file_content", &cfg.aliases), "Edit");
+        assert_eq!(
+            normalize_tool_name("replace_file_content", &cfg.aliases),
+            "Edit"
+        );
         assert_eq!(normalize_tool_name("view_file", &cfg.aliases), "Read");
     }
 
@@ -849,7 +934,10 @@ mod tests {
         assert_eq!(c2["tool"], "navigate_page");
         assert_eq!(c1["args"]["pageId"], 7);
         // Host signals must NEVER have `$host:` stripped!
-        assert_eq!(normalize_tool_name("$host:file_changed", &cfg.aliases), "$host:file_changed");
+        assert_eq!(
+            normalize_tool_name("$host:file_changed", &cfg.aliases),
+            "$host:file_changed"
+        );
     }
 
     #[test]
@@ -867,7 +955,7 @@ mod tests {
         });
         let (ok1, res1) = extract_mcp_jsonrpc_response(&chrome_ok);
         assert!(ok1);
-        assert_eq!(extract_tool_outputs("new_page", res1.as_ref(), &cfg)["pageId"], 14);
+        assert_eq!(browser_page_ids(res1.as_ref()), Some(vec![1, 14]));
 
         // Chrome DevTools MCP error must fail-closed (ok == false!)
         let chrome_err = json!({
@@ -929,8 +1017,14 @@ mod tests {
         let pw_res = json!({
             "content": [{"type": "text", "text": "Open tabs:\n- 0: [Home] (https://a.test)\n- 3: [Checkout] (https://shop.test) (current)"}]
         });
-        assert_eq!(extract_tool_outputs("browser_tabs", Some(&pw_res), &cfg)["pageId"], 3);
-        assert_eq!(extract_tool_outputs("browser_new_tab", Some(&pw_res), &cfg)["pageId"], 3);
+        assert_eq!(
+            extract_tool_outputs("browser_tabs", Some(&pw_res), &cfg)["pageId"],
+            3
+        );
+        assert_eq!(
+            extract_tool_outputs("browser_new_tab", Some(&pw_res), &cfg)["pageId"],
+            3
+        );
 
         // Real chrome-devtools-mcp@1.17.0 `structuredContent.pages` (foreground vs background)
         let fg_resp = json!({
@@ -942,8 +1036,8 @@ mod tests {
             }
         });
         assert_eq!(
-            extract_tool_outputs_with_args("new_page", Some(&json!({})), Some(&fg_resp), &cfg)["pageId"],
-            2
+            new_page_id(&[1], &browser_page_ids(Some(&fg_resp)).unwrap()),
+            Some(2)
         );
         let bg_resp = json!({
             "structuredContent": {
@@ -954,15 +1048,19 @@ mod tests {
             }
         });
         assert_eq!(
-            extract_tool_outputs_with_args(
-                "new_page",
-                Some(&json!({"background": true})),
-                Some(&bg_resp),
-                &cfg
-            )["pageId"],
-            3
+            new_page_id(&[1], &browser_page_ids(Some(&bg_resp)).unwrap()),
+            Some(3)
         );
-
+        assert_eq!(new_page_id(&[42], &[2, 42]), Some(2));
+        assert_eq!(new_page_id(&[1], &[1, 2, 3]), None);
+        assert_eq!(new_page_id(&[1], &[2, 3]), None);
+        assert_eq!(new_page_id(&[1], &[1]), None);
+        assert_eq!(
+            browser_page_ids(Some(
+                &json!({"structuredContent":{"pages":[{"id":1},{"id":1}]}})
+            )),
+            None
+        );
         // Pagination `pageIdx` on list_network_requests must NOT collide with browser tab `pageId`!
         let net_list = build_canonical_call(
             "mcp__chrome-devtools__list_network_requests",
@@ -988,13 +1086,17 @@ mod tests {
         assert_eq!(out_pass["score"], 96);
 
         // B-class verifier returning verdict=fail
-        let ver_fail = json!({"structuredContent": {"verdict": "fail", "reason": "missing rollback"}});
+        let ver_fail =
+            json!({"structuredContent": {"verdict": "fail", "reason": "missing rollback"}});
         let out_fail = extract_tool_outputs("verify_quality", Some(&ver_fail), &cfg);
         assert_eq!(out_fail["verdict"], "fail");
 
         // Email / Slack draft with key-value plain text output
         let draft_txt = json!({"content": [{"type": "text", "text": "Draft saved successfully.\ndraftId=dr_2026_99\n"}]});
-        assert_eq!(extract_tool_outputs("create_draft", Some(&draft_txt), &cfg)["draftId"], "dr_2026_99");
+        assert_eq!(
+            extract_tool_outputs("create_draft", Some(&draft_txt), &cfg)["draftId"],
+            "dr_2026_99"
+        );
 
         // Fail-closed response checks (missing / non-zero exit / failed / interrupted)
         assert!(!response_succeeded(None));
@@ -1002,6 +1104,8 @@ mod tests {
         assert!(!response_succeeded(Some(&json!({"failed": true}))));
         assert!(!response_succeeded(Some(&json!({"success": false}))));
         assert!(!response_succeeded(Some(&json!({"error": "timeout"}))));
-        assert!(response_succeeded(Some(&json!({"exit_code": 0, "stdout": "ok"}))));
+        assert!(response_succeeded(Some(
+            &json!({"exit_code": 0, "stdout": "ok"})
+        )));
     }
 }

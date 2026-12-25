@@ -1,0 +1,141 @@
+import AgentGuard.L1.Runtime.Supervisor
+
+/-!
+Run-specific evidence. All variable inputs are literal data read by include_str.
+The observer obtained five authorized records, the original and final file, an
+export, and the blob from the private Git ref. It sent the records back through
+the measured controller. The first theorem checks the new boot, the second checks
+every reply byte of that replay, and the others compare the policy, supervisor,
+recorded inputs and independently observed bytes. Authentic observation, isolation
+and the actual storage operations remain boundary assumptions.
+-/
+namespace AgentGuard.L1.Runtime.Observation
+open Mediation.Gateway Supervisor
+
+def epoch : String := include_str "data/epoch.txt"
+def before : String := include_str "data/before.txt"
+def after : String := include_str "data/after.txt"
+def exported : String := include_str "data/export.txt"
+def published : String := include_str "data/blob.txt"
+def opening : String := include_str "data/boot.json"
+
+def setup : Setup :=
+  ⟨epoch,[⟨"work.txt",0,before⟩],[⟨"work.txt","reviewed\n"⟩],"work.txt",["main"],[]⟩
+
+def transactions : List (String × String) := [
+  (include_str "data/p0.json", include_str "data/c0.json"),
+  (include_str "data/p1.json", include_str "data/c1.json"),
+  (include_str "data/p2.json", include_str "data/c2.json"),
+  (include_str "data/p3.json", include_str "data/c3.json"),
+  (include_str "data/p4.json", include_str "data/c4.json")]
+
+def recorded := [include_str "data/f0.json",include_str "data/f1.json",
+  include_str "data/f2.json",include_str "data/f3.json",include_str "data/f4.json"]
+
+def replies := [include_str "data/r0.json",include_str "data/r1.json",
+  include_str "data/r2.json",include_str "data/r3.json",include_str "data/r4.json",
+  include_str "data/r5.json",include_str "data/r6.json",include_str "data/r7.json",
+  include_str "data/r8.json",include_str "data/r9.json",include_str "data/r10.json",
+  include_str "data/r11.json"]
+
+def exchange (s : Runner) : List String → Option (List String)
+  | [] => some []
+  | line :: xs => do
+    let (t,out) ← Wire.transmit setup s line
+    return (out ++ "\n") :: (← exchange t xs)
+
+def responses : Option (List String) := do
+  let s := initial setup
+  let hello ← Wire.emit setup s .checked
+  let requests := transactions.flatMap fun z => [z.1,z.2]
+  return (hello ++ "\n") :: (← exchange s (requests ++ [include_str "data/inspect.json"]))
+
+def schedule (steps : List (String × String)) := steps.flatMap fun (p,c) =>
+  [Signal.offer .guest p,.persist,.apply,.receipt c,.record,.confirm,.finish]
+def result := Supervisor.execute setup (schedule transactions)
+def ready : Host.Stage → Bool
+  | .ready => true
+  | _ => false
+
+set_option maxHeartbeats 64000000
+set_option maxRecDepth 32768
+
+theorem boots : Wire.boot opening = some (setup,initial setup) := by
+  have cfg : (Wire.boot opening).map Prod.fst = some setup := by decide +kernel
+  obtain ⟨⟨b,s⟩,ok,eq⟩ := Option.map_eq_some_iff.mp cfg
+  change b = setup at eq
+  subst b
+  obtain ⟨_,_,_,_,_,_,_,_,_,_,rfl⟩ := Wire.measured_boot ok
+  exact ok
+
+theorem bytes_agree : responses = some replies := by decide +kernel
+
+theorem records_agree :
+    recorded.mapM (fun text => ((Text.parse text).bind Wire.frame).toOption) =
+      some result.trace ∧ result.trace.length = 5 ∧ ready result.stage = true ∧
+    result.current.gate.monitor.phase = .stopped 5 ∧ count result.device = 3 := by
+  decide +kernel
+
+theorem media_agree :
+    result.volume = [⟨"work.txt",1,after⟩] ∧
+    result.device.disclosed = [⟨1,"work.txt",⟨0,before⟩⟩] ∧
+    result.device.pushes = [⟨"main",false,⟨1,published⟩⟩] ∧
+    result.device.packets = [] ∧ result.device.approvals = [] ∧
+    before = "draft\n" ∧ after = "reviewed\n" ∧ exported = after ∧ published = after := by
+  decide +kernel
+
+/-- Authorization applies to every prefix and every possible next signal,
+including a crash at a point absent from the log. -/
+theorem every_prefix (xs : List Signal) (x : Signal) :
+    let s := Supervisor.execute setup xs
+    let step := advance setup s x
+    Isolated.Delta s.device step.2.device →
+      ∃ f, step.1 = .apply f ∧ s.stage = .pending f step.2.current ∧
+        grant setup s.current f = some step.2.current ∧
+        f.base ∉ s.trace.map Frame.base ∧
+        Project.Intent.Permitted (history s.current.gate.monitor) (describe (f.base+1) f.input) := by
+  obtain ⟨_,_,_,_,_,_,_,_,_,all⟩ := all_signals boots
+  intro s step changed
+  obtain ⟨f,op,prior,_,auth,_,new,_,_,_,permitted⟩ :=
+    (all xs).2.2.2.2.2.2 x changed
+  exact ⟨f,op,prior,auth,new,permitted⟩
+
+/-!
+Negative controls are positive proofs of incompatibility. An elaboration
+failure, exhausted timeout or diagnostic containing "false" cannot pass.
+-/
+theorem isolation_required :
+    (Wire.boot (include_str "changed/isolation")).isNone = true := by decide +kernel
+
+theorem wrong_reply :
+    responses ≠ some (replies.set 11 (include_str "changed/reply")) := by
+  rw [bytes_agree]
+  decide +kernel
+
+theorem wrong_version :
+    (recorded.set 1 (include_str "changed/frame")).mapM
+      (fun text => ((Text.parse text).bind Wire.frame).toOption) ≠ some result.trace := by
+  decide +kernel
+
+def invalidReceipt := transactions.set 2
+  (include_str "data/p2.json",include_str "changed/tests")
+def blocked := Supervisor.execute setup (schedule invalidReceipt)
+def locked : Host.Stage → Bool
+  | .frozen => true
+  | _ => false
+
+theorem tests_required :
+    locked blocked.stage = true ∧ blocked.device.pushes = [] ∧
+    blocked.trace.length = 3 := by decide +kernel
+
+theorem wrong_file :
+    result.volume ≠ [⟨"work.txt",1,include_str "changed/content"⟩] := by
+  rw [media_agree.1]
+  decide +kernel
+
+theorem wrong_blob :
+    result.device.pushes ≠ [⟨"main",false,⟨1,include_str "changed/blob"⟩⟩] := by
+  rw [media_agree.2.2.1]
+  decide +kernel
+
+end AgentGuard.L1.Runtime.Observation

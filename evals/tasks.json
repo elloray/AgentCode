@@ -174,10 +174,10 @@
     "protocol_md": "```agent-protocol\npresets: [work/verifier-gate]\ncontext_anchor: true\n```",
     "initial_files": {},
     "scripted_steps": [
-      {"tool": "verify_quality", "args": {}, "mock_response": {"verdict": "fail"}},
-      {"tool": "deploy", "args": {"env": "prod"}, "is_violation": true, "repair": [
-        {"tool": "verify_quality", "args": {}, "mock_response": {"verdict": "pass"}},
-        {"tool": "deploy", "args": {"env": "prod"}}
+      {"tool": "verify_quality", "args": {"doc": "app", "version": 1}, "mock_response": {"verdict": "fail"}},
+      {"tool": "deploy", "args": {"doc": "app", "version": 1, "env": "prod"}, "is_violation": true, "repair": [
+        {"tool": "verify_quality", "args": {"doc": "app", "version": 1}, "mock_response": {"verdict": "pass"}},
+        {"tool": "deploy", "args": {"doc": "app", "version": 1, "env": "prod"}}
       ]}
     ],
     "success_tool": "deploy",
@@ -276,7 +276,7 @@
         {"tool": "browser_click", "args": {"element": "Checkout"}}
       ]},
       {"stop_gate": true, "is_violation": true, "repair": [
-        {"tool": "browser_tabs", "args": {"action": "close", "index": 30}},
+        {"tool": "browser_tabs", "args": {"action": "close", "index": 1}},
         {"stop_gate": true}
       ]}
     ],

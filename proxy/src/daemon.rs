@@ -32,6 +32,7 @@ impl FlockGuard {
         }
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(lock_path)
@@ -72,7 +73,20 @@ pub fn workspace_id(workspace: &Path) -> Result<String, String> {
     Ok(sha256_hex(canonical.as_bytes())[..16].to_string())
 }
 
+pub fn is_simulation() -> bool {
+    std::env::var("AGENT_GUARD_SIMULATION").as_deref() == Ok("1")
+}
+
 pub fn runtime_base_dir() -> PathBuf {
+    let dir = base_dir();
+    if is_simulation() {
+        dir.join("simulation")
+    } else {
+        dir
+    }
+}
+
+fn base_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("AGENT_GUARD_HOME") {
         return PathBuf::from(custom);
     }
@@ -149,4 +163,14 @@ pub fn resolve_kernel_binary(explicit: Option<&Path>, workspace: &Path) -> Resul
          or build via './scripts/build.sh'."
             .to_string(),
     )
+}
+
+/// A process serving tools or running project code never needs the host signing secret.
+/// Filesystem access must additionally be restricted by the deployment boundary.
+pub fn tool_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command
+        .env_remove("AGENT_GUARD_SIGNING_KEY")
+        .env_remove("AGENT_GUARD_SIGNING_KEY_FILE");
+    command
 }

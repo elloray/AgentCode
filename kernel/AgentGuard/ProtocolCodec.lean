@@ -4,13 +4,15 @@ import AgentGuard.Protocol
 /-!
 # 通用规则内核 JSON 编解码协议 (`ProtocolCodec.lean`)
 
-支持 6 个无状态 / O(1) 增量内核命令：
+支持以下无状态和增量内核命令：
 1. `protocolAudit`     : 展开预设 + 静态审计规则集（检测重名、死锁、零上限、不可达工作流状态等）
 2. `protocolInitFast`  : 初始化 O(1) `FastState` 摘要
 3. `protocolEvalFast`  : O(1) 快速检查（由 `checkFast_eq_allowed` 证明与全量日志规范 100% 等价）
 4. `protocolCommitFast`: O(1) 提交单条已执行事件并更新 `FastState` + 抗压缩状态摘要
 5. `protocolCheck`     : 基于完整按时间顺序（oldest-first）历史日志的无状态重放校验（用于离线审计）
 6. `protocolPresets`   : 列出内置标准协议预设包
+7. `protocolContract`  : 检查工具调用及其成功条件
+8. `protocolPageOpen`  : 检查开页回执与原有及退役页签的一致性
 
 所有解析错误均返回 `ok: false`（fail-closed）。
 -/
@@ -126,6 +128,7 @@ def atomPredToJson : AtomPred → Json
   | .lt f n => Json.mkObj [("op", .str "lt"), ("field", fieldToJson f), ("val", .num n)]
   | .le f n => Json.mkObj [("op", .str "le"), ("field", fieldToJson f), ("val", .num n)]
   | .existsKey f => Json.mkObj [("op", .str "exists"), ("field", fieldToJson f)]
+  | .distinct fs => Json.mkObj [("op", .str "distinct"), ("field", fieldToJson (.composite fs))]
 
 def parseAtomPred (j : Json) : Except String AtomPred := do
   let op ← (← j.getObjVal? "op").getStr?
@@ -146,6 +149,10 @@ def parseAtomPred (j : Json) : Except String AtomPred := do
   | "lt" => .lt f <$> (← j.getObjVal? "val").getInt?
   | "le" => .le f <$> (← j.getObjVal? "val").getInt?
   | "exists" => pure (.existsKey f)
+  | "distinct" =>
+    match f with
+    | .composite (a :: b :: rest) => pure (.distinct (a :: b :: rest))
+    | _ => throw "distinct requires at least two fields"
   | other => throw s!"unknown predicate op '{other}'"
 
 partial def predToJson : Pred → Json
@@ -368,17 +375,135 @@ def parseRule (j : Json) : Except String Rule := do
   | other => throw s!"unknown protocol rule kind '{other}'"
 
 /-- 展开 `presets` + `rules`（先预设后自定义，保持确定顺序）。 -/
-def parseRulesAndPresets (j : Json) : Except String (List Rule) := do
+private def parseMeta (j : Json) : Except String MetaRule := do
+  let id ← (← j.getObjVal? "id").getStr?
+  let kind ← (← j.getObjVal? "requiresKind").getStr?
+  let forEffect ← (← j.getObjVal? "forEffect").getStr?
+  let targets ← parseStrListOptP j "targets"
+  let evidence ← parseStrListOptP j "evidence"
+  let binding ← parseOptBinding j "bind"
+  let consumeOnce := (← parseOptBoolP j "consumeOnce").getD false
+  let maxAge ← parseOptNatP j "maxAge"
+  let ceiling ← parseOptNatP j "ceiling"
+  let evidencePred ← match j.getObjVal? "evidencePred" with
+    | .error _ | .ok .null => pure none
+    | .ok p => some <$> parsePred p
+  let allowedClears ← parseStrListOptP j "allowedClears"
+  let inState ← parseOptStrP j "inState"
+  let witness ← match j.getObjVal? "witness" with
+    | .error _ | .ok .null => pure none
+    | .ok v => do some <$> (← v.getArr?).toList.mapM parseEvent
+  pure { id, kind, forEffect, targets, evidence, binding, consumeOnce, maxAge, ceiling,
+         evidencePred, allowedClears, inState, witness }
+
+private def parseTypes (j : Json) (key : String) : Except String (List (String × String)) :=
+  match j.getObjVal? key with
+  | .error _ => .ok []
+  | .ok (.obj kvs) => kvs.mapM fun (k, v) => do pure (k, ← v.getStr?)
+  | _ => .error s!"Invalid type declaration '{key}'"
+
+private def parseToolDeclaration (j : Json) : Except String ToolDeclaration := do
+  let name ← (← j.getObjVal? "name").getStr?
+  let version ← (← j.getObjVal? "version").getStr?
+  let effect ← (← j.getObjVal? "effect").getStr?
+  let success ← (← j.getObjVal? "success").getStr?
+  let inputs ← parseStrListOptP j "inputs"
+  let outputs ← parseStrListOptP j "outputs"
+  let inputTypes ← parseTypes j "input_types"
+  let outputTypes ← parseTypes j "output_types"
+  let successWhen ← match j.getObjVal? "success_when" with
+    | .error _ | .ok .null => pure Pred.tt
+    | .ok v => parsePred v
+  pure { name, version, effect, inputs, outputs, success, inputTypes, outputTypes, successWhen }
+
+private def parsePages (v : Json) : Except String (List Nat) := do
+  (← v.getArr?).toList.mapM fun n => n.getNat?
+
+def handleProtocolPageOpen (req : Json) : Json :=
+  let result : Except String Bool := do
+    let initialized ← (← req.getObjVal? "initialized").getBool?
+    let stable ← (← req.getObjVal? "stableDelta").getBool?
+    let live ← parsePages (← req.getObjVal? "live")
+    let retired ← parsePages (← req.getObjVal? "retired")
+    let listed ← match ← req.getObjVal? "listed" with
+      | .null => pure none
+      | ids => some <$> parsePages ids
+    let claimed ← parseOptNatP req "claimed"
+    let page ← (← req.getObjVal? "page").getNat?
+    return pageOpenValid initialized stable live retired listed claimed page
+  match result with
+  | .ok valid => Json.mkObj [("ok", .bool true), ("valid", .bool valid)]
+  | .error e => Json.mkObj [("ok", .bool false), ("error", .str e)]
+
+def handleProtocolContract (req : Json) : Json :=
+  let result : Except String Bool := do
+    let d ← parseToolDeclaration (← req.getObjVal? "declaration")
+    if !validDeclaration d then throw "invalid contract"
+    match req.getObjVal? "event" with
+    | .ok v => return contractSuccess d (← parseEvent v)
+    | .error _ => return contractInputs d (← parseCall (← req.getObjVal? "call"))
+  match result with
+  | .ok valid => Json.mkObj [("ok", .bool true), ("valid", .bool valid)]
+  | .error e => Json.mkObj [("ok", .bool false), ("error", .str e)]
+
+private def parseClauseCase (j : Json) : Except String ClauseCase := do
+  let call ← parseCall (← j.getObjVal? "call")
+  let events ← (← j.getObjVal? "history").getArr?
+  let history ← events.toList.mapM parseEvent
+  pure { call, history := history.reverse }
+
+private def parseClause (j : Json) : Except String Clause := do
+  let id ← (← j.getObjVal? "id").getStr?
+  let intent ← (← j.getObjVal? "intent").getStr?
+  let facts ← parseStrListOptP j "facts"
+  let ruleId ← (← j.getObjVal? "ruleId").getStr?
+  let positive ← parseClauseCase (← j.getObjVal? "positive")
+  let negative ← parseClauseCase (← j.getObjVal? "negative")
+  pure { id, intent, facts, ruleId, positive, negative }
+
+private def parseRuleSet (j : Json) : Except String (List Rule × String) := do
   let presetNames ← parseStrListOptP j "presets"
   let expandedPresets ← presetNames.mapM presetRules
-  let presetList := expandedPresets.foldl (· ++ ·) []
-  let customList ← match j.getObjVal? "rules" with
-    | .error _ => pure []
-    | .ok Json.null => pure []
-    | .ok v => do
-      let arr ← v.getArr?
-      arr.toList.mapM parseRule
-  pure (presetList ++ customList)
+  let mut custom := []
+  let mut inventory := []
+  let mut metas := []
+  let mut clauses := []
+  let arr ← match j.getObjVal? "rules" with
+    | .error _ | .ok .null => pure #[]
+    | .ok v => v.getArr?
+  for item in arr do
+    let kind ← (← item.getObjVal? "kind").getStr?
+    if kind == "tool" then
+      inventory := (← parseToolDeclaration item) :: inventory
+    else if kind == "meta" then
+      metas := (← parseMeta item) :: metas
+    else if kind == "clause" then
+      clauses := (← parseClause item) :: clauses
+    else
+      custom := (← parseRule item) :: custom
+  -- Preserve the policy author's ordering for replay and state slices.
+  let rules := expandedPresets.flatten ++ custom.reverse
+  if rules.isEmpty then throw "Empty policies are not executable."
+  let mut seen := rules.map (·.id)
+  if seen.eraseDups.length != seen.length then throw "Duplicate rule ID after preset expansion."
+  validateMeta rules metas.reverse inventory.reverse
+  for r in custom do
+    if !ruleDeclared inventory r then
+      throw s!"Rule '{r.id}' references an undeclared tool, invalid gate, unavailable field or incompatible type. Check inputs, outputs and bindings."
+  let progress ← progressCheck rules inventory.reverse
+  seen := seen ++ metas.map (·.id)
+  for c in clauses.reverse do
+    if seen.contains c.id then throw s!"Duplicate clause ID '{c.id}'."
+    seen := c.id :: seen
+    if !c.factsPresent then throw s!"Clause '{c.id}' declares facts absent from both examples."
+    if !c.positive.executable rules inventory || !c.negative.executable rules inventory then
+      throw s!"Clause '{c.id}' has a blocked history, invalid timing or inconsistent contract fields."
+    if !coversClause rules c then
+      throw s!"Clause '{c.id}' failed. Expected a permitted positive example and a negative blocked by '{c.ruleId}'."
+  pure (rules, progress)
+
+def parseRulesAndPresets (j : Json) : Except String (List Rule) := do
+  return (← parseRuleSet j).1
 
 /-! ## O(1) `RuleState` / `FastState` 无损序列化 -/
 
@@ -506,14 +631,15 @@ def auditFindingToJson (f : AuditFinding) : Json :=
 /-! ## 命令处理器 -/
 
 def handleProtocolAudit (req : Json) : Json :=
-  match parseRulesAndPresets req with
+  match parseRuleSet req with
   | .error e => Json.mkObj [("ok", .bool false), ("error", .str e)]
-  | .ok rules =>
+  | .ok (rules, progress) =>
     let findings := auditRules rules
     let hasErr := findings.any (fun f => f.severity == "error")
     Json.mkObj [
       ("ok", .bool (!hasErr)),
       ("cmd", .str "protocolAudit"),
+      ("progress", .str progress),
       ("rules", .arr (rules.map ruleToJson).toArray),
       ("findings", .arr (findings.map auditFindingToJson).toArray)
     ]

@@ -1,13 +1,14 @@
 use crate::adapters::extract_mcp_jsonrpc_response;
 use crate::kernel_client::KernelClient;
 use crate::protocol;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Duration;
 
 /// Persistent warm Lean 4 kernel shared across `proxy` / `proxy-http` tool calls (eliminates
 /// per-call process spawn overhead and self-heals automatically if the kernel pipe breaks).
@@ -24,9 +25,9 @@ impl WarmProtocolKernel {
         }
     }
 
-    pub fn with_kernel<F, T>(&self, mut f: F) -> Result<T, String>
+    pub fn with_kernel<F, T>(&self, f: F) -> Result<T, String>
     where
-        F: FnMut(&mut KernelClient) -> Result<T, String>,
+        F: FnOnce(&mut KernelClient) -> Result<T, String>,
     {
         let mut guard = self
             .inner
@@ -37,16 +38,11 @@ impl WarmProtocolKernel {
         }
         match f(guard.as_mut().unwrap()) {
             Ok(v) => Ok(v),
-            Err(first_err) => {
-                // Self-heal once in case the warm kernel child exited or pipe closed
+            Err(err) => {
+                // A failed post-check may already have persisted an outcome.
+                // Reopen the kernel for the next request, never retry a transaction.
                 *guard = None;
-                let mut fresh = KernelClient::spawn_raw(&self.kernel_bin)
-                    .map_err(|_| first_err.clone())?;
-                let retry = f(&mut fresh);
-                if retry.is_ok() {
-                    *guard = Some(fresh);
-                }
-                retry
+                Err(err)
             }
         }
     }
@@ -157,6 +153,8 @@ fn handle_virtual_guard_tool(id: &Value, tool_name: &str, pctx: &ProtocolMcpCont
 
 #[derive(Debug, Clone)]
 struct PendingMcpCall {
+    request_id: Value,
+    session: String,
     tool_name: String,
     arguments: Value,
     tool_use_id: String,
@@ -166,15 +164,142 @@ fn jsonrpc_id_key(id: &Value) -> Option<String> {
     match id {
         Value::Null => None,
         Value::String(s) => Some(format!("s:{s}")),
-        Value::Number(n) => Some(format!("n:{n}")),
-        other => Some(other.to_string()),
+        Value::Number(n) if n.is_i64() || n.is_u64() => Some(format!("n:{n}")),
+        _ => None,
     }
+}
+
+const INTERNAL_ID: &str = "agents-lean:inventory:";
+type InventoryResponse = Arc<Mutex<Option<(String, mpsc::Sender<Value>)>>>;
+
+fn reserved_id(msg: &Value) -> bool {
+    msg["id"]
+        .as_str()
+        .is_some_and(|s| s.starts_with(INTERNAL_ID))
+}
+
+/// A real, separately checked tools/call. No caller-supplied ID or page list
+/// can stand in for the adapter's inventory. Release the kernel while waiting.
+pub(crate) fn guard_inventory(
+    pctx: &ProtocolMcpContext,
+    wk: &WarmProtocolKernel,
+    session: &str,
+    parent_id: &str,
+    name: &str,
+    args: &Value,
+    send: impl FnOnce(Value) -> Result<Value, String>,
+) -> Result<(), String> {
+    let (tool, arguments) = match name {
+        "new_page" => ("list_pages", json!({})),
+        "browser_tabs"
+            if args["action"].as_str().is_some_and(|a| {
+                matches!(a.to_ascii_lowercase().as_str(), "new" | "create" | "open")
+            }) =>
+        {
+            ("browser_tabs", json!({"action":"list"}))
+        }
+        "browser_new_tab" => ("browser_tabs", json!({"action":"list"})),
+        _ => return Ok(()),
+    };
+    let use_id = format!("inventory-{parent_id}");
+    let id = format!("{INTERNAL_ID}{parent_id}");
+    let ctx = || protocol::CallContext {
+        channel: protocol::Channel::Mcp,
+        tool_use_id: Some(&use_id),
+        cwd: None,
+        agent_id: pctx.agent_id.as_deref(),
+        wait_approval_secs: pctx.wait_approval_secs,
+        now_ts: None,
+        observe_mode: false,
+    };
+    let spec = || {
+        protocol::load_spec(&pctx.workspace, pctx.agents_md.as_deref())?
+            .ok_or_else(|| "Missing browser protocol".to_string())
+    };
+    let pre = wk.with_kernel(|k| {
+        protocol::pre_check_with_kernel_ex(
+            k,
+            &pctx.workspace,
+            &spec()?,
+            Some(session),
+            tool,
+            &arguments,
+            ctx(),
+        )
+    })?;
+    if !pre.allow {
+        return Err(format!(
+            "Inventory {tool} blocked at check #{}: {:?}",
+            pre.seq, pre.violations
+        ));
+    }
+    let reply = send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+        "params":{"name":tool,"arguments":arguments}}))
+    .map_err(|why| format!("{tool} ({use_id}) pending: {why}"))?;
+    if reply["id"] != id || reply["jsonrpc"] != "2.0" || reply.get("method").is_some() {
+        return Err(format!("Unmatched inventory response ({use_id})"));
+    }
+    let (_, response) = extract_mcp_jsonrpc_response(&reply);
+    let post = wk.with_kernel(|k| {
+        protocol::post_commit_with_kernel_ex(
+            k,
+            &pctx.workspace,
+            &spec()?,
+            Some(session),
+            tool,
+            &arguments,
+            response.as_ref(),
+            ctx(),
+        )
+    })?;
+    if !post.is_some_and(|out| out.ok) {
+        return Err(format!("No successful {tool} inventory ({use_id})"));
+    }
+    Ok(())
+}
+
+/// Only MCP lifecycle, discovery and tools/call go through this proxy. Reject
+/// raw batches and uncorrelated executions before any upstream dispatch.
+pub(crate) fn rpc_problem(msg: &Value) -> Option<Value> {
+    let method = msg["method"].as_str().unwrap_or("");
+    let allowed = matches!(
+        method,
+        "initialize"
+            | "ping"
+            | "tools/list"
+            | "tools/call"
+            | "notifications/initialized"
+            | "notifications/cancelled"
+            | "notifications/progress"
+    );
+    let needs_id = !method.starts_with("notifications/");
+    if !allowed
+        || reserved_id(msg)
+        || msg["jsonrpc"] != "2.0"
+        || (needs_id && jsonrpc_id_key(&msg["id"]).is_none())
+        || (method == "tools/call"
+            && (!msg["params"]["name"].is_string()
+                || msg["params"]
+                    .get("arguments")
+                    .is_some_and(|args| !args.is_object())))
+    {
+        return Some(
+            json!({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32600,
+            "message":"Expected one supported MCP request with a valid ID and object arguments"}}),
+        );
+    }
+    None
+}
+
+fn receipt_error(id: &Value, detail: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,
+        "message":format!("Execution receipt unresolved. Inspect guard_status. A trusted host can use reconcile-mcp with the actual receipt. Do not repeat the action. {detail}")}})
 }
 
 /// Bidirectional transparent MCP JSON-RPC 2.0 stdio proxy powered exclusively by
 /// the Lean 4 Universal Protocol kernel (`pre_check` on requests + `post_commit` on responses
 /// before forwarding, passive `tools/list` discovery, `context_anchor` injection, and crash
-/// `pending` reservation auto-release).
+/// `pending` preservation).
 pub fn run_mcp_proxy(
     workspace_root: &Path,
     upstream_cmd: &[String],
@@ -188,14 +313,12 @@ pub fn run_mcp_proxy(
     let use_sandbox = proto_ctx.as_ref().map(|c| c.os_sandbox).unwrap_or(false);
     let mut upstream = if use_sandbox {
         let pctx = proto_ctx.as_ref().unwrap();
-        let protected_paths: Vec<Vec<String>> = protocol::load_spec(
-            &pctx.workspace,
-            pctx.agents_md.as_deref(),
-        )
-        .ok()
-        .flatten()
-        .map(|s| protocol::extract_denied_write_paths(&s))
-        .unwrap_or_default();
+        let protected_paths: Vec<Vec<String>> =
+            protocol::load_spec(&pctx.workspace, pctx.agents_md.as_deref())
+                .ok()
+                .flatten()
+                .map(|s| protocol::extract_denied_write_paths(&s))
+                .unwrap_or_default();
         let proto_st = protocol::status_summary(
             &pctx.workspace,
             &pctx.kernel_bin,
@@ -213,17 +336,26 @@ pub fn run_mcp_proxy(
             crate::os_sandbox::backend_name(),
             sb_pol.reason_summary,
             sb_pol.denied_write_paths.len(),
-            if sb_pol.allow_network { "allow" } else { "BLOCKED" }
+            if sb_pol.allow_network {
+                "allow"
+            } else {
+                "BLOCKED"
+            }
         );
         crate::os_sandbox::spawn_command_sandboxed(upstream_cmd, workspace_root, &sb_pol)?
     } else {
-        Command::new(&upstream_cmd[0])
+        crate::daemon::tool_command(&upstream_cmd[0])
             .args(&upstream_cmd[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|e| format!("failed to spawn upstream MCP server '{}': {e}", upstream_cmd[0]))?
+            .map_err(|e| {
+                format!(
+                    "failed to spawn upstream MCP server '{}': {e}",
+                    upstream_cmd[0]
+                )
+            })?
     };
 
     let mut up_stdin = upstream
@@ -247,6 +379,8 @@ pub fn run_mcp_proxy(
         .as_ref()
         .map(|p| Arc::new(WarmProtocolKernel::new(p.kernel_bin.clone())));
     let warm_bg = warm_kernel.clone();
+    let inventory: InventoryResponse = Arc::new(Mutex::new(None));
+    let inventory_bg = inventory.clone();
 
     // Background forwarder: upstream stdout -> Virtual Tool Injection / Warm Protocol Post-Commit + Context Anchor -> client stdout
     let reader_handle = thread::spawn(move || {
@@ -259,7 +393,37 @@ pub fn run_mcp_proxy(
                 Ok(_) => {
                     let mut out_line: Option<String> = None;
                     if let Some(pctx) = proto_bg.as_ref() {
-                        if let Ok(mut msg) = serde_json::from_str::<Value>(line.trim()) {
+                        let Ok(mut msg) = crate::strict_json::parse(line.trim()) else {
+                            // There is no trustworthy id on a malformed envelope.
+                            // Keep all affected reservations in the signed journal.
+                            if let Ok(mut slot) = inventory_bg.lock() {
+                                slot.take();
+                            }
+                            if let Ok(mut pending) = pending_bg.lock() {
+                                for (_, call) in pending.drain() {
+                                    let _ = write_json_line(
+                                        &client_stdout_bg,
+                                        &receipt_error(
+                                            &call.request_id,
+                                            "Invalid or ambiguous upstream JSON",
+                                        ),
+                                    );
+                                }
+                            }
+                            continue;
+                        };
+                        {
+                            if reserved_id(&msg) {
+                                if let Ok(mut slot) = inventory_bg.lock() {
+                                    if slot.as_ref().is_some_and(|(key, _)| msg["id"] == *key) {
+                                        if let Some((_, tx)) = slot.take() {
+                                            let _ = tx.send(msg);
+                                        }
+                                    }
+                                }
+                                // Never leak late internal replies into the client stream.
+                                continue;
+                            }
                             if let Some(id_key) = msg.get("id").and_then(jsonrpc_id_key) {
                                 // 1. Inject read-only `guard_status` & `guard_checklist` into `tools/list`
                                 let was_list = list_req_bg
@@ -273,19 +437,23 @@ pub fn run_mcp_proxy(
                                         .and_then(|r| r.get_mut("tools"))
                                         .and_then(|t| t.as_array_mut())
                                     {
-                                        let warns = crate::tool_discovery::record_and_check_mcp_tools(
-                                            &pctx.workspace,
-                                            &pctx.kernel_bin,
-                                            pctx.agents_md.as_deref(),
-                                            "mcp:stdio",
-                                            tools,
-                                        );
+                                        let warns =
+                                            crate::tool_discovery::record_and_check_mcp_tools(
+                                                &pctx.workspace,
+                                                &pctx.kernel_bin,
+                                                pctx.agents_md.as_deref(),
+                                                "mcp:stdio",
+                                                tools,
+                                            );
                                         for w in warns {
                                             eprintln!("[agents.lean WARNING] {w}");
                                         }
                                         for vdef in virtual_guard_tool_defs() {
                                             let vname = vdef["name"].as_str().unwrap_or("");
-                                            if !tools.iter().any(|t| t["name"].as_str() == Some(vname)) {
+                                            if !tools
+                                                .iter()
+                                                .any(|t| t["name"].as_str() == Some(vname))
+                                            {
                                                 tools.push(vdef);
                                             }
                                         }
@@ -302,14 +470,12 @@ pub fn run_mcp_proxy(
                                     .ok()
                                     .and_then(|mut map| map.remove(&id_key));
                                 if let Some(pending) = matched {
-                                    let (ok, resp_val) = extract_mcp_jsonrpc_response(&msg);
-                                    let commit_payload = if ok {
-                                        resp_val
-                                    } else {
-                                        Some(json!({"isError": true, "raw": resp_val}))
-                                    };
+                                    let (_, commit_payload) = extract_mcp_jsonrpc_response(&msg);
                                     let commit_res = match (
-                                        protocol::load_spec(&pctx.workspace, pctx.agents_md.as_deref()),
+                                        protocol::load_spec(
+                                            &pctx.workspace,
+                                            pctx.agents_md.as_deref(),
+                                        ),
                                         warm_bg.as_ref(),
                                     ) {
                                         (Ok(Some(spec)), Some(wk)) => wk.with_kernel(|k| {
@@ -317,11 +483,12 @@ pub fn run_mcp_proxy(
                                                 k,
                                                 &pctx.workspace,
                                                 &spec,
-                                                pctx.session.as_deref(),
+                                                Some(&pending.session),
                                                 &pending.tool_name,
                                                 &pending.arguments,
                                                 commit_payload.as_ref(),
                                                 protocol::CallContext {
+                                                    channel: crate::protocol::Channel::Mcp,
                                                     tool_use_id: Some(&pending.tool_use_id),
                                                     cwd: None,
                                                     agent_id: pctx.agent_id.as_deref(),
@@ -337,8 +504,11 @@ pub fn run_mcp_proxy(
                                     };
                                     match commit_res {
                                         Ok(Some(outcome)) => {
-                                            if let Some(anchor) = outcome.context_anchor.as_deref() {
-                                                if append_context_anchor_to_mcp_result(&mut msg, anchor) {
+                                            if let Some(anchor) = outcome.context_anchor.as_deref()
+                                            {
+                                                if append_context_anchor_to_mcp_result(
+                                                    &mut msg, anchor,
+                                                ) {
                                                     if let Ok(mut s) = serde_json::to_string(&msg) {
                                                         s.push('\n');
                                                         out_line = Some(s);
@@ -346,9 +516,14 @@ pub fn run_mcp_proxy(
                                                 }
                                             }
                                         }
-                                        Ok(None) => {}
-                                        Err(e) => {
-                                            eprintln!("[agents.lean MCP] protocol post-commit warning: {e}");
+                                        other => {
+                                            let reason = other
+                                                .err()
+                                                .unwrap_or_else(|| "No matching pre-check".into());
+                                            out_line = Some(format!(
+                                                "{}\n",
+                                                receipt_error(&msg["id"], &reason)
+                                            ));
                                         }
                                     }
                                 }
@@ -366,33 +541,11 @@ pub fn run_mcp_proxy(
             }
         }
 
-        // Release any unfulfilled in-flight pending reservations if upstream crashed or closed early!
-        if let (Some(pctx), Some(wk)) = (proto_bg.as_ref(), warm_bg.as_ref()) {
-            let dangling: Vec<PendingMcpCall> = pending_bg
-                .lock()
-                .ok()
-                .map(|mut map| map.drain().map(|(_, v)| v).collect())
-                .unwrap_or_default();
-            if !dangling.is_empty() {
-                if let Ok(Some(spec)) = protocol::load_spec(&pctx.workspace, pctx.agents_md.as_deref()) {
-                    for p in dangling {
-                        let _ = wk.with_kernel(|k| {
-                            protocol::release_pending_with_kernel(
-                                k,
-                                &pctx.workspace,
-                                &spec,
-                                pctx.session.as_deref(),
-                                &p.tool_use_id,
-                                pctx.agent_id.as_deref(),
-                            )
-                        });
-                    }
-                }
-            }
-        }
+        // A broken pipe does not establish whether a side effect happened.
+        // Leave unresolved reservations in the log for host reconciliation.
     });
 
-    // Main loop: client stdin -> Protocol Pre-Check + Legacy Gate -> upstream stdin
+    // Main loop: validate, reserve and only then forward.
     let client_stdin = std::io::stdin();
     let mut reader = BufReader::new(client_stdin.lock());
     let mut line = String::new();
@@ -411,7 +564,7 @@ pub fn run_mcp_proxy(
             continue;
         }
 
-        let msg: Value = match serde_json::from_str(trimmed) {
+        let msg: Value = match crate::strict_json::parse(trimmed) {
             Ok(v) => v,
             Err(e) => {
                 let err_resp = json!({
@@ -424,7 +577,28 @@ pub fn run_mcp_proxy(
             }
         };
 
+        if let Some(err) = rpc_problem(&msg) {
+            write_json_line(&client_stdout, &err)?;
+            continue;
+        }
         let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        if let Some(key) = msg.get("id").and_then(jsonrpc_id_key) {
+            if pending_calls
+                .lock()
+                .map_err(|_| "pending lock failed")?
+                .contains_key(&key)
+                || list_req_ids
+                    .lock()
+                    .map_err(|_| "list lock failed")?
+                    .contains(&key)
+            {
+                write_json_line(
+                    &client_stdout,
+                    &receipt_error(&msg["id"], "duplicate in-flight JSON-RPC ID"),
+                )?;
+                continue;
+            }
+        }
         if method == "tools/list" && proto_ctx.is_some() {
             if let Some(id_key) = msg.get("id").and_then(jsonrpc_id_key) {
                 if let Ok(mut set) = list_req_ids.lock() {
@@ -464,11 +638,55 @@ pub fn run_mcp_proxy(
         }
 
         call_counter += 1;
-        let tool_use_id = format!("mcp-call-{call_counter}");
+        let tool_use_id = format!("mcp-{}-{call_counter}", std::process::id());
+        let Some(pctx) = proto_ctx.as_ref() else {
+            return Err("protocol context required".into());
+        };
+        let session = match protocol::resolve_session(&pctx.workspace, pctx.session.as_deref()) {
+            Ok(s) => s.unwrap_or_else(|| "default".into()),
+            Err(e) => {
+                write_json_line(&client_stdout, &receipt_error(&id, &e))?;
+                continue;
+            }
+        };
 
         // 1. Universal Protocol Pre-Check using persistent warm Lean 4 kernel (live hot-reload + native `mode: observe`)
         let mut protocol_active = false;
         if let (Some(pctx), Some(wk)) = (proto_ctx.as_ref(), warm_kernel.as_ref()) {
+            if let Err(why) = guard_inventory(
+                pctx,
+                wk,
+                &session,
+                &tool_use_id,
+                tool_name,
+                &arguments,
+                |request| {
+                    let (tx, rx) = mpsc::channel();
+                    let key = request["id"].as_str().ok_or("internal ID")?.to_owned();
+                    *inventory.lock().map_err(|_| "inventory lock")? = Some((key, tx));
+                    let response = writeln!(up_stdin, "{request}")
+                        .and_then(|_| up_stdin.flush())
+                        .map_err(|e| e.to_string())
+                        .and_then(|()| {
+                            rx.recv_timeout(Duration::from_secs(15))
+                                .map_err(|e| e.to_string())
+                        });
+                    inventory.lock().map_err(|_| "inventory lock")?.take();
+                    response
+                },
+            ) {
+                let denied = build_mcp_deny_response(
+                    &id,
+                    tool_name,
+                    "inventory",
+                    "fail_closed_runtime",
+                    &why,
+                    None,
+                    "Check the browser inventory and resolve any pending receipt.",
+                );
+                write_json_line(&client_stdout, &denied)?;
+                continue;
+            }
             match protocol::load_spec(&pctx.workspace, pctx.agents_md.as_deref()) {
                 Ok(Some(spec)) => {
                     let is_obs = pctx.observe || spec.observe_mode;
@@ -477,10 +695,11 @@ pub fn run_mcp_proxy(
                             k,
                             &pctx.workspace,
                             &spec,
-                            pctx.session.as_deref(),
+                            Some(&session),
                             tool_name,
                             &arguments,
                             protocol::CallContext {
+                                channel: crate::protocol::Channel::Mcp,
                                 tool_use_id: Some(&tool_use_id),
                                 cwd: None,
                                 agent_id: pctx.agent_id.as_deref(),
@@ -493,8 +712,10 @@ pub fn run_mcp_proxy(
                         Ok(dec) => {
                             protocol_active = true;
                             if !dec.allow {
-                                let ids: Vec<&str> = dec.violations.iter().map(|(i, _)| i.as_str()).collect();
-                                let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+                                let ids: Vec<&str> =
+                                    dec.violations.iter().map(|(i, _)| i.as_str()).collect();
+                                let hints: Vec<&str> =
+                                    dec.violations.iter().map(|(_, h)| h.as_str()).collect();
                                 let reason = format!(
                                     "Protocol rule(s) [{}] not satisfied for '{tool_name}' (log #{}).",
                                     ids.join(", "),
@@ -519,7 +740,7 @@ pub fn run_mcp_proxy(
                                 }
                             }
                         }
-                        Err(e) if !is_obs => {
+                        Err(e) => {
                             let deny_resp = build_mcp_deny_response(
                                 &id,
                                 tool_name,
@@ -532,11 +753,10 @@ pub fn run_mcp_proxy(
                             write_json_line(&client_stdout, &deny_resp)?;
                             continue;
                         }
-                        Err(e) => eprintln!("[agents.lean OBSERVE MODE] protocol error: {e}"),
                     }
                 }
                 Ok(None) => {}
-                Err(e) if !pctx.observe => {
+                Err(e) => {
                     let deny_resp = build_mcp_deny_response(
                         &id,
                         tool_name,
@@ -549,57 +769,33 @@ pub fn run_mcp_proxy(
                     write_json_line(&client_stdout, &deny_resp)?;
                     continue;
                 }
-                Err(e) => eprintln!("[agents.lean OBSERVE MODE] protocol error: {e}"),
             }
         }
 
         // 2. Register pending call for race-free Post-Commit when upstream responds, then forward!
-        let inserted_id_key = if protocol_active {
-            if let Some(id_key) = jsonrpc_id_key(&id) {
-                if let Ok(mut map) = pending_calls.lock() {
-                    map.insert(
-                        id_key.clone(),
-                        PendingMcpCall {
-                            tool_name: tool_name.to_string(),
-                            arguments,
-                            tool_use_id: tool_use_id.clone(),
-                        },
-                    );
-                }
-                Some(id_key)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        if !protocol_active {
+            write_json_line(&client_stdout, &receipt_error(&id, "Pre-check unavailable"))?;
+            continue;
+        }
+        let id_key = jsonrpc_id_key(&id).ok_or("missing MCP request ID")?;
+        pending_calls
+            .lock()
+            .map_err(|_| "pending lock failed")?
+            .insert(
+                id_key,
+                PendingMcpCall {
+                    request_id: id.clone(),
+                    session,
+                    tool_name: tool_name.to_string(),
+                    arguments,
+                    tool_use_id: tool_use_id.clone(),
+                },
+            );
 
         let fwd_res = up_stdin
             .write_all(line.as_bytes())
             .and_then(|_| up_stdin.flush());
         if let Err(e) = fwd_res {
-            // Release reservation immediately if forwarding to upstream fails!
-            if let Some(id_key) = inserted_id_key {
-                if let Ok(mut map) = pending_calls.lock() {
-                    map.remove(&id_key);
-                }
-            }
-            if protocol_active {
-                if let (Some(pctx), Some(wk)) = (proto_ctx.as_ref(), warm_kernel.as_ref()) {
-                    if let Ok(Some(spec)) = protocol::load_spec(&pctx.workspace, pctx.agents_md.as_deref()) {
-                        let _ = wk.with_kernel(|k| {
-                            protocol::release_pending_with_kernel(
-                                k,
-                                &pctx.workspace,
-                                &spec,
-                                pctx.session.as_deref(),
-                                &tool_use_id,
-                                pctx.agent_id.as_deref(),
-                            )
-                        });
-                    }
-                }
-            }
             return Err(format!("failed forwarding allowed tool call: {e}"));
         }
     }
@@ -619,7 +815,15 @@ pub fn build_mcp_deny_response_pub(
     needed_approval: Option<&str>,
     repair_hint: &str,
 ) -> Value {
-    build_mcp_deny_response(id, tool_name, code, theorem, message, needed_approval, repair_hint)
+    build_mcp_deny_response(
+        id,
+        tool_name,
+        code,
+        theorem,
+        message,
+        needed_approval,
+        repair_hint,
+    )
 }
 
 fn build_mcp_deny_response(
@@ -668,11 +872,15 @@ fn build_mcp_deny_response(
 fn write_json_line(out: &Arc<Mutex<std::io::Stdout>>, v: &Value) -> Result<(), String> {
     let mut s = serde_json::to_string(v).map_err(|e| format!("serialize error: {e}"))?;
     s.push('\n');
-    let mut guard = out.lock().map_err(|_| "stdout mutex poisoned".to_string())?;
+    let mut guard = out
+        .lock()
+        .map_err(|_| "stdout mutex poisoned".to_string())?;
     guard
         .write_all(s.as_bytes())
         .map_err(|e| format!("stdout write error: {e}"))?;
-    guard.flush().map_err(|e| format!("stdout flush error: {e}"))
+    guard
+        .flush()
+        .map_err(|e| format!("stdout flush error: {e}"))
 }
 
 /// Merges optional `AGENT_GUARD_UPSTREAM_HEADERS_JSON` env object headers with CLI `--header K:V`
@@ -691,7 +899,7 @@ pub(crate) fn merge_upstream_headers(
         }
     };
     if let Some(raw) = env_json.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
+        if let Ok(Value::Object(map)) = crate::strict_json::parse(raw) {
             for (k, v) in map {
                 if let Some(sv) = v.as_str() {
                     upsert(&mut out, k, sv.to_string());
@@ -731,14 +939,23 @@ pub fn run_stdio_to_http_mcp_proxy(
 
     let build_headers = |sid: Option<&str>| -> Vec<(String, String)> {
         let mut h = base_headers.clone();
-        if !h.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+        if !h
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
             h.push(("Content-Type".into(), "application/json".into()));
         }
         if !h.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
-            h.push(("Accept".into(), "application/json, text/event-stream".into()));
+            h.push((
+                "Accept".into(),
+                "application/json, text/event-stream".into(),
+            ));
         }
         if let Some(s) = sid {
-            if !h.iter().any(|(k, _)| k.eq_ignore_ascii_case("mcp-session-id")) {
+            if !h
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("mcp-session-id"))
+            {
                 h.push(("Mcp-Session-Id".into(), s.to_string()));
             }
         }
@@ -752,7 +969,7 @@ pub fn run_stdio_to_http_mcp_proxy(
         if is_sse {
             crate::http_mcp::extract_sse_jsonrpc_message(&resp.body, Some(want_id))
         } else {
-            serde_json::from_slice::<Value>(&resp.body)
+            crate::strict_json::parse_bytes(&resp.body)
                 .ok()
                 .or_else(|| crate::http_mcp::extract_sse_jsonrpc_message(&resp.body, Some(want_id)))
         }
@@ -785,7 +1002,7 @@ pub fn run_stdio_to_http_mcp_proxy(
             continue;
         }
 
-        let msg: Value = match serde_json::from_str(trimmed) {
+        let msg: Value = match crate::strict_json::parse(trimmed) {
             Ok(v) => v,
             Err(e) => {
                 let err_resp = json!({
@@ -798,6 +1015,10 @@ pub fn run_stdio_to_http_mcp_proxy(
             }
         };
 
+        if let Some(err) = rpc_problem(&msg) {
+            write_json_line(&client_stdout, &err)?;
+            continue;
+        }
         let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let has_id = msg.get("id").is_some() && !msg.get("id").unwrap().is_null();
         let id = msg.get("id").cloned().unwrap_or(Value::Null);
@@ -866,7 +1087,11 @@ pub fn run_stdio_to_http_mcp_proxy(
             match crate::http_mcp::post_jsonrpc_http(upstream_url, &hdrs, trimmed.as_bytes()) {
                 Ok(resp) => {
                     capture_sid(&resp, &mut mcp_session_id);
-                    if !has_id && (resp.status_code == 202 || resp.status_code == 204 || resp.body.is_empty()) {
+                    if !has_id
+                        && (resp.status_code == 202
+                            || resp.status_code == 204
+                            || resp.body.is_empty())
+                    {
                         continue;
                     }
                     if let Some(rpc_msg) = parse_rpc_resp(&resp, &id) {
@@ -919,8 +1144,45 @@ pub fn run_stdio_to_http_mcp_proxy(
         }
 
         call_counter += 1;
-        let tool_use_id = format!("http-stdio-mcp-{call_counter}");
+        let tool_use_id = format!("http-stdio-mcp-{}-{call_counter}", std::process::id());
+        let session =
+            protocol::resolve_session(&proto_ctx.workspace, proto_ctx.session.as_deref())?
+                .unwrap_or_else(|| "default".into());
 
+        if let Err(why) = guard_inventory(
+            &proto_ctx,
+            &warm_kernel,
+            &session,
+            &tool_use_id,
+            tool_name,
+            &arguments,
+            |request| {
+                let headers = build_headers(mcp_session_id.as_deref());
+                let response = crate::http_mcp::post_jsonrpc_http(
+                    upstream_url,
+                    &headers,
+                    request.to_string().as_bytes(),
+                )?;
+                if !(200..300).contains(&response.status_code) {
+                    return Err("HTTP inventory request failed".into());
+                }
+                capture_sid(&response, &mut mcp_session_id);
+                parse_rpc_resp(&response, &request["id"])
+                    .ok_or_else(|| "Missing browser inventory response".into())
+            },
+        ) {
+            let denied = build_mcp_deny_response(
+                &id,
+                tool_name,
+                "inventory",
+                "fail_closed_runtime",
+                &why,
+                None,
+                "Check the browser inventory and resolve any pending receipt.",
+            );
+            write_json_line(&client_stdout, &denied)?;
+            continue;
+        }
         let mut protocol_active = false;
         let mut loaded_spec: Option<protocol::ProtocolSpec> = None;
         match protocol::load_spec(&proto_ctx.workspace, proto_ctx.agents_md.as_deref()) {
@@ -931,10 +1193,11 @@ pub fn run_stdio_to_http_mcp_proxy(
                         k,
                         &proto_ctx.workspace,
                         &spec,
-                        proto_ctx.session.as_deref(),
+                        Some(&session),
                         tool_name,
                         &arguments,
                         protocol::CallContext {
+                            channel: crate::protocol::Channel::Mcp,
                             tool_use_id: Some(&tool_use_id),
                             cwd: None,
                             agent_id: proto_ctx.agent_id.as_deref(),
@@ -947,8 +1210,10 @@ pub fn run_stdio_to_http_mcp_proxy(
                     Ok(dec) => {
                         protocol_active = true;
                         if !dec.allow {
-                            let ids: Vec<&str> = dec.violations.iter().map(|(i, _)| i.as_str()).collect();
-                            let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+                            let ids: Vec<&str> =
+                                dec.violations.iter().map(|(i, _)| i.as_str()).collect();
+                            let hints: Vec<&str> =
+                                dec.violations.iter().map(|(_, h)| h.as_str()).collect();
                             let reason = format!(
                                 "Protocol rule(s) [{}] not satisfied for '{tool_name}' (log #{}).",
                                 ids.join(", "),
@@ -974,7 +1239,7 @@ pub fn run_stdio_to_http_mcp_proxy(
                         }
                         loaded_spec = Some(spec);
                     }
-                    Err(e) if !eff_observe => {
+                    Err(e) => {
                         let deny_resp = build_mcp_deny_response(
                             &id,
                             tool_name,
@@ -987,11 +1252,10 @@ pub fn run_stdio_to_http_mcp_proxy(
                         write_json_line(&client_stdout, &deny_resp)?;
                         continue;
                     }
-                    Err(e) => eprintln!("[agents.lean OBSERVE MODE] protocol error: {e}"),
                 }
             }
             Ok(None) => {}
-            Err(e) if !proto_ctx.observe => {
+            Err(e) => {
                 let deny_resp = build_mcp_deny_response(
                     &id,
                     tool_name,
@@ -1004,27 +1268,17 @@ pub fn run_stdio_to_http_mcp_proxy(
                 write_json_line(&client_stdout, &deny_resp)?;
                 continue;
             }
-            Err(e) => eprintln!("[agents.lean OBSERVE MODE] protocol error: {e}"),
         }
 
+        if !protocol_active {
+            write_json_line(&client_stdout, &receipt_error(&id, "No active policy"))?;
+            continue;
+        }
         let hdrs = build_headers(mcp_session_id.as_deref());
-        let resp = match crate::http_mcp::post_jsonrpc_http(upstream_url, &hdrs, trimmed.as_bytes()) {
+        let resp = match crate::http_mcp::post_jsonrpc_http(upstream_url, &hdrs, trimmed.as_bytes())
+        {
             Ok(r) => r,
             Err(e) => {
-                if protocol_active {
-                    if let Some(spec) = loaded_spec.as_ref() {
-                        let _ = warm_kernel.with_kernel(|k| {
-                            protocol::release_pending_with_kernel(
-                                k,
-                                &proto_ctx.workspace,
-                                spec,
-                                proto_ctx.session.as_deref(),
-                                &tool_use_id,
-                                proto_ctx.agent_id.as_deref(),
-                            )
-                        });
-                    }
-                }
                 if has_id {
                     write_json_line(
                         &client_stdout,
@@ -1042,32 +1296,22 @@ pub fn run_stdio_to_http_mcp_proxy(
 
         let mut rpc_msg_opt = parse_rpc_resp(&resp, &id);
         if protocol_active {
-            let commit_payload = if resp.status_code >= 200 && resp.status_code < 300 {
-                if let Some(m) = rpc_msg_opt.as_ref() {
-                    let (ok, resp_val) = extract_mcp_jsonrpc_response(m);
-                    if ok {
-                        resp_val
-                    } else {
-                        Some(json!({"isError": true, "raw": resp_val}))
-                    }
-                } else {
-                    Some(json!({"isError": true, "reason": "unparseable upstream MCP response"}))
-                }
-            } else {
-                Some(json!({"isError": true, "httpStatus": resp.status_code}))
-            };
-
+            let commit_payload = rpc_msg_opt
+                .as_ref()
+                .filter(|m| m["id"] == id && (200..300).contains(&resp.status_code))
+                .and_then(|m| extract_mcp_jsonrpc_response(m).1);
             if let Some(spec) = loaded_spec.as_ref() {
                 match warm_kernel.with_kernel(|k| {
                     protocol::post_commit_with_kernel_ex(
                         k,
                         &proto_ctx.workspace,
                         spec,
-                        proto_ctx.session.as_deref(),
+                        Some(&session),
                         tool_name,
                         &arguments,
                         commit_payload.as_ref(),
                         protocol::CallContext {
+                            channel: crate::protocol::Channel::Mcp,
                             tool_use_id: Some(&tool_use_id),
                             cwd: None,
                             agent_id: proto_ctx.agent_id.as_deref(),
@@ -1084,9 +1328,11 @@ pub fn run_stdio_to_http_mcp_proxy(
                             append_context_anchor_to_mcp_result(rpc_msg, anchor);
                         }
                     }
-                    Ok(None) => {}
-                    Err(e) => {
-                        eprintln!("[agents.lean HTTP->stdio MCP] post-commit warning: {e}");
+                    other => {
+                        let e = other
+                            .err()
+                            .unwrap_or_else(|| "No matching pre-check".into());
+                        rpc_msg_opt = Some(receipt_error(&id, &e));
                     }
                 }
             }
@@ -1125,7 +1371,11 @@ mod tests {
         ];
         let merged = merge_upstream_headers(Some(env_json), &cli);
         assert_eq!(merged.len(), 3);
-        assert!(merged.iter().any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer cli-tok"));
+        assert!(
+            merged
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer cli-tok")
+        );
         assert!(merged.iter().any(|(k, v)| k == "X-Custom" && v == "one"));
         assert!(merged.iter().any(|(k, v)| k == "X-Trace" && v == "abc"));
     }

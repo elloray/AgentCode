@@ -1,0 +1,22 @@
+--- a/lean_agent_guard.py
++++ b/lean_agent_guard.py
+@@ -370,4 +370,8 @@
+             tool_name = name or fn.__name__
+             sig = inspect.signature(fn)
++            extra_name = next(
++                (p.name for p in sig.parameters.values() if p.kind == inspect.Parameter.VAR_KEYWORD),
++                None,
++            )
+
+             def prepare(args: Any, kwargs: Any) -> Any:
+@@ -378,4 +382,10 @@
+                 bound.arguments = copy.deepcopy(bound.arguments)
+                 params = copy.deepcopy(dict(bound.arguments))
++                if extra_name is not None:
++                    extras = params.pop(extra_name)
++                    for key, value in extras.items():
++                        if key in params:
++                            raise TypeError(f"Keyword {key!r} conflicts with a bound tool argument")
++                        params[key] = value
+                 invocation = (bound.args, bound.kwargs)
+                 if inventory is not None:

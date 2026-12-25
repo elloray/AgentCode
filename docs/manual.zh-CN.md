@@ -1,14 +1,51 @@
 # agents.lean 使用与协议手册
 
-[English](manual.md) · **简体中文**
+[真实模型与实际交付验收](live-acceptance.zh-CN.md) · [L1 证明及部署前提](l1-proof.zh-CN.md)
 
-**agents.lean v3.2.0** 通过**唯一一套纯 `agent-protocol` Lean 4 内核**（总计 ~5.0 MB，0 后台常驻进程，35 条核心协议定理，0 `sorryAx`），将 Coding、浏览器、办公/业务 WorkAgent 与任意 MCP 的规范转化为数学可证、绕不过、可回溯的运行时硬护栏。
+[English](manual.md) · **简体中文** · [L1 固定会话与验证方法](l1-proof.zh-CN.md)
 
-规则与运行状态保存在**模型上下文之外**：上下文压缩、长对话漂移或模型幻觉都无法丢规则、跳过校验或伪造证据。
+本项目仅使用 `agent-protocol`。优先读取 `AGENT-PROTOCOL.md`，否则读取 `AGENTS.md`。两个来源同时包含现行协议会报错。已有配置必须通过审计才会安装钩子。宿主是否真的执行钩子，需要结合 `doctor --probe-codex` 和真实任务记录确认。
 
----
+### 自定义工具、Meta 规则和逐条验收
 
-## 一、一条命令零阻力上手
+参见 [带双人审批的归档示例](../examples/review-policy.md) 及 [验收报告](acceptance.zh-CN.md)。
+
+| 声明 | 含义 |
+| --- | --- |
+| `- tool` | 指定 `version`、`effect`、`inputs`、`outputs` 和 `success`。可用 `source` 限制原始工具名称。声明任意工具后启用封闭清单。 |
+| `effect` | `read`、`write`、`external`、`evidence`。后两种必须声明回执字段。`success` 支持 `ok`、`success`、`exit_code` 和 `mcp`。 |
+| `- meta` | 使用 `for_tools` 指定工具名，或用 `for_effect` 选择完整分组。`require_kind` 可取 `requireSince`、`forbidAfter`、`workflow`、`limit`、`deny`、`obligate`。 |
+| `evidence` 和 `require_when` | 限制可接受的成功证据工具以及匹配谓词。`where` 指定绑定。前置规则还可要求 `consume_once` 和 `max_age_secs`。 |
+| `ceiling` | 对 `limit` 要求不可重置的会话总次数上限，按人分组或累计金额不能替代该约束。 |
+| `- clause` | `intent` 保存原文，`rule` 指向展开后 ID。`facts` 须在至少一个示例中出现。`positive` 和 `negative` 都是包含 `history`、`call` 的单行 JSON，历史按时间正序。正例须通过全部规则，反例须被指定规则拒绝。 |
+
+`distinct(arg.author, arg.reviewer1, arg.reviewer2)` 要求三个非空、无空白且互异的字符串 ID。宿主负责身份认证和授权。Meta 比较已声明的规则、谓词和工作流见证。样例无法单独证明自然语言翻译完整。
+
+`AGENT_GUARD_SESSION` 或显式会话优先。无显式选择时，优先关联匹配的宿主线程或唯一活跃任务，多任务歧义会被拒绝。`verify` 与 `report` 均支持 `--require-complete` 和 `--replay-only`。`--require-sig` 默认要求完成。预检未提交、回执未决、最后一次 Stop 未通过、观察模式或模拟会话均不能通过严格完成检查。保留原始调用 ID、代理身份与输入以补交真实回执。仅在确定没有派发时释放预占。
+
+### 让 Meta 规则检查实际证据
+
+[冻结与维护示例](../examples/records-hold.md)展示完整语法。用 `agents-lean check --agents-md examples/records-hold.md` 在接入宿主前检查。
+
+- **字段与结果**。`inputs: []` 可以省略。`external`、`evidence` 必须声明至少一个 `outputs` 字段。`input_types: [revision:int]` 和 `output_types: [done:bool, receiptId:id]` 的字段必须在对应清单中。类型有 `int`、`string`、`bool`、`id`。`id` 接受非空字符串或非负整数，布尔值无效。整数输入范围为 −2⁶³ 至 2⁶⁴−1。跨语言 ID 优先用十进制字符串，JavaScript 超出安全整数范围会被拒绝。
+- **业务成功**。`success: ok` 要求宿主明确返回 `ok=true`。普通布尔字段的 `false` 是有效值。需要真值时写 `success_when: out.done == true`。条件只能引用已声明字段。成功标志为真而业务证据不合格时调用仍未决，明确返回 `ok=false` 则记为失败。
+- **前置与禁令**。`requireSince` 的 `evidence` 是允许的来源。`forbidAfter` 必须列出需要触发禁令的全部来源，不能私自缩小触发条件。默认不允许 `cleared_by`。允许解除时由 Meta 明列 `allow_clear_by: $host:release_record`，同一对象的解除同时声明 `where` 与 `clear_field`。不接受通配、普通工具或能触发同一禁令的解除事件。
+- **有序工作流**。`in_state` 指定必须到达的禁止状态。简单转移会自动尝试有限条路径。有条件、循环、通配或依赖其他规则时，用 `witness` 给出按时间正序排列的单行 JSON 事件数组。每一步都按真实的首条匹配顺序、前置规则和已声明契约检查，最后必须由该工作流自身拒绝目标。没有可验证路径时拒绝加载。它保证存在一条有效见证，不能推出所有业务情形都已列全。
+- **条款**。正反样例的历史也必须逐步可执行，历史时间不能逆序。负例必须由指名规则拦截。若工具清单已封闭，样例的调用及成功回执必须满足对应契约。
+
+### 引擎身份与回执恢复
+
+`check` 分别打印策略内容与实际执行引擎的摘要。可信启动器可设置 `AGENT_GUARD_EXPECT_KERNEL_SHA256` 固定预期内核。签名会话和快照绑定内核、代理与协议，更换构建或签名密钥后须另开会话。严格重放保留原始二进制和密钥。`agents-lean verify --session task-1 --replay-only --compare-engine` 可比较其他构建，只给出诊断结果，不能据此签发完成结论。
+
+Codex 直接执行的参数数组原样用于分类和测试认证。补丁预检记录每个目标的预期内容摘要。回调核对全部新增、修改、删除或移动文件的实际状态及成功清单。无法判定的补丁、错误页签或缺失业务回执都会保留预占。用 `status --json` 查找 `agent`、`checkSeq`、`startedMs`、`toolUseId` 和 `missing`。核实结果后在原适配器内用同一请求补交，不要重复执行可能已经生效的动作。钩子的事后反馈无法撤销已发生的外部副作用。派生会话前需完成所有未决调用并关闭自有页签。
+
+仅受信任的操作员可在已签名、强制执行的 MCP 会话中使用 `agents-lean reconcile-mcp --session task-1 --from-file receipt.json`。请先核对服务端记录。文件的 `response` 是原始 MCP `result` 对象，`checkSeq`、`toolUseId`、`agent`、`tool` 和 `arguments` 须匹配原预检。命令复用原适配器校验，记录宿主补交标记，不重新发起业务调用。必须隔离操作员命令和密钥。代理没有独立验证远端服务签名，无法替宿主判断回执来源。SDK 只能释放自身尚未执行、没有未决回执的预占。
+
+```json
+{"checkSeq":2,"toolUseId":"mcp-123-1","agent":null,"tool":"store","arguments":{"ref":"A"},"response":{"ok":true,"ref":"A","receiptId":"r-1"}}
+```
+
+## 一、接入新项目
 
 安装（`scripts/install.sh`）或编译（`./scripts/build.sh`）后，确保 `agents-lean` 在 `PATH` 中：
 
@@ -51,16 +88,16 @@ agents-lean inspect-tools -- npx -y chrome-devtools-mcp@latest
 agents-lean inspect-tools --url https://mcp.example.com/mcp --header "Authorization: Bearer $MCP_TOKEN"
 
 # 离线自然语言 -> ```agent-protocol``` + Lean 4 静态审计
-agents-lean draft \
-  "调用 deploy_k8s 前必须先调用 helm_diff，禁止调用 slack_*，最多调用 run_migration 2 次，结束前关闭自开浏览器页面" \
-  --out AGENTS.md
+agents-lean draft "调用 deploy_k8s 前必须先调用 helm_diff，禁止调用 slack_*，浏览器必须新开页面并在结束前关闭" --out candidate.md
 
 # LLM 闭环生成（自动注入真实工具名 + 最多 3 轮 Lean 4 报错自动修复）
-agents-lean draft --llm --provider ollama --from-file docs/rules.txt --out AGENTS.md
+agents-lean draft --llm "before deploy_k8s require helm_diff" --out candidate-llm.md
 # 支持 provider：ollama | gemini | openai | anthropic
 
-# Lean 4 静态审计 + 实时反例预览 + 工具名拼写匹配检查
+# 审计当前策略。preview 单独展示生成的单规则示例
 agents-lean check
+agents-lean check --json
+agents-lean preview
 agents-lean presets
 agents-lean syntax
 ```
@@ -69,11 +106,11 @@ agents-lean syntax
 
 ## 二、日常工作流
 
-正常允许的调用由 Lean 4 `FastState` 在 O(1) 时间内无感放行；被拦截时会返回结构化 `Repair Hint`，Agent 通常会自动修正（例如先读文件再改写、先新开页面再点击）。
+Lean 4 `FastState` 增量判定调用。端到端耗时还取决于规则、活动对象数量、宿主和日志落盘。拒绝时返回修复提示。
 
 ### 可信宿主信号（`run-test` 与 `signal`）
 
-所有 `$host:*` 信号只能由宿主注入，模型无法伪造：
+受信任的宿主负责注入 `$host:*` 信号。隔离宿主命令、签名密钥和运行时目录，避免代理直接取得签发权限。
 
 ```sh
 # 通过可信宿主运行测试；只有真实退出码 0 才记录 $host:test_pass
@@ -90,7 +127,7 @@ agents-lean signal phase phase=implement
 ### 实时驾驶舱与会话管理
 
 ```sh
-# 实时监控台（y 审批 / t 测试通过 / c 解除循环 / d 去污 / s 查看状态）
+# 实时监控台（y 审批 / c 解除循环 / d 去污 / s 查看状态）
 agents-lean watch [--session <ID>]
 
 # 查看当前 Lean 4 状态、待办义务与已追踪对象（默认人类可读，脚本加 --json）
@@ -99,7 +136,7 @@ agents-lean status [--session <ID>] [--json]
 # 列出当前工作区全部隔离会话（支持直接传 s-<12hex>）
 agents-lean sessions
 
-# 清空指定会话的日志、快照与待审批记录
+# 只允许清理未签名的模拟会话。已签名或真实任务必须保留历史
 agents-lean reset [--session <ID>]
 
 # 为子 Agent 初始化派生会话
@@ -138,8 +175,8 @@ safe_commands: ["cargo check", "cargo clippy"]
 test_commands: ["cargo test"]
 
 - id: protect-migrations
-  deny: Write, Edit, MultiEdit, NotebookEdit
-  when: this.arg.path starts_with "migrations/"
+  deny: Write, Edit, MultiEdit, Delete
+  when: arg.path starts_with "migrations/"
   message: "禁止修改数据库迁移目录。"
 ```
 
@@ -150,13 +187,15 @@ presets: [browser/strict-active-tab]
 context_anchor: true
 ```
 
-`browser/strict-active-tab` 自动强制：
+MCP 代理在开页前自动发起一次经过预检和提交的列页，受普通策略限制。原始 SDK 和钩子需先发出 `list_pages` 或 `browser_tabs(action=list)`，SDK 包装器也可传入 `inventory`。Chrome 新增页必须是唯一增量，可信 SDK 可只回传稳定的新 `pageId`，原清单继续保留。已关闭的稳定 ID 不能复用。Playwright 索引从 0 连续编号，按最新页优先关闭，同一会话只使用一种浏览器适配器。并发变化无法核实时保持未决。严格预设会执行以下检查。
 - 在点击、快照、截图、上传、弹窗、缩放、模拟或导航前必须先新开自己的页签（`new_page` / `browser_new_tab`）。
 - 后台新开页签（`new_page(background=true)`）须显式 `select_page` 选中后才可操作。
 - 即使已新开过页面，显式传入他人 `pageId` 仍会被硬拦截；分页参数 `pageIdx` 不会与 `pageId` 混淆。
 - 结束前（Stop-Gate）必须关闭本会话打开的全部页签。
 
 ### WorkAgent / 财务 / 多阶段 SOP
+
+`work/verifier-gate` 将最近一次结论与 `doc` 和 `version` 绑定。
 
 ```agent-protocol
 presets: [work/draft-before-send, work/verifier-gate]
@@ -170,8 +209,8 @@ wait_approval_secs: 60
   message: "单会话对同一供应商累计支出不得超过 5000。"
 
 - id: approve-prod-delete
-  before: delete_*
-  when: this.arg.env == "prod"
+  before: delete_record
+  when: arg.env == "prod"
   require: $host:approve
   consume_once: true
   valid_for_secs: 300
@@ -190,7 +229,7 @@ wait_approval_secs: 60
 | `mode` | `enforce` \| `observe` | `observe` 仅记录不拦截，方便首日零阻力接入 |
 | `context_anchor` | `true` \| `false` | 在 Hook 与 MCP JSON/SSE 响应中回注确定性状态锚点 |
 | `safe_commands` | 字符串列表 | 允许通过 `safe_exec` 的只读/检查命令 |
-| `test_commands` | 字符串列表 | 退出码为 0 时自动记录 `$host:test_pass` 的测试命令 |
+| `test_commands` | 字符串列表 | 完整参数匹配，显式设置会替代默认测试。仅已准入且真实退出码为 0 的执行可取得 `$host:test_pass` |
 | `allow_raw_shell` | `true` \| `false` | 是否关闭严格 Shell 分类（默认 `false`） |
 | `wait_approval_secs` | 整数 | 遇人工审批规则时原地等待热放行的秒数 |
 | `alias` | `原始名 -> 标准名` | 自定义工具别名映射（`*` 通配符可直接使用） |
@@ -215,6 +254,7 @@ agents-lean keygen
 
 # 离线 SHA-256 哈希链 + 可选 HMAC + Lean 4 全量重放验真
 agents-lean verify [--session <ID>] [--all-sessions] [--require-sig]
+agents-lean verify --session "$SESSION" --require-sealed --expect-head "$HEAD_AT_STOP" --expect-document "$DOCUMENT_AT_START"
 
 # 导出 HTML / Markdown 合规证明书
 agents-lean report [--all-sessions] --format html --out cert.html
@@ -233,6 +273,12 @@ agents-lean suggest-rules
 agents-lean anchor-git [--verify-trailer "<MSG>"]
 ```
 
+### 验签和本地 Git 记录
+
+每条日志的 `authMode` 都在哈希覆盖范围内，同一会话全程一致。`authentication=verified-hmac-sha256` 表示已用宿主密钥核实签名。缺少原密钥时，签名会话只允许 `--replay-only` 查看决策，结果标记为 `INCOMPLETE` 和 `unverified-signatures`。`unsigned` 只表示本机未签名运行。受信任的验收入口应指定 `--require-sig` 或 `--require-sealed`。换构建或日志格式后开启新会话，旧记录配合原始工具和密钥复核。
+
+`anchor-git` 要求签名、完成、当前工作区规则和源文件摘要一致。已固定 L1 的任务还会复核封存。`--verify-trailer` 校验唯一完整的凭据块。可在有需要的仓库中运行 `bash scripts/install-git-hook.sh --repo "$REPO" --strict`。它为 Git 安装 `prepare-commit-msg` 和 `commit-msg`，检查提交说明中的原有凭据及正常编辑后的最终文本。指定会话可用 `--session` 或 `AGENT_GUARD_SESSION`。安装器遇到已有的其他钩子或自定义钩子目录会退出。用户拥有的本地钩子无法约束其他机器和未受管的 Git 客户端。凭据指向会话，提交内容、分支权限和合入还需要独立的服务端检查。
+
 ### 零依赖 SDK 与模板
 
 - Python SDK：[`sdk/python/lean_agent_guard.py`](../sdk/python/lean_agent_guard.py)
@@ -246,7 +292,7 @@ agents-lean anchor-git [--verify-trailer "<MSG>"]
 
 | 分类 | 命令 |
 | :--- | :--- |
-| 配置与规则 | `setup`, `init`, `inspect-tools`, `wrap-mcp`, `draft [--llm]`, `check`, `presets`, `setup-claude`, `setup-codex`, `setup-cursor`, `setup-gemini`, `doctor`, `syntax` |
+| 配置与规则 | `setup`, `init`, `inspect-tools`, `wrap-mcp`, `draft [--llm]`, `check`, `presets`, `setup-claude`, `setup-codex`, `codex-exec`, `setup-cursor`, `setup-gemini`, `doctor`, `syntax` |
 | 运行时拦截 | `proxy`（stdio 与 `--upstream-url`）, `proxy-http`, `exec`, `protocol-serve`, `hook`, `post-hook`, `stop-hook`, `session-anchor`, `codex-hook`, `cursor-hook`, `gemini-hook` |
 | 运维与审计 | `status`, `sessions`, `watch`, `signal`, `spawn`, `run-test`, `reset`, `verify`, `report`, `keygen`, `simulate`, `repl`, `policy-diff`, `suggest-rules`, `anchor-git`, `sandbox-profile` |
 

@@ -6,20 +6,27 @@ set -euo pipefail
 # Usage:
 #   # 1) Install from local built repo or prebuilt release archive:
 #   ./scripts/install.sh
-#   ./scripts/install.sh --from-archive dist/lean-agent-guard-v0.4.0-darwin-arm64.tar.gz
+#   ./scripts/install.sh --from-archive dist/lean-agent-guard-local-darwin-arm64.tar.gz
 #
 #   # 2) Install prebuilt binary directly from GitHub Releases:
-#   curl -fsSL https://raw.githubusercontent.com/elloray/agents.lean/main/scripts/install.sh | sh
-#   VERSION=v0.4.0 INSTALL_DIR=/usr/local/bin sh install.sh
+#   curl -fsSL https://raw.githubusercontent.com/elloray/agents.lean/main/scripts/install.sh | bash
+#   VERSION=latest INSTALL_DIR=/usr/local/bin bash install.sh
 
 REPO="${REPO:-elloray/agents.lean}"
 VERSION="${VERSION:-latest}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 ARCHIVE_PATH=""
+EXPECTED_SHA256=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --sha256)
+      EXPECTED_SHA256="${2:-}"
+      [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid SHA-256" >&2; exit 2; }
+      shift 2
+      ;;
     --from-archive)
+      [[ $# -ge 2 && -f "$2" ]] || { echo "Missing release archive" >&2; exit 2; }
       ARCHIVE_PATH="${2:-}"
       shift 2
       ;;
@@ -32,7 +39,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: install.sh [--from-archive <TAR.GZ>] [--install-dir <DIR>] [--version <TAG>]"
+      echo "Usage: install.sh [--from-archive <TAR.GZ>] [--sha256 <HEX>] [--install-dir <DIR>] [--version <TAG>]"
       exit 0
       ;;
     *)
@@ -46,15 +53,73 @@ mkdir -p "$INSTALL_DIR"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd || pwd)"
 
+verify_release() {
+  local archive="$1"
+  local checksums="$2"
+  local recorded=""
+  local actual
+  if [[ -f "$checksums" ]]; then
+    recorded="$(awk 'NR == 1 {print $1} END { if (NR != 1) exit 1 }' "$checksums")" || {
+      echo "error: expected one release checksum" >&2
+      return 1
+    }
+    if [[ ! "$recorded" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "error: invalid release checksum" >&2
+      return 1
+    fi
+  fi
+  if [[ -z "$recorded" && -z "$EXPECTED_SHA256" ]]; then
+    echo "[agents.lean] Missing checksum. Supply a matching .sha256 file or an independent --sha256 value." >&2
+    return 1
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 < "$archive" | awk '{print $1}')"
+  else
+    actual="$(sha256sum < "$archive" | awk '{print $1}')"
+  fi
+  if [[ ( -n "$recorded" && "$actual" != "$recorded" ) || ( -n "$EXPECTED_SHA256" && "$actual" != "$EXPECTED_SHA256" ) ]]; then
+    echo "error: release SHA-256 mismatch" >&2
+    return 1
+  fi
+  echo "[agents.lean] Verified release SHA-256 $actual"
+}
+
+install_release() {
+  local archive="$1"
+  local checksum="$2"
+  local name member
+  verify_release "$archive" "$checksum"
+  tar -tzf "$archive" > "$TMP_DIR/list"
+  for name in agent-guard-proxy agent-guard-kernel; do
+    member="$(awk -F/ -v n="$name" '$NF==n {print; count++} END {if (count!=1) exit 1}' "$TMP_DIR/list")" || {
+      echo "error: release must contain one $name" >&2
+      return 1
+    }
+    if [[ ! "$member" =~ ^[a-zA-Z0-9_./-]+$ || "$member" == -* ]]; then
+      echo "error: invalid member name" >&2
+      return 1
+    fi
+    # Extract the selected payloads to private, fixed file names.
+    tar -xOzf "$archive" "$member" > "$TMP_DIR/$name"
+    [[ -s "$TMP_DIR/$name" ]] || return 1
+  done
+  install_pair "$TMP_DIR/agent-guard-proxy" "$TMP_DIR/agent-guard-kernel"
+}
+
 install_pair() {
   local proxy_src="$1"
   local kernel_src="$2"
+  if [[ -L "$INSTALL_DIR/agent-guard-proxy" || -L "$INSTALL_DIR/agent-guard-kernel" ]]; then
+    echo "error: refusing to overwrite linked binaries" >&2
+    return 1
+  fi
   cp "$proxy_src" "$INSTALL_DIR/agent-guard-proxy"
   cp "$kernel_src" "$INSTALL_DIR/agent-guard-kernel"
   chmod +x "$INSTALL_DIR/agent-guard-proxy" "$INSTALL_DIR/agent-guard-kernel"
   ln -sf "$INSTALL_DIR/agent-guard-proxy" "$INSTALL_DIR/agents-lean"
   if [[ "$(uname -s)" == "Darwin" ]]; then
-    codesign --force --sign - "$INSTALL_DIR/agent-guard-kernel" >/dev/null 2>&1 || true
+    codesign --force --sign - "$INSTALL_DIR/agent-guard-kernel" >/dev/null
+    codesign --verify "$INSTALL_DIR/agent-guard-kernel"
   fi
 }
 
@@ -62,14 +127,7 @@ if [[ -n "$ARCHIVE_PATH" ]]; then
   echo "[agents.lean] Installing from archive: $ARCHIVE_PATH"
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
-  tar -xzf "$ARCHIVE_PATH" -C "$TMP_DIR"
-  PROXY_BIN="$(find "$TMP_DIR" -name agent-guard-proxy -type f | head -n 1)"
-  KERNEL_BIN="$(find "$TMP_DIR" -name agent-guard-kernel -type f | head -n 1)"
-  if [[ -z "$PROXY_BIN" || -z "$KERNEL_BIN" ]]; then
-    echo "error: archive missing agent-guard-proxy or agent-guard-kernel" >&2
-    exit 1
-  fi
-  install_pair "$PROXY_BIN" "$KERNEL_BIN"
+  install_release "$ARCHIVE_PATH" "${ARCHIVE_PATH%.tar.gz}.sha256"
 elif [[ -f "$REPO_ROOT/proxy/target/release/agent-guard-proxy" && -f "$REPO_ROOT/kernel/.lake/build/bin/agent-guard-kernel" ]]; then
   echo "[agents.lean] Installing locally built binaries from $REPO_ROOT"
   install_pair \
@@ -93,14 +151,10 @@ else
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
   curl -fsSL "$URL" -o "$TMP_DIR/release.tar.gz"
-  tar -xzf "$TMP_DIR/release.tar.gz" -C "$TMP_DIR"
-  PROXY_BIN="$(find "$TMP_DIR" -name agent-guard-proxy -type f | head -n 1)"
-  KERNEL_BIN="$(find "$TMP_DIR" -name agent-guard-kernel -type f | head -n 1)"
-  if [[ -z "$PROXY_BIN" || -z "$KERNEL_BIN" ]]; then
-    echo "error: downloaded archive missing binaries" >&2
-    exit 1
+  if [[ -z "$EXPECTED_SHA256" ]]; then
+    curl -fsSL "${URL%.tar.gz}.sha256" -o "$TMP_DIR/release.sha256"
   fi
-  install_pair "$PROXY_BIN" "$KERNEL_BIN"
+  install_release "$TMP_DIR/release.tar.gz" "$TMP_DIR/release.sha256"
 fi
 
 echo ""
@@ -119,6 +173,9 @@ case ":${PATH}:" in
 esac
 
 echo ""
-echo "30-second Quick Start in any project:"
-echo "  agents-lean setup --write"
-echo "  agents-lean doctor"
+echo "After reviewing the project rules, choose one setup per project"
+echo "  agents-lean setup --codex --trust-guard-hooks --write"
+echo "  agents-lean setup --mcp-only --service FILE --write"
+echo "Run a task from that project"
+echo "  agents-lean task 'GOAL'"
+echo "See docs/first-use.zh-CN.md for trust scope and service examples."

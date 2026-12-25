@@ -17,7 +17,9 @@
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(test)]
+use std::process::ExitStatus;
+use std::process::{Child, Stdio};
 
 #[derive(Debug, Clone)]
 pub struct OsSandboxPolicy {
@@ -72,7 +74,9 @@ pub fn derive_policy_from_lean_state(
             for item in summary.iter().filter_map(|x| x.as_str()) {
                 let lower = item.to_ascii_lowercase();
                 if lower.contains("active(restricted)")
-                    && (lower.contains("secret") || lower.contains("taint") || lower.contains("net"))
+                    && (lower.contains("secret")
+                        || lower.contains("taint")
+                        || lower.contains("net"))
                 {
                     secret_tainted = true;
                 }
@@ -105,6 +109,7 @@ pub fn derive_policy_from_lean_state(
     denied_write_paths.push(rt_dir);
     let default_protected = [
         "AGENTS.md",
+        "AGENT-PROTOCOL.md",
         ".claude",
         ".codex",
         ".cursor",
@@ -144,9 +149,12 @@ pub fn derive_policy_from_lean_state(
 /// Safely escapes a filesystem path for Apple Seatbelt SBPL string literals.
 /// Rejects NUL bytes or control characters (fail-closed against SBPL injection).
 pub fn escape_sbpl_path(p: &Path) -> Result<String, String> {
-    let s = p
-        .to_str()
-        .ok_or_else(|| format!("non-UTF-8 path cannot be sandboxed fail-closed: {}", p.display()))?;
+    let s = p.to_str().ok_or_else(|| {
+        format!(
+            "non-UTF-8 path cannot be sandboxed fail-closed: {}",
+            p.display()
+        )
+    })?;
     if s.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
         return Err(format!("control character in sandbox path rejected: {s:?}"));
     }
@@ -207,11 +215,22 @@ pub fn backend_name() -> &'static str {
 }
 
 /// Runs `cmd` inside the OS-enforced sandbox derived from live Lean 4 state (fail-closed).
+#[cfg(test)]
 pub fn run_command_sandboxed(
     cmd: &[String],
     cwd: &Path,
     policy: &OsSandboxPolicy,
 ) -> Result<ExitStatus, String> {
+    sandboxed_command(cmd, cwd, policy)?
+        .status()
+        .map_err(|e| format!("Sandboxed command failed: {e}"))
+}
+
+pub fn sandboxed_command(
+    cmd: &[String],
+    cwd: &Path,
+    policy: &OsSandboxPolicy,
+) -> Result<std::process::Command, String> {
     if cmd.is_empty() {
         return Err("sandboxed command cannot be empty".to_string());
     }
@@ -223,20 +242,20 @@ pub fn run_command_sandboxed(
         if !sandbox_exec.exists() {
             return Err("macOS /usr/bin/sandbox-exec unavailable (fail-closed)".to_string());
         }
-        Command::new(sandbox_exec)
+        let mut command = crate::daemon::tool_command(sandbox_exec);
+        command
             .arg("-p")
             .arg(&sbpl)
             .arg("--")
             .arg(&cmd[0])
             .args(&cmd[1..])
-            .current_dir(cwd)
-            .status()
-            .map_err(|e| format!("failed launching macOS Seatbelt sandbox: {e}"))
+            .current_dir(cwd);
+        Ok(command)
     }
 
     #[cfg(target_os = "linux")]
     {
-        run_linux_landlock(cmd, cwd, policy)
+        Ok(build_linux_landlock_command(cmd, cwd, policy))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -264,7 +283,7 @@ pub fn spawn_command_sandboxed(
         if !sandbox_exec.exists() {
             return Err("macOS /usr/bin/sandbox-exec unavailable (fail-closed)".to_string());
         }
-        Command::new(sandbox_exec)
+        crate::daemon::tool_command(sandbox_exec)
             .arg("-p")
             .arg(&sbpl)
             .arg("--")
@@ -331,11 +350,7 @@ pub fn expand_landlock_writable_excluding(
 }
 
 #[cfg(target_os = "linux")]
-fn build_linux_landlock_command(
-    cmd: &[String],
-    cwd: &Path,
-    policy: &OsSandboxPolicy,
-) -> Command {
+fn build_linux_landlock_command(cmd: &[String], cwd: &Path, policy: &OsSandboxPolicy) -> Command {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
@@ -413,7 +428,7 @@ fn build_linux_landlock_command(
     }
     let block_net = !policy.allow_network;
 
-    let mut command = Command::new(&cmd[0]);
+    let mut command = crate::daemon::tool_command(&cmd[0]);
     command.args(&cmd[1..]).current_dir(cwd);
 
     unsafe {
@@ -425,7 +440,11 @@ fn build_linux_landlock_command(
             // TCP connect restriction — NEVER silently degrade to open network!
             let attr = LandlockRulesetAttr {
                 handled_access_fs: WRITE_MASK,
-                handled_access_net: if block_net { LANDLOCK_ACCESS_NET_CONNECT_TCP } else { 0 },
+                handled_access_net: if block_net {
+                    LANDLOCK_ACCESS_NET_CONNECT_TCP
+                } else {
+                    0
+                },
             };
             let attr_size = if block_net {
                 std::mem::size_of::<LandlockRulesetAttr>()
@@ -471,17 +490,6 @@ fn build_linux_landlock_command(
 }
 
 #[cfg(target_os = "linux")]
-fn run_linux_landlock(
-    cmd: &[String],
-    cwd: &Path,
-    policy: &OsSandboxPolicy,
-) -> Result<ExitStatus, String> {
-    build_linux_landlock_command(cmd, cwd, policy)
-        .status()
-        .map_err(|e| format!("failed launching Linux Landlock sandbox (fail-closed): {e}"))
-}
-
-#[cfg(target_os = "linux")]
 fn spawn_linux_landlock_piped(
     cmd: &[String],
     cwd: &Path,
@@ -509,11 +517,8 @@ mod tests {
                 "net:secret-taint: ACTIVE(restricted)"
             ]
         });
-        let pol = derive_policy_from_lean_state(
-            &ws,
-            Some(&proto_st),
-            &[vec!["migrations".to_string()]],
-        );
+        let pol =
+            derive_policy_from_lean_state(&ws, Some(&proto_st), &[vec!["migrations".to_string()]]);
         assert!(pol.writable_paths.is_empty());
         assert!(!pol.allow_network);
         let sbpl = render_macos_sbpl(&pol).unwrap();
@@ -539,20 +544,27 @@ mod tests {
         std::fs::write(base.join("AGENTS.md"), "rules").unwrap();
         std::fs::write(base.join(".codex/hooks.json"), "{}").unwrap();
 
-        let pol = derive_policy_from_lean_state(
-            &base,
-            None,
-            &[vec!["migrations".to_string()]],
-        );
+        let pol = derive_policy_from_lean_state(&base, None, &[vec!["migrations".to_string()]]);
         let eff = expand_landlock_writable_excluding(&pol.writable_paths, &pol.denied_write_paths);
         let src_real = canonicalize_best_effort(&base.join("src"));
         let mig_real = canonicalize_best_effort(&base.join("migrations"));
         let codex_real = canonicalize_best_effort(&base.join(".codex"));
         let ag_real = canonicalize_best_effort(&base.join("AGENTS.md"));
         assert!(eff.contains(&src_real), "src/ must stay writable: {eff:?}");
-        assert!(!eff.iter().any(|p| p == &mig_real || mig_real.starts_with(p)), "migrations/ must be excluded");
-        assert!(!eff.iter().any(|p| p == &codex_real || codex_real.starts_with(p)), ".codex/ must be excluded");
-        assert!(!eff.iter().any(|p| p == &ag_real || ag_real.starts_with(p)), "AGENTS.md must be excluded");
+        assert!(
+            !eff.iter()
+                .any(|p| p == &mig_real || mig_real.starts_with(p)),
+            "migrations/ must be excluded"
+        );
+        assert!(
+            !eff.iter()
+                .any(|p| p == &codex_real || codex_real.starts_with(p)),
+            ".codex/ must be excluded"
+        );
+        assert!(
+            !eff.iter().any(|p| p == &ag_real || ag_real.starts_with(p)),
+            "AGENTS.md must be excluded"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -560,56 +572,73 @@ mod tests {
     #[test]
     fn macos_seatbelt_blocks_escape_write_and_protected_file_live() {
         let base = std::env::temp_dir().join(format!("ag-sb-unit-{}", std::process::id()));
-        let outside = std::env::temp_dir().join(format!("ag-sb-outside-{}.txt", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("ag-sb-outside-{}.txt", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_file(&outside);
         std::fs::create_dir_all(base.join("migrations")).unwrap();
         std::fs::write(base.join("AGENTS.md"), "protected").unwrap();
 
-        let pol = derive_policy_from_lean_state(
-            &base,
-            None,
-            &[vec!["migrations".to_string()]],
-        );
+        let pol = derive_policy_from_lean_state(&base, None, &[vec!["migrations".to_string()]]);
 
         // 1. Write inside workspace allowed
         let ok_st = run_command_sandboxed(
-            &["/bin/sh".into(), "-c".into(), "echo ok > allowed.txt".into()],
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo ok > allowed.txt".into(),
+            ],
             &base,
             &pol,
         )
         .unwrap();
-        assert!(ok_st.success(), "expected write inside workspace to succeed");
+        assert!(
+            ok_st.success(),
+            "expected write inside workspace to succeed"
+        );
 
         // 2. Write outside workspace MUST be denied by macOS kernel!
         let esc_cmd = format!("echo escape > '{}'", outside.display());
-        let esc_st = run_command_sandboxed(
-            &["/bin/sh".into(), "-c".into(), esc_cmd],
-            &base,
-            &pol,
-        )
-        .unwrap();
-        assert!(!esc_st.success(), "expected outside write to be blocked by Seatbelt");
+        let esc_st =
+            run_command_sandboxed(&["/bin/sh".into(), "-c".into(), esc_cmd], &base, &pol).unwrap();
+        assert!(
+            !esc_st.success(),
+            "expected outside write to be blocked by Seatbelt"
+        );
         assert!(!outside.exists(), "outside file must not have been created");
 
         // 3. Write to protected `migrations/001.sql` inside workspace MUST be denied by Seatbelt!
         let prot_st = run_command_sandboxed(
-            &["/bin/sh".into(), "-c".into(), "echo hack > migrations/001.sql".into()],
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo hack > migrations/001.sql".into(),
+            ],
             &base,
             &pol,
         )
         .unwrap();
-        assert!(!prot_st.success(), "expected protected path write to be blocked by Seatbelt");
+        assert!(
+            !prot_st.success(),
+            "expected protected path write to be blocked by Seatbelt"
+        );
         assert!(!base.join("migrations/001.sql").exists());
 
         // 4. Write to `AGENTS.md` MUST be denied by Seatbelt!
         let ag_st = run_command_sandboxed(
-            &["/bin/sh".into(), "-c".into(), "echo hack > AGENTS.md".into()],
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo hack > AGENTS.md".into(),
+            ],
             &base,
             &pol,
         )
         .unwrap();
-        assert!(!ag_st.success(), "expected AGENTS.md write to be blocked by Seatbelt");
+        assert!(
+            !ag_st.success(),
+            "expected AGENTS.md write to be blocked by Seatbelt"
+        );
 
         // 5. Network-blocked policy MUST reject outbound TCP connect at OS kernel level!
         let mut net_pol = pol.clone();
@@ -618,13 +647,17 @@ mod tests {
             &[
                 "python3".into(),
                 "-c".into(),
-                "import socket; s=socket.socket(); s.settimeout(1); s.connect(('1.1.1.1', 80))".into(),
+                "import socket; s=socket.socket(); s.settimeout(1); s.connect(('1.1.1.1', 80))"
+                    .into(),
             ],
             &base,
             &net_pol,
         )
         .unwrap();
-        assert!(!net_st.success(), "expected outbound TCP connect to be blocked when secret_tainted");
+        assert!(
+            !net_st.success(),
+            "expected outbound TCP connect to be blocked when secret_tainted"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_file(&outside);

@@ -2,12 +2,12 @@ use crate::http_mcp::parse_raw_http_response;
 use crate::kernel_client::KernelClient;
 use crate::protocol;
 use crate::tool_discovery;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 /// Traceability entry mapping a user's natural-language clause to the generated rule and Lean 4 theorem.
@@ -72,7 +72,10 @@ fn split_clauses(text: &str) -> Vec<String> {
 
     for i in 0..len {
         let c = chars[i];
-        let is_hard_sep = matches!(c, '\n' | '。' | '；' | ';' | '，' | ',' | '！' | '!' | '?' | '？');
+        let is_hard_sep = matches!(
+            c,
+            '\n' | '。' | '；' | ';' | '，' | ',' | '！' | '!' | '?' | '？'
+        );
         let is_en_sentence_dot = c == '.'
             && (i + 1 == len || chars[i + 1].is_whitespace())
             && (i == 0 || !chars[i - 1].is_whitespace());
@@ -93,8 +96,7 @@ fn extract_ascii_tokens(clause: &str) -> Vec<String> {
     let mut cur = String::new();
 
     for ch in clause.chars() {
-        let is_tok_char = ch.is_ascii_alphanumeric()
-            || matches!(ch, '.' | '_' | '-' | '/' | ':');
+        let is_tok_char = ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '/' | ':');
         if is_tok_char {
             cur.push(ch);
         } else if !cur.is_empty() {
@@ -389,7 +391,6 @@ fn push_unique(vec: &mut Vec<String>, item: String) {
     }
 }
 
-
 /// Deterministically compile CN/EN natural-language rules directly into a verified
 /// ```` ```agent-protocol ```` contract (Universal Formal Protocol for Coding, Browser & WorkAgents).
 pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
@@ -399,7 +400,6 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
     let mut explanations: Vec<DraftExplanation> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
-    let mut wait_approval_secs: Option<u64> = None;
 
     for clause in &clauses {
         let low = clause.to_ascii_lowercase();
@@ -425,7 +425,7 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
             explanations.push(DraftExplanation {
                 intent: clause.clone(),
                 rule: "presets: browser/own-page (new_page -> navigate/click/fill/type_text bound by pageId)".to_string(),
-                theorem: "browser_own_page_holds + checkFast_eq_allowed".to_string(),
+                theorem: "checkFast_eq_allowed".to_string(),
             });
         }
 
@@ -433,6 +433,8 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
         if contains_any(
             &low,
             &[
+                "结束前关闭",
+                "结束前必须关闭",
                 "关闭页面",
                 "关掉页面",
                 "关闭标签页",
@@ -473,7 +475,7 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
             explanations.push(DraftExplanation {
                 intent: clause.clone(),
                 rule: "presets: coding/read-before-edit (Read(path) before Edit/MultiEdit/Write(path))".to_string(),
-                theorem: "read_before_edit_holds".to_string(),
+                theorem: "sinceBoundFlag_implies_ok_witness".to_string(),
             });
         }
 
@@ -517,7 +519,10 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                 "fresh-test-before-push",
             ],
         ) {
-            let want_fresh = contains_any(&low, &["新鲜", "有效期", "fresh", "ttl", "分钟", "秒", "min", "sec"]);
+            let want_fresh = contains_any(
+                &low,
+                &["新鲜", "有效期", "fresh", "ttl", "分钟", "秒", "min", "sec"],
+            );
             let pid = if want_fresh {
                 "coding/fresh-test-before-push"
             } else {
@@ -527,7 +532,7 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
             explanations.push(DraftExplanation {
                 intent: clause.clone(),
                 rule: format!("presets: {pid}"),
-                theorem: "requireSince_blocks_without_evidence".to_string(),
+                theorem: "checkFast_eq_allowed".to_string(),
             });
         }
 
@@ -549,8 +554,9 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
             push_unique(&mut presets, "net/secret-taint".to_string());
             explanations.push(DraftExplanation {
                 intent: clause.clone(),
-                rule: "presets: net/secret-taint (after Read(.env/keys) forbid outbound egress)".to_string(),
-                theorem: "forbidAfter_blocks_while_tainted".to_string(),
+                rule: "presets: net/secret-taint (after Read(.env/keys) forbid outbound egress)"
+                    .to_string(),
+                theorem: "forbidAfter_blocks_after_trigger".to_string(),
             });
         }
 
@@ -572,33 +578,19 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
             explanations.push(DraftExplanation {
                 intent: clause.clone(),
                 rule: "presets: work/draft-before-send (create_draft -> send_email bound by draftId, consume_once)".to_string(),
-                theorem: "requireSince_blocks_without_evidence".to_string(),
+                theorem: "checkFast_eq_allowed".to_string(),
             });
         }
 
-        // 8. WorkAgent: human approval / verifier gate (`work/verifier-gate`)
-        if contains_any(
-            &low,
-            &[
-                "人工审批",
-                "人工确认",
-                "需要审批",
-                "复核",
-                "verifier-gate",
-                "verifier gate",
-                "human approval",
-                "require approval",
-            ],
-        ) {
+        // A quality verdict is not a human approval or an identity attestation.
+        if contains_any(&low, &["verifier-gate", "verifier gate", "verify_quality"]) {
             push_unique(&mut presets, "work/verifier-gate".to_string());
-            wait_approval_secs.get_or_insert(60);
             explanations.push(DraftExplanation {
                 intent: clause.clone(),
-                rule: "presets: work/verifier-gate + wait_approval_secs: 60".to_string(),
-                theorem: "requireSince_blocks_without_evidence".to_string(),
+                rule: "presets: work/verifier-gate (doc, version, verdict)".to_string(),
+                theorem: "checkFast_eq_allowed".to_string(),
             });
         }
-
         // 9. WorkAgent: cumulative spend cap (`sum_of amount` or `work/spend-limit`)
         if contains_any(
             &low,
@@ -624,7 +616,7 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                     explanations.push(DraftExplanation {
                         intent: clause.clone(),
                         rule: format!("limit[{id}]: sum_of amount <= {cap}"),
-                        theorem: "limit_sumOf_blocks_at_cap".to_string(),
+                        theorem: "checkFast_eq_allowed".to_string(),
                     });
                 }
             } else {
@@ -632,7 +624,7 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                 explanations.push(DraftExplanation {
                     intent: clause.clone(),
                     rule: "presets: work/spend-limit (sum_of amount <= 10000)".to_string(),
-                    theorem: "limit_sumOf_blocks_at_cap".to_string(),
+                    theorem: "checkFast_eq_allowed".to_string(),
                 });
             }
         }
@@ -661,7 +653,7 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                     explanations.push(DraftExplanation {
                         intent: clause.clone(),
                         rule: format!("limit[{id}]: consecutive_same path <= {n}"),
-                        theorem: "limit_blocks_at_cap".to_string(),
+                        theorem: "checkFast_eq_allowed".to_string(),
                     });
                 }
             } else {
@@ -669,14 +661,18 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                 explanations.push(DraftExplanation {
                     intent: clause.clone(),
                     rule: "presets: coding/anti-loop".to_string(),
-                    theorem: "limit_blocks_at_cap".to_string(),
+                    theorem: "checkFast_eq_allowed".to_string(),
                 });
             }
         }
         // 11. Blast-radius: distinct files cap
-        else if contains_any(&low, &["个文件", "文件", "files", "blast radius", "blast-radius"])
-            && contains_any(&low, &["最多", "不超过", "上限", "max", "at most", "limit", "cap"])
-        {
+        else if contains_any(
+            &low,
+            &["个文件", "文件", "files", "blast radius", "blast-radius"],
+        ) && contains_any(
+            &low,
+            &["最多", "不超过", "上限", "max", "at most", "limit", "cap"],
+        ) {
             if let Some(n) = extract_first_positive_int(clause) {
                 let id = "blast-radius-files".to_string();
                 if seen_ids.insert(id.clone()) {
@@ -686,7 +682,7 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                     explanations.push(DraftExplanation {
                         intent: clause.clone(),
                         rule: format!("limit[{id}]: distinct_by path <= {n}"),
-                        theorem: "limit_blocks_at_cap".to_string(),
+                        theorem: "checkFast_eq_allowed".to_string(),
                     });
                 }
             } else {
@@ -694,13 +690,22 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                 explanations.push(DraftExplanation {
                     intent: clause.clone(),
                     rule: "presets: coding/blast-radius".to_string(),
-                    theorem: "limit_blocks_at_cap".to_string(),
+                    theorem: "checkFast_eq_allowed".to_string(),
                 });
             }
         }
 
         // 12. "Before editing <A> read <B>" / "改 <A> 前先看 <B>"
-        if contains_any(&low, &["前先看", "前先读", "前必须读", "before editing", "before modifying"]) {
+        if contains_any(
+            &low,
+            &[
+                "前先看",
+                "前先读",
+                "前必须读",
+                "before editing",
+                "before modifying",
+            ],
+        ) {
             let path_toks: Vec<String> = tokens
                 .iter()
                 .filter(|t| looks_like_path(t))
@@ -716,8 +721,10 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                     ));
                     explanations.push(DraftExplanation {
                         intent: clause.clone(),
-                        rule: format!("requireSince[{id}]: Read('{doc_p}') before Edit('{target_p}')"),
-                        theorem: "requireSince_blocks_without_evidence".to_string(),
+                        rule: format!(
+                            "requireSince[{id}]: Read('{doc_p}') before Edit('{target_p}')"
+                        ),
+                        theorem: "checkFast_eq_allowed".to_string(),
                     });
                 }
             }
@@ -752,7 +759,7 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                         explanations.push(DraftExplanation {
                             intent: clause.clone(),
                             rule: format!("deny[{id}]: block edits under '{clean}'"),
-                            theorem: "deny_blocks_matching".to_string(),
+                            theorem: "deny_rule_blocks".to_string(),
                         });
                     }
                 }
@@ -779,7 +786,7 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                     explanations.push(DraftExplanation {
                         intent: clause.clone(),
                         rule: format!("requireSince[{id}]: {need_tool} before {target_tool}"),
-                        theorem: "requireSince_blocks_without_evidence".to_string(),
+                        theorem: "checkFast_eq_allowed".to_string(),
                     });
                 }
             }
@@ -800,7 +807,7 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                     explanations.push(DraftExplanation {
                         intent: clause.clone(),
                         rule: format!("forbidAfter[{id}]: after {trig_tool} forbid {forb_tool}"),
-                        theorem: "forbidAfter_blocks_while_tainted".to_string(),
+                        theorem: "forbidAfter_blocks_after_trigger".to_string(),
                     });
                 }
             }
@@ -808,7 +815,16 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
 
         // 14c. Generic Stop-Gate obligation: `调用 A 后结束前必须调用 B` / `obligate A fulfill B` / `结束前必须调用 B`
         if !tool_toks.is_empty()
-            && !contains_any(&low, &["关闭页面", "关掉页面", "跑测试", "test-before-stop", "close-own-pages"])
+            && !contains_any(
+                &low,
+                &[
+                    "关闭页面",
+                    "关掉页面",
+                    "跑测试",
+                    "test-before-stop",
+                    "close-own-pages",
+                ],
+            )
             && contains_any(
                 &low,
                 &[
@@ -822,13 +838,12 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                 ],
             )
         {
-            let (trig, ful) = if tool_toks.len() >= 2
-                && contains_any(&low, &["后", "after", "obligate"])
-            {
-                (tool_toks[0].clone(), tool_toks[1].clone())
-            } else {
-                ("*".to_string(), tool_toks[0].clone())
-            };
+            let (trig, ful) =
+                if tool_toks.len() >= 2 && contains_any(&low, &["后", "after", "obligate"]) {
+                    (tool_toks[0].clone(), tool_toks[1].clone())
+                } else {
+                    ("*".to_string(), tool_toks[0].clone())
+                };
             let id = format!("obligate-{}-before-stop", slugify(&ful));
             if !slugify(&ful).is_empty() && seen_ids.insert(id.clone()) {
                 custom_blocks.push(format!(
@@ -836,7 +851,9 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                 ));
                 explanations.push(DraftExplanation {
                     intent: clause.clone(),
-                    rule: format!("obligate[{id}]: after {trig} fulfill {ful} before $lifecycle:stop"),
+                    rule: format!(
+                        "obligate[{id}]: after {trig} fulfill {ful} before $lifecycle:stop"
+                    ),
                     theorem: "obligate_blocks_unfulfilled".to_string(),
                 });
             }
@@ -846,11 +863,29 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
         if !tool_toks.is_empty()
             && !contains_any(
                 &low,
-                &["文件", "files", "消费", "花费", "预算", "spend", "budget", "连续", "consecutive"],
+                &[
+                    "文件",
+                    "files",
+                    "消费",
+                    "花费",
+                    "预算",
+                    "spend",
+                    "budget",
+                    "连续",
+                    "consecutive",
+                ],
             )
             && contains_any(
                 &low,
-                &["最多调用", "最多执行", "最多运行", "不超过", "limit ", "at most ", "max "],
+                &[
+                    "最多调用",
+                    "最多执行",
+                    "最多运行",
+                    "不超过",
+                    "limit ",
+                    "at most ",
+                    "max ",
+                ],
             )
         {
             if let Some(n) = extract_first_positive_int(clause) {
@@ -863,7 +898,7 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                     explanations.push(DraftExplanation {
                         intent: clause.clone(),
                         rule: format!("limit[{id}]: {target_tool} <= {n} (total)"),
-                        theorem: "limit_blocks_at_cap".to_string(),
+                        theorem: "checkFast_eq_allowed".to_string(),
                     });
                 }
             }
@@ -908,7 +943,7 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
                     explanations.push(DraftExplanation {
                         intent: clause.clone(),
                         rule: format!("deny[{id}]: block tool(s) [{list}]"),
-                        theorem: "deny_blocks_matching".to_string(),
+                        theorem: "deny_rule_blocks".to_string(),
                     });
                 }
             }
@@ -916,14 +951,8 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
     }
 
     if presets.is_empty() && custom_blocks.is_empty() {
-        presets.push("coding/read-before-edit".to_string());
-        presets.push("coding/test-before-stop".to_string());
-        notes.push(
-            "No specific protocol keywords matched; defaulted to coding/read-before-edit + coding/test-before-stop. Use `--llm` for complex arbitrary-domain prose."
-                .to_string(),
-        );
+        notes.push("No supported clause found. Supply explicit rules, trusted facts and acceptance examples.".into());
     }
-
     // Check against cached discovered agent tools (if any) to give instant visibility!
     let catalog = tool_discovery::load_catalog(workspace);
     if !catalog.tools.is_empty() {
@@ -936,9 +965,6 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
     let mut lines = Vec::new();
     lines.push("```agent-protocol".to_string());
     lines.push("context_anchor: true".to_string());
-    if let Some(w) = wait_approval_secs {
-        lines.push(format!("wait_approval_secs: {w}"));
-    }
     if !presets.is_empty() {
         lines.push(format!("presets: [{}]", presets.join(", ")));
     }
@@ -951,7 +977,7 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
 
     let markdown = format!(
         "# Project Agent Protocol (`AGENTS.md`)\n\n\
-> Auto-formalized by `agents-lean draft` and verified by the Lean 4 universal protocol kernel.\n\n\
+> Proposed by `agents-lean draft`. Review source clauses and modeled facts before deployment.\n\n\
 {guard_block}"
     );
 
@@ -967,14 +993,85 @@ pub fn draft_protocol_from_nl(text: &str, workspace: &Path) -> DraftResult {
 /// while ignoring English glue words and bare numbers.
 fn extract_tool_tokens(clause: &str) -> Vec<String> {
     const STOP: &[&str] = &[
-        "a", "an", "the", "to", "of", "in", "on", "at", "by", "for", "from", "with", "and", "or",
-        "not", "no", "is", "are", "be", "do", "does", "don't", "dont", "must", "should", "can",
-        "cannot", "never", "always", "only", "before", "after", "then", "first", "require",
-        "requires", "requiring", "need", "needs", "forbid", "forbids", "deny", "denies", "block",
-        "blocks", "disallow", "obligate", "fulfill", "limit", "max", "most", "times", "time",
-        "once", "stop", "stopping", "finish", "finishing", "end", "session", "tool", "tools",
-        "call", "calling", "run", "running", "use", "using", "execute", "executing", "invoke",
-        "all", "any", "per", "rule", "rules", "agent", "agents", "please",
+        "a",
+        "an",
+        "the",
+        "to",
+        "of",
+        "in",
+        "on",
+        "at",
+        "by",
+        "for",
+        "from",
+        "with",
+        "and",
+        "or",
+        "not",
+        "no",
+        "is",
+        "are",
+        "be",
+        "do",
+        "does",
+        "don't",
+        "dont",
+        "must",
+        "should",
+        "can",
+        "cannot",
+        "never",
+        "always",
+        "only",
+        "before",
+        "after",
+        "then",
+        "first",
+        "require",
+        "requires",
+        "requiring",
+        "need",
+        "needs",
+        "forbid",
+        "forbids",
+        "deny",
+        "denies",
+        "block",
+        "blocks",
+        "disallow",
+        "obligate",
+        "fulfill",
+        "limit",
+        "max",
+        "most",
+        "times",
+        "time",
+        "once",
+        "stop",
+        "stopping",
+        "finish",
+        "finishing",
+        "end",
+        "session",
+        "tool",
+        "tools",
+        "call",
+        "calling",
+        "run",
+        "running",
+        "use",
+        "using",
+        "execute",
+        "executing",
+        "invoke",
+        "all",
+        "any",
+        "per",
+        "rule",
+        "rules",
+        "agent",
+        "agents",
+        "please",
     ];
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -984,11 +1081,7 @@ fn extract_tool_tokens(clause: &str) -> Vec<String> {
             let low = cleaned.to_ascii_lowercase();
             let is_num = cleaned.chars().all(|c| c.is_ascii_digit());
             let has_alpha = cleaned.chars().any(|c| c.is_ascii_alphabetic()) || cleaned == "*";
-            if !is_num
-                && has_alpha
-                && !STOP.contains(&low.as_str())
-                && !cleaned.contains('/')
-            {
+            if !is_num && has_alpha && !STOP.contains(&low.as_str()) && !cleaned.contains('/') {
                 out.push(cleaned.to_string());
             }
         }
@@ -1022,7 +1115,14 @@ fn split_generic_before_require(clause: &str) -> Option<(String, String)> {
     if let Some(bi) = low.find("before ") {
         let rest = &clause[bi + "before ".len()..];
         let rest_low = rest.to_ascii_lowercase();
-        for sep in [" require ", " must call ", " must run ", " must ", " call ", " run "] {
+        for sep in [
+            " require ",
+            " must call ",
+            " must run ",
+            " must ",
+            " call ",
+            " run ",
+        ] {
             if let Some(si) = rest_low.find(sep) {
                 let lhs = extract_tool_tokens(&rest[..si]);
                 let rhs = extract_tool_tokens(&rest[si + sep.len()..]);
@@ -1051,7 +1151,12 @@ fn split_generic_after_forbid(clause: &str) -> Option<(String, String)> {
     if let Some(pos) = clause.find('后') {
         let after_part = &clause[pos + '后'.len_utf8()..];
         let after_low = after_part.to_ascii_lowercase();
-        if contains_any(&after_low, &["禁止", "严禁", "不能", "不可", "不得", "不要", "forbid", "deny", "block"]) {
+        if contains_any(
+            &after_low,
+            &[
+                "禁止", "严禁", "不能", "不可", "不得", "不要", "forbid", "deny", "block",
+            ],
+        ) {
             let lhs = extract_tool_tokens(&clause[..pos]);
             let rhs = extract_tool_tokens(after_part);
             if !lhs.is_empty() && !rhs.is_empty() {
@@ -1062,7 +1167,13 @@ fn split_generic_after_forbid(clause: &str) -> Option<(String, String)> {
     if let Some(ai) = low.find("after ") {
         let rest = &clause[ai + "after ".len()..];
         let rest_low = rest.to_ascii_lowercase();
-        for sep in [" forbid ", " deny ", " block ", " never call ", " never run "] {
+        for sep in [
+            " forbid ",
+            " deny ",
+            " block ",
+            " never call ",
+            " never run ",
+        ] {
             if let Some(si) = rest_low.find(sep) {
                 let lhs = extract_tool_tokens(&rest[..si]);
                 let rhs = extract_tool_tokens(&rest[si + sep.len()..]);
@@ -1077,6 +1188,185 @@ fn split_generic_after_forbid(clause: &str) -> Option<(String, String)> {
 
 /// Natural-language drafting + automatic Lean 4 static audit (`protocolAudit`) + tool-catalog check
 /// for Universal Formal Protocol (```` ```agent-protocol ````) contracts!
+/// Only exact forms can be activated by the offline drafter. Keyword
+/// suggestions remain useful as a preview, but are never a coverage proof.
+fn with_coverage(text: &str, draft: &DraftResult) -> Result<String, String> {
+    let mut body = draft
+        .guard_block
+        .trim_end()
+        .strip_suffix("```")
+        .ok_or("missing fence")?
+        .to_owned();
+    let mut unresolved = Vec::new();
+    let mut n = 0;
+    for (idx, clause) in split_clauses(text).into_iter().enumerate() {
+        let compact: String = clause.chars().filter(|c| !c.is_whitespace()).collect();
+        let hints: Vec<_> = draft
+            .explanations
+            .iter()
+            .filter(|e| e.intent == clause)
+            .collect();
+        let token = extract_tool_tokens(&clause);
+        let before = split_generic_before_require(&clause);
+        let after = split_generic_after_forbid(&clause);
+        let start = n;
+        let mut add = |rule: &str, facts: &str, yes: Value, no: Value| {
+            n += 1;
+            body.push_str(&format!("\n- clause: source-{}-{n}\n  intent: {clause}\n  rule: {rule}\n  facts: [{facts}]\n  positive: {yes}\n  negative: {no}\n",idx+1));
+        };
+        let call = |tool: &str, args: Value| json!({"tool":tool,"args":args});
+        let event = |name: &str, args: Value, out: Value| json!({"call":call(name,args),"ok":true,"out":out});
+        let case = |history: Value, c: Value| json!({"history":history,"call":c});
+        let sample = json!({"path":"example.txt"});
+        let page = json!({"pageId":7});
+        let open = event("new_page", json!({}), page.clone());
+        let stop = call("$lifecycle:stop", json!({}));
+        let generic_id = hints.iter().find_map(|e| {
+            e.rule
+                .split_once('[')
+                .and_then(|(_, v)| v.split_once(']').map(|(id, _)| id))
+        });
+        if matches!(
+            compact.as_str(),
+            "浏览器必须新开页面操作"
+                | "浏览器必须新开页面"
+                | "浏览器必须新开页面并在结束前关闭"
+                | "结束前必须关闭页面"
+                | "browser/own-page"
+                | "browser/close-own-pages"
+        ) {
+            if compact.contains("新开") || compact == "browser/own-page" {
+                let click = call("click", page.clone());
+                add(
+                    "browser:own-page",
+                    "pageId",
+                    case(json!([open]), click.clone()),
+                    case(json!([]), click),
+                );
+            }
+            if compact.contains("关闭") || compact == "browser/close-own-pages" {
+                add(
+                    "browser:close-own-pages",
+                    "pageId",
+                    case(
+                        json!([open, event("close_page", page, json!({}))]),
+                        stop.clone(),
+                    ),
+                    case(json!([open]), stop),
+                );
+            }
+        } else if matches!(
+            compact.as_str(),
+            "改代码先读后写" | "修改已有文件前先读" | "coding/read-before-edit"
+        ) {
+            let edit = call("Edit", sample.clone());
+            add(
+                "coding:read-before-edit",
+                "path",
+                case(json!([event("Read", sample, json!({}))]), edit.clone()),
+                case(json!([]), edit),
+            );
+        } else if matches!(
+            compact.as_str(),
+            "结束前必须跑测试" | "coding/test-before-stop"
+        ) {
+            let edit = event("Edit", sample, json!({}));
+            add(
+                "coding:test-before-stop",
+                "$host:test_pass",
+                case(
+                    json!([edit, event("$host:test_pass", json!({}), json!({}))]),
+                    stop.clone(),
+                ),
+                case(json!([edit]), stop),
+            );
+        } else if matches!(
+            compact.as_str(),
+            "发邮件先建草稿" | "work/draft-before-send"
+        ) {
+            let draft_id = json!({"draftId":"d1"});
+            let send = call("send_email", draft_id.clone());
+            add(
+                "work:draft-before-send",
+                "draftId",
+                case(
+                    json!([event("create_draft", json!({}), draft_id)]),
+                    send.clone(),
+                ),
+                case(json!([]), send),
+            );
+        } else if let Some(id) = generic_id {
+            if let Some((target, need)) = before {
+                if compact == format!("调用{target}前必须先调用{need}")
+                    || clause == format!("before {target} require {need}")
+                    || clause == format!("require {need} before {target}")
+                {
+                    let c = call(&target, json!({}));
+                    add(
+                        id,
+                        &need,
+                        case(json!([event(&need, json!({}), json!({}))]), c.clone()),
+                        case(json!([]), c),
+                    );
+                }
+            } else if let Some((trigger, forbid)) = after {
+                if compact == format!("调用{trigger}后禁止调用{forbid}")
+                    || clause == format!("after {trigger} forbid {forbid}")
+                {
+                    let c = call(&forbid, json!({}));
+                    add(
+                        id,
+                        &trigger,
+                        case(json!([]), c.clone()),
+                        case(json!([event(&trigger, json!({}), json!({}))]), c),
+                    );
+                }
+            } else if let [tool] = token.as_slice() {
+                if compact == format!("禁止调用{tool}")
+                    || clause == format!("deny {tool}")
+                    || clause == format!("never call {tool}")
+                {
+                    add(
+                        id,
+                        "tool",
+                        case(json!([]), call("Read", sample)),
+                        case(json!([]), call(&tool.replace('*', "sample"), json!({}))),
+                    );
+                } else if let Some(cap) = extract_first_positive_int(&clause) {
+                    if cap <= 100 && compact == format!("最多调用{tool}{cap}次") {
+                        let c = call(tool, json!({}));
+                        add(
+                            id,
+                            "tool,count",
+                            case(json!([]), c.clone()),
+                            case(
+                                json!(vec![event(tool, json!({}), json!({})); cap as usize]),
+                                c,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        if n == start || hints.is_empty() {
+            unresolved.push(format!("UNMAPPED #{}: {clause}", idx + 1));
+        } else {
+            println!(
+                "  MAPPED #{}: {clause} ({} executable pair(s))",
+                idx + 1,
+                n - start
+            );
+        }
+    }
+    if !unresolved.is_empty() || n == 0 {
+        return Err(format!(
+            "{}\nCoverage incomplete. No policy written. Specify facts, object/version bindings and positive/negative clause examples. See examples/review-policy.md.",
+            unresolved.join("\n")
+        ));
+    }
+    Ok(format!("{body}```\n"))
+}
+
 pub fn run_protocol_draft_and_verify(
     input_text: &str,
     workspace: &Path,
@@ -1094,7 +1384,9 @@ pub fn run_protocol_draft_and_verify(
 
     let draft = draft_protocol_from_nl(input_text, workspace);
 
-    println!("=== agents.lean Natural-Language Protocol Auto-Formalizer (```agent-protocol```) ===");
+    println!(
+        "=== agents.lean Natural-Language Protocol Auto-Formalizer (```agent-protocol```) ==="
+    );
     println!("Workspace : {}\n", workspace.display());
 
     println!("--- 1. Detected Intent -> Formal Protocol Rule -> Proven Lean 4 Theorem ---");
@@ -1107,15 +1399,15 @@ pub fn run_protocol_draft_and_verify(
         println!("  [NOTE] {note}");
     }
 
-    println!("\n--- 2. Generated ```agent-protocol``` Contract ---\n{}", draft.guard_block);
+    println!(
+        "\n--- 2. Generated ```agent-protocol``` Contract ---\n{}",
+        draft.guard_block
+    );
 
+    let covered = with_coverage(input_text, &draft)?;
+    let markdown = draft.markdown.replace(&draft.guard_block, &covered);
     verify_and_optionally_write_protocol(
-        &draft.markdown,
-        &draft.guard_block,
-        workspace,
-        kernel_bin,
-        out_path,
-        append,
+        &markdown, &covered, workspace, kernel_bin, out_path, append,
     )
 }
 
@@ -1165,7 +1457,9 @@ fn verify_and_optionally_write_protocol(
         "  [PASS] Stage 2: Lean 4 protocolAudit verified ({expanded_len} expanded rule(s), policyHash={}, 0 errors)",
         &spec.hash[..12.min(spec.hash.len())]
     );
-    println!("  VERDICT: PASS (100% mathematically consistent & ready for O(1) FastState enforcement)");
+    println!(
+        "  VERDICT: PASS (Lean static audit and declared examples only. Review the interpretation.)"
+    );
 
     if out_path.is_some() || append {
         let target: PathBuf = match out_path {
@@ -1178,7 +1472,7 @@ fn verify_and_optionally_write_protocol(
                 "\n[SAFE] '{}' already exists (NOT overwritten). Pass '--append' or '--out <NEW_FILE>'.",
                 target.display()
             );
-            return Ok(());
+            return Err("target already exists, no policy written".into());
         }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
@@ -1192,9 +1486,15 @@ fn verify_and_optionally_write_protocol(
             }
             existing.push('\n');
             existing.push_str(guard_block);
+            let merged = protocol::compile_protocol_md(&existing, workspace, &target)?
+                .ok_or("missing merged contract")?;
+            kernel.protocol_init_fast(&merged.presets, &merged.raw_rules)?;
             std::fs::write(&target, existing)
                 .map_err(|e| format!("failed appending '{}': {e}", target.display()))?;
-            println!("\nAppended Lean-verified agent-protocol block to '{}'.", target.display());
+            println!(
+                "\nAppended Lean-verified agent-protocol block to '{}'.",
+                target.display()
+            );
         } else {
             std::fs::write(&target, markdown)
                 .map_err(|e| format!("failed writing '{}': {e}", target.display()))?;
@@ -1252,13 +1552,15 @@ fn post_json_http_or_https(
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         req.push_str("\r\n");
-        stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| e.to_string())?;
         stream.write_all(&body).map_err(|e| e.to_string())?;
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
         parse_raw_http_response(&raw)?
     } else if url.starts_with("https://") {
-        let mut c = Command::new("curl");
+        let mut c = crate::daemon::tool_command("curl");
         c.args([
             "-sS",
             "-i",
@@ -1290,7 +1592,9 @@ fn post_json_http_or_https(
         }
         parse_raw_http_response(&out.stdout)?
     } else {
-        return Err(format!("invalid LLM URL '{url}' (expected http:// or https://)"));
+        return Err(format!(
+            "invalid LLM URL '{url}' (expected http:// or https://)"
+        ));
     };
 
     if resp.status_code >= 400 {
@@ -1382,7 +1686,9 @@ fn call_llm_chat(
             resp["candidates"][0]["content"]["parts"][0]["text"]
                 .as_str()
                 .map(str::to_string)
-                .ok_or_else(|| format!("Gemini response missing candidates[0].content.parts[0].text: {resp}"))
+                .ok_or_else(|| {
+                    format!("Gemini response missing candidates[0].content.parts[0].text: {resp}")
+                })
         }
         "anthropic" => {
             let key = std::env::var("ANTHROPIC_API_KEY")
@@ -1449,7 +1755,9 @@ pub fn run_llm_protocol_draft_and_verify(
     } else {
         match provider.as_str() {
             "openai" => std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string()),
-            "gemini" => std::env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".to_string()),
+            "gemini" => {
+                std::env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".to_string())
+            }
             "anthropic" => std::env::var("ANTHROPIC_MODEL")
                 .unwrap_or_else(|_| "claude-3-5-sonnet-latest".to_string()),
             _ => std::env::var("OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5-coder:7b".to_string()),
@@ -1479,6 +1787,7 @@ pub fn run_llm_protocol_draft_and_verify(
          6. Direct deny: `deny: <tools>` (supports globs like `slack_*` or `*_delete`), optional `when:`, `message:`\n\
          \n\
          Predicates in `when:` support `and`, `or`, `not`, `==`, `!=`, `>=`, `<=`, `>`, `<`, `starts_with`, `ends_with`, `contains`, `in [...]`, `exists`.\n\
+         Every source clause must have its own - clause: <id> item with intent: <exact original clause>, rule: <expanded rule ID>, facts: [field names], positive: <single-line JSON>, negative: <single-line JSON>. Example JSON is an object containing history (array of events with call, ok, out) and call (object with tool, args). The positive must be allowed, the negative rejected by that exact rule. Do not invent missing facts.\n\
          {tools_section}"
     );
 
@@ -1501,7 +1810,9 @@ pub fn run_llm_protocol_draft_and_verify(
 
     const MAX_ROUNDS: usize = 3;
     for round in 1..=MAX_ROUNDS {
-        println!("[Round {round}/{MAX_ROUNDS}] Generating ```agent-protocol``` via {provider}/{model}...");
+        println!(
+            "[Round {round}/{MAX_ROUNDS}] Generating ```agent-protocol``` via {provider}/{model}..."
+        );
         let reply = call_llm_chat(&provider, &model, &system_prompt, &messages)?;
         messages.push(("assistant".to_string(), reply.clone()));
 
@@ -1518,7 +1829,8 @@ pub fn run_llm_protocol_draft_and_verify(
 {block}"
         );
 
-        let spec = match protocol::compile_protocol_md(&markdown, workspace, Path::new("AGENTS.md")) {
+        let spec = match protocol::compile_protocol_md(&markdown, workspace, Path::new("AGENTS.md"))
+        {
             Ok(Some(s)) => s,
             Ok(None) => {
                 let err = "Parsed empty ```agent-protocol``` block.";
@@ -1533,6 +1845,23 @@ pub fn run_llm_protocol_draft_and_verify(
             }
         };
 
+        let missing: Vec<_> = split_clauses(input_text)
+            .into_iter()
+            .filter(|clause| {
+                !spec
+                    .raw_rules
+                    .iter()
+                    .any(|r| r["kind"] == "clause" && r["intent"] == *clause)
+            })
+            .collect();
+        if !missing.is_empty() || spec.observe_mode || spec.allow_raw_shell {
+            let issue = format!(
+                "UNMAPPED clauses: {missing:?}. Require explicit examples and enforcement."
+            );
+            println!("  [RETRY] {issue}");
+            messages.push(("user".into(), issue));
+            continue;
+        }
         let audit = kernel.protocol_audit(&spec.presets, &spec.raw_rules)?;
         let ok = audit["ok"].as_bool().unwrap_or(false);
         let err_findings: Vec<String> = audit["findings"]
@@ -1567,7 +1896,10 @@ pub fn run_llm_protocol_draft_and_verify(
 
         // If real agent tools are cached and round < MAX_ROUNDS, auto-repair mismatched tool names!
         if !catalog.tools.is_empty() && round < MAX_ROUNDS {
-            let tmp_md = workspace.join(format!(".agents-lean-draft-check-{}.tmp", std::process::id()));
+            let tmp_md = workspace.join(format!(
+                ".agents-lean-draft-check-{}.tmp",
+                std::process::id()
+            ));
             let _ = std::fs::write(&tmp_md, &markdown);
             let tool_warns = tool_discovery::check_rules_against_catalog(
                 workspace,
@@ -1584,14 +1916,11 @@ pub fn run_llm_protocol_draft_and_verify(
             }
         }
 
-        println!("\n--- Generated & Lean-4 Verified ```agent-protocol``` (round {round}/{MAX_ROUNDS}) ---\n{block}");
+        println!(
+            "\n--- Generated & Lean-4 Verified ```agent-protocol``` (round {round}/{MAX_ROUNDS}) ---\n{block}"
+        );
         return verify_and_optionally_write_protocol(
-            &markdown,
-            &block,
-            workspace,
-            kernel_bin,
-            out_path,
-            append,
+            &markdown, &block, workspace, kernel_bin, out_path, append,
         );
     }
 
@@ -1615,19 +1944,27 @@ mod tests {
         assert!(draft.guard_block.contains("coding/read-before-edit"));
         assert!(draft.guard_block.contains("coding/test-before-stop"));
         assert!(draft.guard_block.contains("work/draft-before-send"));
-        assert!(draft.guard_block.contains("work/verifier-gate"));
+        assert!(!draft.guard_block.contains("work/verifier-gate"));
+        assert!(with_coverage(prompt, &draft).is_err());
         assert!(draft.guard_block.contains("mode: sum_of amount"));
         assert!(draft.guard_block.contains("max: 5000"));
         assert!(draft.guard_block.contains("id: read-spec-before-src-auth"));
         assert!(draft.guard_block.contains("id: protect-migrations"));
 
         // Must compile cleanly through fail-closed agent-protocol parser!
-        let spec = protocol::compile_protocol_md(&draft.markdown, Path::new("/tmp"), Path::new("AGENTS.md"))
-            .unwrap()
-            .unwrap();
+        let spec = protocol::compile_protocol_md(
+            &draft.markdown,
+            Path::new("/tmp"),
+            Path::new("AGENTS.md"),
+        )
+        .unwrap()
+        .unwrap();
         assert!(spec.presets.contains(&"browser/own-page".to_string()));
-        assert!(spec.presets.contains(&"browser/close-own-pages".to_string()));
-        assert_eq!(spec.wait_approval_secs, 60);
+        assert!(
+            spec.presets
+                .contains(&"browser/close-own-pages".to_string())
+        );
+        assert_eq!(spec.wait_approval_secs, 0);
         assert_eq!(spec.raw_rules.len(), 3);
     }
 
@@ -1645,12 +1982,21 @@ mod tests {
         assert!(draft.guard_block.contains("max: 2"));
         assert!(draft.guard_block.contains("fulfill: cleanup_env"));
 
-        let spec = protocol::compile_protocol_md(&draft.markdown, Path::new("/tmp"), Path::new("AGENTS.md"))
-            .unwrap()
-            .unwrap();
+        let spec = protocol::compile_protocol_md(
+            &draft.markdown,
+            Path::new("/tmp"),
+            Path::new("AGENTS.md"),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(spec.raw_rules.len(), 5);
 
-        let extracted = extract_fenced_protocol_block("Here you go:\n```agent-protocol\ncontext_anchor: true\n```\nDone!");
-        assert_eq!(extracted.as_deref(), Some("```agent-protocol\ncontext_anchor: true\n```\n"));
+        let extracted = extract_fenced_protocol_block(
+            "Here you go:\n```agent-protocol\ncontext_anchor: true\n```\nDone!",
+        );
+        assert_eq!(
+            extracted.as_deref(),
+            Some("```agent-protocol\ncontext_anchor: true\n```\n")
+        );
     }
 }

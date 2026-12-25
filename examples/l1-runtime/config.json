@@ -1,0 +1,9 @@
+{
+  "files": ["examples/l1-runtime/document.txt", "AGENT-PROTOCOL.md"],
+  "checks": [
+    {"key": "examples/l1-runtime/document.txt", "expected": "Reviewed report\n"}
+  ],
+  "artifact": "examples/l1-runtime/document.txt",
+  "branches": ["main"],
+  "hosts": []
+}

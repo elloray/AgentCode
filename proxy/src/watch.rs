@@ -1,6 +1,6 @@
 use crate::daemon::DEFAULT_SESSION_ID;
 use crate::protocol;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -46,7 +46,9 @@ pub fn run_watch_cockpit(
         println!("Sessions  : all workspace sessions");
     }
     if !once {
-        println!("Shortcuts : [y] approve/hot-unblock | [t] test_pass | [c] reset-loop | [d] declassify | [p <phase>] | [s] status | [q] quit");
+        println!(
+            "Shortcuts : [y] approve/hot-unblock | [c] reset-loop | [d] declassify | [p <phase>] | [s] status | [q] quit"
+        );
     }
     println!("----------------------------------------------------------");
 
@@ -182,20 +184,6 @@ fn handle_cockpit_command(
                 Err(e) => println!("[ERR  ] approve error: {e}"),
             }
         }
-        "t" | "test" | "test-pass" => {
-            match protocol::record_host_signal(
-                workspace,
-                kernel_bin,
-                agents_md,
-                proto_sess,
-                "test_pass",
-                json!({"source": "watch_cockpit"}),
-            ) {
-                Ok(Some(out)) => println!("[OK   ] Recorded '$host:test_pass' (seq=#{}).", out.seq),
-                Ok(None) => println!("[INFO ] No active ```agent-protocol``` in workspace."),
-                Err(e) => println!("[ERR  ] test_pass error: {e}"),
-            }
-        }
         "c" | "continue" | "reset-loop" => {
             match protocol::record_host_signal(
                 workspace,
@@ -247,13 +235,17 @@ fn handle_cockpit_command(
                 "phase",
                 json!({"phase": ph}),
             ) {
-                Ok(Some(out)) => println!("[OK   ] Recorded '$host:phase' -> '{ph}' (seq=#{}).", out.seq),
+                Ok(Some(out)) => println!(
+                    "[OK   ] Recorded '$host:phase' -> '{ph}' (seq=#{}).",
+                    out.seq
+                ),
                 Ok(None) => println!("[INFO ] No active ```agent-protocol``` in workspace."),
                 Err(e) => println!("[ERR  ] phase error: {e}"),
             }
         }
         "s" | "status" => {
-            if let Ok(pst) = protocol::status_summary(workspace, kernel_bin, agents_md, proto_sess) {
+            if let Ok(pst) = protocol::status_summary(workspace, kernel_bin, agents_md, proto_sess)
+            {
                 let mode = if protocol::load_spec(workspace, agents_md)
                     .ok()
                     .flatten()
@@ -281,7 +273,7 @@ fn handle_cockpit_command(
         "h" | "?" | "help" => {
             println!("Shortcuts:");
             println!("  y [TAG]    Record $host:approve (hot-unblock paused tool call)");
-            println!("  t          Record $host:test_pass");
+            println!("  Use agents-lean run-test -- <command> for verified test evidence.");
             println!("  c          Record $host:reset_loop");
             println!("  d          Record $host:declassify");
             println!("  p <PHASE>  Record $host:phase");
@@ -376,7 +368,9 @@ fn scan_and_print_protocol(
                             .as_array()
                             .map(|a| {
                                 a.iter()
-                                    .filter_map(|v| v["id"].as_str().or_else(|| v["ruleId"].as_str()))
+                                    .filter_map(|v| {
+                                        v["id"].as_str().or_else(|| v["ruleId"].as_str())
+                                    })
                                     .collect()
                             })
                             .unwrap_or_default();

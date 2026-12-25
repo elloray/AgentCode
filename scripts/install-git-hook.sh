@@ -1,96 +1,100 @@
 #!/usr/bin/env bash
-# Agents.lean Git Commit Proof Anchoring Hook Installer
-#
-# Installs an idempotent `prepare-commit-msg` hook into the target Git repository so that
-# whenever an Agents.lean protocol session log exists for the workspace, every commit
-# automatically runs full offline Lean 4 replay (`agent-guard-proxy anchor-git`) and
-# attaches cryptographic trailers:
-#   Agents-Lean-Chain-Head: <SHA-256>
-#   Agents-Lean-Policy-Hash: <SHA-256>
-#   Agents-Lean-Verified-Checks: ...
-#   Agents-Lean-Theorem: checkFast_eq_allowed
-#
-# Usage:
-#   ./scripts/install-git-hook.sh [--repo <DIR>] [--session <ID>] [--proxy <BIN>] [--kernel <BIN>] [--strict]
-
+# Install local Git replay hooks. A commit message carries a verified session
+# reference, not a proof of the staged diff or of remote branch protection.
 set -euo pipefail
 
-REPO_DIR="."
+REPO_DIR=.
 SESSION=""
 PROXY_BIN=""
 KERNEL_BIN=""
-STRICT="0"
-
+STRICT=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo) REPO_DIR="$2"; shift 2 ;;
     --session) SESSION="$2"; shift 2 ;;
     --proxy) PROXY_BIN="$2"; shift 2 ;;
     --kernel) KERNEL_BIN="$2"; shift 2 ;;
-    --strict) STRICT="1"; shift ;;
+    --strict) STRICT=1; shift ;;
     -h|--help)
       echo "Usage: install-git-hook.sh [--repo <DIR>] [--session <ID>] [--proxy <BIN>] [--kernel <BIN>] [--strict]"
-      exit 0
-      ;;
+      exit 0 ;;
     *) echo "Unknown flag: $1" >&2; exit 2 ;;
   esac
 done
 
-REPO_ABS="$(cd "$REPO_DIR" && pwd)"
-GIT_DIR="$(cd "$REPO_ABS" && git rev-parse --git-dir)"
-case "$GIT_DIR" in
-  /*) HOOKS_DIR="$GIT_DIR/hooks" ;;
-  *)  HOOKS_DIR="$REPO_ABS/$GIT_DIR/hooks" ;;
-esac
-mkdir -p "$HOOKS_DIR"
-
-HOOK_FILE="$HOOKS_DIR/prepare-commit-msg"
-START_MARK="# >>> Agents.lean anchor-git hook >>>"
-END_MARK="# <<< Agents.lean anchor-git hook <<<"
-
-if [[ -f "$HOOK_FILE" ]] && grep -qF "$START_MARK" "$HOOK_FILE"; then
-  # Strip existing managed block cleanly so re-install is idempotent
-  TMP_HOOK="$(mktemp)"
-  awk -v s="$START_MARK" -v e="$END_MARK" '
-    $0 == s { skip = 1; next }
-    $0 == e { skip = 0; next }
-    !skip { print }
-  ' "$HOOK_FILE" > "$TMP_HOOK"
-  mv "$TMP_HOOK" "$HOOK_FILE"
-elif [[ ! -f "$HOOK_FILE" ]]; then
-  printf '#!/usr/bin/env bash\nset -euo pipefail\n' > "$HOOK_FILE"
-fi
-
-cat >> "$HOOK_FILE" <<EOF
-
-$START_MARK
-AG_MSG_FILE="\$1"
-AG_PROXY="\${AGENT_GUARD_PROXY:-${PROXY_BIN:-agent-guard-proxy}}"
-AG_KERNEL="\${AGENT_GUARD_KERNEL:-${KERNEL_BIN}}"
-AG_SESSION="\${AGENT_GUARD_SESSION:-${SESSION}}"
-AG_STRICT="\${AGENT_GUARD_STRICT_GIT_HOOK:-${STRICT}}"
-AG_REPO="\$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-
-if command -v "\$AG_PROXY" >/dev/null 2>&1 || [[ -x "\$AG_PROXY" ]]; then
-  if ! grep -qE '^(Agents-Lean|LeanAgentGuard)-Chain-Head:' "\$AG_MSG_FILE" 2>/dev/null; then
-    AG_ARGS=(anchor-git --workspace "\$AG_REPO")
-    [[ -n "\$AG_KERNEL" ]] && AG_ARGS+=(--kernel "\$AG_KERNEL")
-    [[ -n "\$AG_SESSION" ]] && AG_ARGS+=(--session "\$AG_SESSION")
-    if AG_TRAILERS="\$("\$AG_PROXY" "\${AG_ARGS[@]}" 2>/dev/null)"; then
-      if [[ -n "\$AG_TRAILERS" ]]; then
-        printf '\n%s\n' "\$AG_TRAILERS" >> "\$AG_MSG_FILE"
-      fi
-    elif [[ "\$AG_STRICT" == "1" ]]; then
-      echo "[Agents.lean] Strict commit anchoring failed (missing or tampered protocol log)." >&2
-      exit 1
-    fi
-  fi
-elif [[ "\$AG_STRICT" == "1" ]]; then
-  echo "[Agents.lean] Strict commit anchoring failed: '\$AG_PROXY' not found." >&2
+cd "$REPO_DIR"
+git rev-parse --show-toplevel >/dev/null
+if git config --get core.hooksPath >/dev/null; then
+  echo "A custom core.hooksPath is active. Integrate anchor-git with its existing manager." >&2
   exit 1
 fi
-$END_MARK
-EOF
+HOOKS_DIR="$(git rev-parse --git-path hooks)"
+[[ ! -L "$HOOKS_DIR" ]] || { echo "Refusing a redirected hooks directory" >&2; exit 1; }
+mkdir -p "$HOOKS_DIR"
+START_MARK="# >>> Agents.lean anchor-git hook >>>"
+END_MARK="# <<< Agents.lean anchor-git hook <<<"
+# Preflight both paths before touching either hook. Preserve unrelated hooks.
+for name in prepare-commit-msg commit-msg; do
+  file="$HOOKS_DIR/$name"
+  if [[ -L "$file" || ( -e "$file" && ! -f "$file" ) ]]; then
+    echo "Refusing non-regular hook $file" >&2
+    exit 1
+  fi
+  if [[ -s "$file" ]]; then
+    if ! awk -v s="$START_MARK" -v e="$END_MARK" '
+        NR==1 && $0=="#!/usr/bin/env bash" {next}
+        NR==2 && $0=="set -euo pipefail" {next}
+        $0==s && state==0 {state=1;next}
+        $0==e && state==1 {state=2;next}
+        state!=1 && NF {unexpected=1}
+        END {exit (unexpected || state!=2)}
+      ' "$file"; then
+      echo "Preserving existing $file. Integrate anchor-git with the current hook." >&2
+      exit 1
+    fi
+    if grep -q '^AG_INSTALLED_STRICT=1$' "$file"; then STRICT=1; fi
+  fi
+done
 
-chmod +x "$HOOK_FILE"
-echo "Installed Agents.lean prepare-commit-msg hook -> $HOOK_FILE"
+write_guard_hook() {
+  local name="$1" tmp
+  tmp="$(mktemp "$HOOKS_DIR/.agents-lean.XXXXXXXX")"
+  {
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n%s\n' "$START_MARK"
+    printf 'AG_PHASE=%q\nAG_INSTALLED_STRICT=%q\n' "$name" "$STRICT"
+    printf 'AG_PROXY=%q\nAG_KERNEL=%q\nAG_SESSION=%q\n' "$PROXY_BIN" "$KERNEL_BIN" "$SESSION"
+    cat <<'GUARD'
+AG_MSG_FILE="$1"
+AG_PROXY="${AG_PROXY:-${AGENT_GUARD_PROXY:-agent-guard-proxy}}"
+AG_KERNEL="${AG_KERNEL:-${AGENT_GUARD_KERNEL:-}}"
+AG_SESSION="${AG_SESSION:-${AGENT_GUARD_SESSION:-}}"
+AG_ARGS=(anchor-git --workspace "$(git rev-parse --show-toplevel)" --require-sig --require-complete)
+[[ -z "$AG_KERNEL" ]] || AG_ARGS+=(--kernel "$AG_KERNEL")
+[[ -z "$AG_SESSION" ]] || AG_ARGS+=(--session "$AG_SESSION")
+strict="$AG_INSTALLED_STRICT"
+if [[ "${AGENT_GUARD_STRICT_GIT_HOOK:-0}" == 1 ]]; then strict=1; fi
+
+# Validate existing trailers too. Check the final message after the editor in
+# commit-msg. An invalid claim must not be left in an optional commit either.
+if grep -Eiq '^[[:space:]]*(Agents-Lean-|LeanAgentGuard-)' "$AG_MSG_FILE"; then
+  "$AG_PROXY" "${AG_ARGS[@]}" --verify-trailer "$(cat "$AG_MSG_FILE")" >/dev/null
+elif [[ "$AG_PHASE" == prepare-commit-msg ]]; then
+  if trailers="$("$AG_PROXY" "${AG_ARGS[@]}" 2>/dev/null)" && [[ -n "$trailers" ]]; then
+    printf '\n\n%s\n' "$trailers" >> "$AG_MSG_FILE"
+  elif [[ "$strict" == 1 ]]; then
+    echo "[Agents.lean] A matching signed and complete session is required for this commit." >&2
+    exit 1
+  fi
+elif [[ "$strict" == 1 ]]; then
+  echo "[Agents.lean] The final message has no verified session reference." >&2
+  exit 1
+fi
+GUARD
+    printf '%s\n' "$END_MARK"
+  } > "$tmp"
+  chmod 755 "$tmp"
+  mv -f "$tmp" "$HOOKS_DIR/$name"
+  echo "Installed Agents.lean $name hook -> $HOOKS_DIR/$name"
+}
+write_guard_hook commit-msg
+write_guard_hook prepare-commit-msg

@@ -168,6 +168,7 @@ inductive AtomPred where
   | lt (field : Field) (n : Int)
   | le (field : Field) (n : Int)
   | existsKey (field : Field)
+  | distinct (fields : List AtomicField)
   deriving DecidableEq, Repr
 
 /-- 布尔组合谓词。 -/
@@ -222,6 +223,23 @@ def evalAtom (e : Event) : AtomPred → Bool
     | some (.num x) => x <= n
     | _ => false
   | .existsKey f => (e.get f).isSome
+  | .distinct fields =>
+    match fields.mapM e.getAtomic with
+    | none => false
+    | some ids => decide (2 ≤ ids.length) &&
+      ids.all (fun v => match v with
+        | .str s => !s.isEmpty && s.toList.all (fun c => !c.isWhitespace)
+        | _ => false) && decide ids.Nodup
+
+theorem distinct_requires_all_identities (e : Event) (fs : List AtomicField)
+    (h : evalAtom e (.distinct fs) = true) :
+    ∃ ids, fs.mapM e.getAtomic = some ids ∧ ids.Nodup ∧ 2 ≤ ids.length := by
+  simp only [evalAtom] at h
+  split at h
+  · contradiction
+  · rename_i ids heq
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨ids, heq, h.2, h.1.1⟩
 
 def evalPred (e : Event) : Pred → Bool
   | .tt => true
@@ -332,7 +350,7 @@ structure WorkflowTransition where
   toState   : String
   deriving DecidableEq, Repr
 
-/-- 通用规则的 5 种正交语义原语。 -/
+/-- 通用规则的 6 种语义原语。 -/
 inductive RuleKind where
   /-- 1. 带失效、可选单次消费与可选 TTL 时效的前置依赖（Past-LTL Since + Binding + Freshness）。 -/
   | requireSince
@@ -2554,7 +2572,13 @@ def checkRuleWithPending (r : Rule) (st : RuleState) (pending : List Call) (c : 
   checkRuleFast r (applyPending r st pending) c
 
 def checkFastWithPending (rules : List Rule) (sts : FastState) (pending : List Call) (c : Call) : Bool :=
-  (rules.zip sts).all fun (r, st) => checkRuleWithPending r st pending c
+  if !pending.isEmpty && c.tool == "$lifecycle:stop" then false
+  else (rules.zip sts).all fun (r, st) => checkRuleWithPending r st pending c
+
+theorem pending_blocks_stop (rules : List Rule) (sts : FastState) (p : Call)
+    (ps : List Call) (c : Call) (hc : c.tool = "$lifecycle:stop") :
+    checkFastWithPending rules sts (p :: ps) c = false := by
+  simp [checkFastWithPending, hc]
 
 /-- 定理 R1（无并发时与 `checkFast` 恒等）：`pending = []` 时并发预占退化为普通 `checkFast`。 -/
 theorem checkFastWithPending_nil (rules : List Rule) (sts : FastState) (c : Call) :
@@ -3264,12 +3288,15 @@ theorem explainFast_nil_iff (rules : List Rule) (sts : FastState) (c : Call) :
 /-- 基于并发预占后的状态收集所有违约项 `(ruleId, hint)`。 -/
 def explainFastWithPending (rules : List Rule) (sts : FastState) (pending : List Call) (c : Call) :
     List (String × String) :=
-  ((rules.zip sts).filter fun (r, st) => !checkRuleWithPending r st pending c).map fun (r, st) =>
+  if !pending.isEmpty && c.tool == "$lifecycle:stop" then
+    [("meta:pending", s!"Resolve {pending.length} pending execution(s) before stopping.")]
+  else ((rules.zip sts).filter fun (r, st) => !checkRuleWithPending r st pending c).map fun (r, st) =>
     (r.id, hintFast r (applyPending r st pending) c)
 
 theorem explainFastWithPending_nil_iff (rules : List Rule) (sts : FastState) (pending : List Call) (c : Call) :
     explainFastWithPending rules sts pending c = [] ↔ checkFastWithPending rules sts pending c = true := by
-  simp [explainFastWithPending, checkFastWithPending, List.all_eq_true, List.filter_eq_nil_iff]
+  unfold explainFastWithPending checkFastWithPending
+  split <;> simp [*, List.all_eq_true, List.filter_eq_nil_iff]
 
 /-- 推论：基于全量日志重放后的 `explainFast` 无违约 ⟺ 全量规范 `allowed` 放行。 -/
 theorem explainFast_replay_iff_allowed (rules : List Rule) (hist : List Event) (c : Call) :
@@ -3341,6 +3368,19 @@ private def findDupIds : List Rule → List String → List String
     if seen.contains r.id then r.id :: findDupIds rest seen
     else findDupIds rest (r.id :: seen)
 
+/-- A structural warning only. A Meta workflow also checks the actual
+ordered transitions, predicates, contracts and admissibility of every step. -/
+private def reachableWorkflowStates (initial : String)
+    (ts : List WorkflowTransition) : List String := Id.run do
+  let mut seen := [initial]
+  for _ in [:ts.length] do
+    let size := seen.length
+    for t in ts do
+      if (t.fromState == "*" || seen.contains t.fromState) && !seen.contains t.toState then
+        seen := t.toState :: seen
+    if seen.length == size then break
+  return seen
+
 def auditRules (rules : List Rule) : List AuditFinding :=
   let emptyIds := rules.filterMap fun r =>
     if r.id.isEmpty then
@@ -3361,7 +3401,7 @@ def auditRules (rules : List Rule) : List AuditFinding :=
              message := s!"Limit rule '{r.id}' has maxCount=0 (blocks all matching calls)." }]
         else []
       | .workflow initial transitions forbidInState =>
-        let knownStates := initial :: transitions.map (·.toState)
+        let knownStates := reachableWorkflowStates initial transitions
         forbidInState.filterMap fun (stName, _) =>
           if stName != "*" && !knownStates.contains stName then
             some { severity := "warning", code := "unreachableWorkflowState", ruleId := r.id,
@@ -3403,7 +3443,593 @@ def auditRules (rules : List Rule) : List AuditFinding :=
         else []
     acc ++ fs
   ) []
-  emptyIds ++ dupIds ++ perRule
+  if rules.isEmpty then
+    [{ severity := "error", code := "emptyPolicy", ruleId := "", message := "A policy needs at least one executable rule." }]
+  else emptyIds ++ dupIds ++ perRule
+
+/-! Policy-level constraints. Metarules are checked on the actual expanded Rule IR.
+    A witness must cover the whole named tool, not just a conditional branch.
+    Exact evidence sources exclude implicit wildcards and extra alternatives. -/
+/-- A tool inventory is part of the checked input. Rust computes the
+projection for diagnostics. Lean independently checks the selected group. -/
+structure ToolDeclaration where
+  name : String
+  version : String
+  effect : String
+  inputs : List String
+  outputs : List String
+  success : String
+  inputTypes : List (String × String) := []
+  outputTypes : List (String × String) := []
+  successWhen : Pred := .tt
+  deriving Repr
+
+private def validTypes (keys : List String) (types : List (String × String)) : Bool :=
+  let names := types.map Prod.fst
+  names.eraseDups.length == names.length &&
+    types.all (fun (k, t) => keys.contains k && ["string", "int", "bool", "id"].contains t)
+
+private def declaredAtom (d : ToolDeclaration) : AtomicField → Bool
+  | .arg k => d.inputs.contains k
+  | .out k => d.outputs.contains k
+
+private def declaredField (d : ToolDeclaration) : Field → Bool
+  | .arg k => d.inputs.contains k
+  | .out k => d.outputs.contains k
+  | .composite fs => !fs.isEmpty && fs.all (declaredAtom d)
+
+/-- Types restrict what a predicate can observe. Comparisons against a literal
+of a different kind are errors, including those underneath negation. -/
+private def declaredValue (d : ToolDeclaration) (f : Field) (v : Val) : Bool :=
+  let ty := match f with
+    | .arg k => d.inputTypes.lookup k
+    | .out k => d.outputTypes.lookup k
+    | .composite _ => none
+  declaredField d f && match ty, v with
+    | none, _ | some "string", .str _ | some "int", .num _
+    | some "bool", .bool _ | some "id", .str _ | some "id", .num _ => true
+    | _, _ => false
+
+/-- All potential sources of a declared argument must agree on its shape. -/
+private def declaredPredicate (d : ToolDeclaration) : Pred → Bool
+  | .tt => true
+  | .and a b | .or a b => declaredPredicate d a && declaredPredicate d b
+  | .not a => declaredPredicate d a
+  | .atom a =>
+    match a with
+    | .eq f v | .ne f v => declaredValue d f v
+    | .startsWith f _ | .endsWith f _ | .contains f _ | .matches f _ =>
+      declaredValue d f (.str "")
+    | .inList f vs => !vs.isEmpty && vs.all (declaredValue d f)
+    | .gt f _ | .ge f _ | .lt f _ | .le f _ => declaredValue d f (.num 0)
+    | .existsKey f => declaredField d f
+    | .distinct fs => fs.all (declaredAtom d)
+
+/-- Apply the inventory to regular rules as well as Meta witnesses. A predicate
+on a call can inspect input arguments only. A host signal has no tool schema. -/
+private def knownPattern (ds : List ToolDeclaration) (p : Pattern) (pre : Bool)
+    (fields : List Field) : Bool :=
+  p.tools.all (fun n =>
+    if n.startsWith "$host:" then !pre && n.length > 6
+    else if n.startsWith "$lifecycle:" then
+      pre && n == "$lifecycle:stop" && fields.isEmpty && p.pred == .tt
+    else ds.isEmpty || ds.any (fun d => matchesToolPat n d.name)) &&
+  ds.all fun d =>
+    let visible := if pre then { d with outputs := [], outputTypes := [] } else d
+    !matchesTool p.tools d.name ||
+      (declaredPredicate visible p.pred && fields.all (declaredField visible))
+
+private def targetRefs (b : Option Binding) : List Field :=
+  match b with
+  | none => []
+  | some v => if v.targetFields.isEmpty then [.arg v.targetArg] else v.targetFields.map Field.arg
+
+private def limitRefs : LimitMode → List Field
+  | .total => []
+  | .sumOfPer k s => [.arg k, .arg s]
+  | .totalPer k | .distinctBy k | .consecutiveSame k | .sumOf k => [.arg k]
+
+def ruleDeclared (ds : List ToolDeclaration) (r : Rule) : Bool :=
+  let known := knownPattern ds
+  let prior := fun b : Option Binding => (b.map (·.earlierField)).toList
+  let reset := fun b : Option Binding => (b.bind (·.invalidateField)).toList
+  let optional := fun p : Option Pattern => fun fs : List Field =>
+    p.all (fun pat => known pat false fs)
+  match r.kind with
+  | .deny p => known p true []
+  | .limit p _ mode inv => known p true (limitRefs mode) && optional inv []
+  | .requireSince target need b inv _ _ =>
+    known target true (targetRefs b) && known need false (prior b) && optional inv (reset b)
+  | .forbidAfter tr target cl b =>
+    known target true (targetRefs b) && known tr false (prior b) && optional cl (reset b)
+  | .obligate tr fulfill gate b =>
+    let fs := if (reset b).isEmpty then targetRefs b else reset b
+    known tr false (prior b) && known fulfill false fs && known gate true []
+  | .workflow _ ts fs =>
+    ts.all (fun t => known t.onEvent false []) && fs.all (fun s => known s.2 true [])
+
+/-- A direct completion requirement cannot be satisfied by an empty
+history, a failed operation, or an unrelated result. This covers the global,
+non-consuming, untimed result gate, including its response predicate. -/
+theorem completion_requires_success (rules : List Rule) (hist : List Event)
+    (gate : Call) (target need : Pattern) (inv : Option Pattern) (r : Rule)
+    (member : r ∈ rules) (kind : r.kind = .requireSince target need none inv false none)
+    (required : need.requireOk = true) (matchesGate : matchesCall target gate = true)
+    (permitted : allowed rules hist gate = true) :
+    ∃ e ∈ hist, e.ok = true ∧ matchesEvent need e = true := by
+  have found : specSinceFlag need inv hist = true := by
+    have single := List.all_eq_true.mp permitted r member
+    simpa [check, kind, matchesGate] using single
+  clear permitted
+  induction hist with
+  | nil => simp [specSinceFlag] at found
+  | cons e es ih =>
+    simp only [specSinceFlag] at found
+    split at found
+    · contradiction
+    · split at found
+      · rename_i h
+        refine ⟨e, List.mem_cons_self, ?_, h⟩
+        simp only [matchesEvent, required, Bool.not_true, Bool.false_or,
+          Bool.and_eq_true] at h
+        exact h.1.1
+      · obtain ⟨x, hx, success⟩ := ih found
+        exact ⟨x, List.mem_cons_of_mem _ hx, success⟩
+
+theorem closed_rule_inventory (ds : List ToolDeclaration) (rs : List Rule)
+    (valid : rs.all (ruleDeclared ds) = true) (r : Rule) (member : r ∈ rs) :
+    ruleDeclared ds r = true :=
+  List.all_eq_true.mp valid r member
+
+def validDeclaration (d : ToolDeclaration) : Bool :=
+  !d.name.isEmpty && !d.version.isEmpty &&
+  ["read", "write", "external", "evidence"].contains d.effect &&
+  ["ok", "success", "exit_code", "mcp"].contains d.success &&
+  (!(["external", "evidence"].contains d.effect) || !d.outputs.isEmpty) &&
+  validTypes d.inputs d.inputTypes && validTypes d.outputs d.outputTypes &&
+  declaredPredicate d d.successWhen &&
+  d.inputs.eraseDups.length == d.inputs.length && d.outputs.eraseDups.length == d.outputs.length
+
+
+private def fitsFields (fs : Fields) (keys : List String) (types : List (String × String)) : Bool :=
+  keys.all fun k =>
+    let ty := types.lookup k
+    match fs.lookup k with
+    | none => false
+    | some (.str s) =>
+        !s.trimAscii.isEmpty && (ty.isNone || ty == some "string" || ty == some "id")
+    | some (.num n) =>
+        ty.isNone || ty == some "int" || (ty == some "id" && decide (0 ≤ n))
+    | some (.bool _) => !k.endsWith "Id" && (ty.isNone || ty == some "bool")
+
+/-- The host first authenticates the raw success indicator. Lean checks the
+declared facts, scope and business predicate on the resulting event. -/
+def contractInputs (d : ToolDeclaration) (c : Call) : Bool :=
+  d.name == c.tool && fitsFields c.args d.inputs d.inputTypes &&
+    c.args.all (fun kv => d.inputs.contains kv.1 ||
+      (d.name == "Write" && kv.1 == "file_exists") ||
+      (kv.1 == "host" && d.inputs.contains "url" &&
+        ["new_page", "navigate_page", "browser_navigate", "fetch", "WebFetch", "http_fetch", "http_request"].contains d.name))
+
+theorem contract_rejects_unknown_argument (d : ToolDeclaration) (c : Call) (k : String) (v : Val)
+    (present : (k,v) ∈ c.args) (unknown : d.inputs.contains k = false)
+    (notHost : k ≠ "host") (notDerived : k ≠ "file_exists") :
+    contractInputs d c = false := by
+  cases yes : contractInputs d c with
+  | false => rfl
+  | true =>
+    simp only [contractInputs, Bool.and_eq_true, List.all_eq_true] at yes
+    have found := yes.2 _ present
+    simp [notHost, notDerived] at found
+    simp [found] at unknown
+
+def contractSuccess (d : ToolDeclaration) (e : Event) : Bool :=
+  e.ok && contractInputs d e.call && fitsFields e.out d.outputs d.outputTypes &&
+    d.inputs.all (fun k => !d.outputs.contains k || e.call.args.lookup k == e.out.lookup k) &&
+    evalPred e d.successWhen
+
+theorem contract_success_requires_verdict (d : ToolDeclaration) (e : Event)
+    (h : contractSuccess d e = true) : e.ok = true ∧ evalPred e d.successWhen = true := by
+  simp only [contractSuccess, Bool.and_eq_true] at h
+  exact ⟨h.1.1.1.1, h.2⟩
+
+/-- Lists are canonical, ascending adapter observations. A full opening
+receipt is the previous inventory plus exactly one fresh identity. Only a
+stable-ID adapter can authenticate a single-ID delta. -/
+def pageOpenValid (initialized stableDelta : Bool) (live retired : List Nat)
+    (listed : Option (List Nat)) (claimed : Option Nat) (page : Nat) : Bool :=
+  initialized && !live.contains page && !retired.contains page &&
+  (claimed.isNone || claimed == some page) &&
+  match listed with
+  | none => stableDelta && claimed == some page
+  | some ids => ids.contains page && ids.erase page == live
+
+theorem page_open_fresh (initialized stableDelta : Bool) (live retired : List Nat)
+    (listed : Option (List Nat)) (claimed : Option Nat) (page : Nat)
+    (h : pageOpenValid initialized stableDelta live retired listed claimed page = true) :
+    initialized = true ∧ page ∉ live ∧ page ∉ retired := by
+  simp only [pageOpenValid, Bool.and_eq_true, Bool.not_eq_true'] at h
+  exact ⟨h.1.1.1.1, by simpa using h.1.1.1.2, by simpa using h.1.1.2⟩
+
+theorem page_open_exact_delta (initialized stableDelta : Bool)
+    (live retired ids : List Nat) (claimed : Option Nat) (page : Nat)
+    (h : pageOpenValid initialized stableDelta live retired (some ids) claimed page = true) :
+    page ∈ ids ∧ ids.erase page = live := by
+  simp only [pageOpenValid, Bool.and_eq_true] at h
+  exact ⟨List.contains_iff_mem.mp h.2.1, eq_of_beq h.2.2⟩
+
+theorem page_open_requires_authority (initialized stableDelta : Bool)
+    (live retired : List Nat) (claimed : Option Nat) (page : Nat)
+    (h : pageOpenValid initialized stableDelta live retired none claimed page = true) :
+    stableDelta = true ∧ claimed = some page := by
+  simp only [pageOpenValid, Bool.and_eq_true] at h
+  exact ⟨h.2.1, eq_of_beq h.2.2⟩
+
+structure MetaRule where
+  id : String
+  targets : List String
+  kind : String
+  forEffect : String := ""
+  evidence : List String := []
+  binding : Option Binding := none
+  consumeOnce : Bool := false
+  maxAge : Option Nat := none
+  ceiling : Option Nat := none
+  evidencePred : Option Pred := none
+  allowedClears : List String := []
+  inState : Option String := none
+  -- Optional chronological trace for guarded transitions and prerequisite calls.
+  witness : Option (List Event) := none
+  deriving Repr
+
+private def metaTarget (t : String) (p : Pattern) : Bool :=
+  p.pred == .tt && matchesTool p.tools t
+
+private def metaSource (m : MetaRule) (p : Pattern) : Bool :=
+  p.requireOk &&
+  (m.evidence.isEmpty || (!p.tools.isEmpty && p.tools.all (fun s => m.evidence.contains s))) &&
+  (m.evidencePred.isNone || m.evidencePred == some p.pred)
+
+private def metaBinding (m : MetaRule) (b : Option Binding) : Bool :=
+  match m.binding, b with
+  | none, _ => true
+  | some x, some y =>
+    x.earlierField == y.earlierField && x.targetArg == y.targetArg && x.targetFields == y.targetFields
+  | _, _ => false
+
+/-- A trigger must cover every required source. Allowlisting alternatives has
+the opposite polarity for prerequisite evidence. A narrower trigger is unsafe. -/
+def metaForbid (m : MetaRule) (tr : Pattern) (clear : Option Pattern)
+    (binding : Option Binding) : Bool :=
+  tr.requireOk && tr.pred == m.evidencePred.getD .tt &&
+  m.evidence.all (matchesTool tr.tools) &&
+  metaBinding m binding && m.binding.isSome == binding.isSome &&
+  match clear with
+  | none => true
+  | some cl =>
+    !cl.tools.isEmpty && cl.requireOk && cl.pred == .tt &&
+    cl.tools.all (fun name =>
+      "$host:".toList.isPrefixOf name.toList && name != "$host:" && !name.toList.contains '*' &&
+      m.allowedClears.contains name && !matchesTool tr.tools name) &&
+    m.binding == binding
+
+theorem forbid_requires_explicit_clear (m : MetaRule) (tr cl : Pattern) (b : Option Binding)
+    (h : metaForbid m tr (some cl) b = true) (name : String) (hn : name ∈ cl.tools) :
+    name ∈ m.allowedClears ∧ matchesTool tr.tools name = false := by
+  simp only [metaForbid, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true'] at h
+  have hc := h.2.1.2 name hn
+  exact ⟨List.contains_iff_mem.mp hc.1.2, hc.2⟩
+
+/-- History is newest first. Every step must be allowed at the moment it
+occurs, including constraints imposed by other rules and declared contracts. -/
+def executableHistory (rules : List Rule) (tools : List ToolDeclaration) : List Event → Bool
+  | [] => true
+  | e :: older =>
+    executableHistory rules tools older &&
+    !e.call.tool.isEmpty && !e.call.tool.toList.contains '*' && e.ok &&
+    decide ((older.head?.map (·.ts)).getD 0 ≤ e.call.ts) && decide (e.call.ts ≤ e.ts) &&
+    (tools.isEmpty || "$host:".toList.isPrefixOf e.call.tool.toList ||
+      tools.any (fun d => contractSuccess d e)) &&
+    allowed rules older e.call
+
+/-- Generate a small set of candidate traces for plain transitions. The
+semantic check below replays every candidate. A user trace can supply data,
+cycles, wildcard instances and prerequisites the search cannot infer. -/
+private def workflowCandidates (rules : List Rule) (tools : List ToolDeclaration)
+    (initial : String) (ts : List WorkflowTransition) : List (List Event) := Id.run do
+  let mut seen := [initial]
+  let mut paths : List (List Event) := [[]]
+  let mut queue := [(initial, ([] : List Event))]
+  for _ in [:ts.length + 1] do
+    let (state, hist) :: rest := queue | break
+    queue := rest
+    for t in ts do
+      if t.fromState != "*" && t.fromState != state then continue
+      for name in t.onEvent.tools do
+        let e : Event := {call := {tool := name, args := []}, ok := true, out := []}
+        let dst := wfStep ts state e
+        if seen.contains dst || !executableHistory rules tools (e :: hist) then continue
+        seen := dst :: seen
+        paths := (e :: hist) :: paths
+        queue := queue ++ [(dst, e :: hist)]
+  return paths
+
+def workflowWitness (rules : List Rule) (tools : List ToolDeclaration)
+    (m : MetaRule) (t : String) (r : Rule) (initial : String)
+    (ts : List WorkflowTransition) (fs : List (String × Pattern)) : Bool :=
+  let candidates := match m.witness with
+    | some es => [es.reverse]
+    | none => workflowCandidates rules tools initial ts
+  candidates.any fun hist =>
+    let current := specWfState initial ts hist
+    executableHistory rules tools hist &&
+    (m.inState.isNone || m.inState == some current) &&
+    fs.any (fun (st, p) => (st == "*" || st == current) && metaTarget t p) &&
+    !check r hist {tool := t, args := []}
+
+theorem workflow_witness_rejects (rules : List Rule) (tools : List ToolDeclaration)
+    (m : MetaRule) (t : String) (r : Rule) (initial : String)
+    (ts : List WorkflowTransition) (fs : List (String × Pattern))
+    (h : workflowWitness rules tools m t r initial ts fs = true) :
+    ∃ hist, executableHistory rules tools hist = true ∧
+      check r hist {tool := t, args := []} = false := by
+  simp only [workflowWitness, List.any_eq_true, Bool.and_eq_true, Bool.not_eq_true'] at h
+  obtain ⟨hist, _, test⟩ := h
+  exact ⟨hist, test.1.1.1, test.2⟩
+
+def metaWitness (rules : List Rule) (tools : List ToolDeclaration)
+    (m : MetaRule) (t : String) (r : Rule) : Bool :=
+  match r.kind with
+  | .requireSince target need b _ once ttl =>
+    m.kind == "requireSince" && metaTarget t target && metaSource m need && metaBinding m b &&
+    (!m.consumeOnce || once) &&
+    (match m.maxAge, ttl with | none, _ => true | some x, some y => y <= x | _, _ => false)
+  | .deny target => m.kind == "deny" && metaTarget t target
+  | .limit target n mode reset =>
+    m.kind == "limit" && metaTarget t target &&
+      (match m.ceiling with
+       | none => true
+       | some x => mode == .total && reset.isNone && n <= x)
+  | .obligate trigger fulfill gate b =>
+    m.kind == "obligate" && metaTarget t trigger && metaSource m fulfill && metaBinding m b &&
+    metaTarget "$lifecycle:stop" gate
+  | .forbidAfter trigger forbidden clearedBy b =>
+    m.kind == "forbidAfter" && metaTarget t forbidden && metaForbid m trigger clearedBy b
+  | .workflow initial ts fs =>
+    m.kind == "workflow" && workflowWitness rules tools m t r initial ts fs
+
+def metaSatisfied (rules : List Rule) (m : MetaRule) (tools : List ToolDeclaration := []) : Bool :=
+  !m.targets.isEmpty && m.targets.all (fun t => rules.any (metaWitness rules tools m t))
+
+theorem meta_requires_witness (rules : List Rule) (tools : List ToolDeclaration) (m : MetaRule)
+    (h : metaSatisfied rules m tools = true) (t : String) (ht : t ∈ m.targets) :
+    ∃ r ∈ rules, metaWitness rules tools m t r = true := by
+  simp only [metaSatisfied, Bool.and_eq_true, List.all_eq_true, List.any_eq_true] at h
+  exact h.2 t ht
+
+def metaSelection (tools : List ToolDeclaration) (m : MetaRule) : Bool :=
+  if m.forEffect.isEmpty then true else
+    tools.all (fun d => d.effect != m.forEffect || m.targets.contains d.name) &&
+    m.targets.all (fun t => tools.any (fun d => d.name == t && d.effect == m.forEffect))
+
+theorem effect_requires_witness (tools : List ToolDeclaration) (rules : List Rule) (m : MetaRule)
+    (selected : metaSelection tools m = true) (verified : metaSatisfied rules m tools = true)
+    (effect : m.forEffect.isEmpty = false) (tool : ToolDeclaration)
+    (member : tool ∈ tools) (same : tool.effect = m.forEffect) :
+    ∃ r ∈ rules, metaWitness rules tools m tool.name r = true := by
+  apply meta_requires_witness rules tools m verified
+  simp only [metaSelection, effect, Bool.false_eq_true, ite_false, Bool.and_eq_true,
+    List.all_eq_true] at selected
+  have found := selected.1 tool member
+  simpa [same] using found
+
+/-- A declared binding must be available on both sides. Trusted host
+signals have a separate authority and are not agent-callable declarations. -/
+private def declaredMetaFields (m : MetaRule) (d : ToolDeclaration) : Bool :=
+  let earlier := if m.kind == "obligate" then m.targets else m.evidence
+  let later := if m.kind == "obligate" then m.evidence else m.targets
+  (!m.evidence.contains d.name || declaredPredicate d (m.evidencePred.getD .tt)) &&
+  match m.binding with
+  | none => true
+  | some b =>
+    let keys := if b.targetFields.isEmpty then [b.targetArg] else b.targetFields
+    (!earlier.contains d.name || declaredField d b.earlierField) &&
+    (!later.contains d.name || keys.all d.inputs.contains)
+
+/-! A finite progress check for closed inventories of tool-name-only rules.
+    Stops are gates, not successful tool calls. For richer predicates, resource
+    keys, counters or time, report the limitation instead of claiming progress.
+    The frontier and backward reachability both use the same Lean fast semantics. -/
+
+private def plain (p : Pattern) : Bool :=
+  p.pred == .tt && p.tools.all fun n => !n.startsWith "$host:" && !n.contains '*'
+
+private def nameRule (r : Rule) : Bool :=
+  match r.kind with
+  | .requireSince t n none i false none => plain t && plain n && i.all plain
+  | .obligate t f g none => plain t && plain f && plain g
+  | .forbidAfter t f c none => plain t && plain f && c.all plain
+  | .deny t => plain t
+  | .workflow _ ts fs => ts.all (fun t => plain t.onEvent) && fs.all (fun f => plain f.2)
+  | _ => false
+
+private def stopGate : Call := {tool := "$lifecycle:stop", args := []}
+
+def progressSuccessors (rules : List Rule) (names : List String) (s : FastState) :
+    List (String × FastState) :=
+  names.filterMap fun name =>
+    let c : Call := {tool := name, args := []}
+    if checkFast rules s c then some (name, stepFast rules s {call := c, ok := true, out := []})
+    else none
+
+/-- Reverse closure cannot lose a successor of a state it classifies as stuck. -/
+def closedTrap (rules : List Rule) (names : List String) (bad : List FastState) : Bool :=
+  bad.all fun s => !checkFast rules s stopGate &&
+    (progressSuccessors rules names s).all fun p => bad.contains p.2
+
+inductive ProgressPath (rules : List Rule) (names : List String) : FastState → Prop where
+  | stop {s} : checkFast rules s stopGate = true → ProgressPath rules names s
+  | step {s next name} : (name, next) ∈ progressSuccessors rules names s →
+      ProgressPath rules names next → ProgressPath rules names s
+
+theorem closed_trap_never_stops (rules : List Rule) (names : List String) (bad : List FastState)
+    (closed : closedTrap rules names bad = true) (s : FastState) (inside : s ∈ bad) :
+    ¬ ProgressPath rules names s := by
+  intro path
+  simp only [closedTrap, List.all_eq_true, Bool.and_eq_true, Bool.not_eq_true',
+    List.contains_iff_mem] at closed
+  induction path with
+  | stop h =>
+    have hc := (closed _ inside).1
+    simp [h] at hc
+  | step next _ ih => exact ih ((closed _ inside).2 _ next)
+
+/-- Each state records one reachable prefix in reverse order. A cap limits the
+static analysis cost and is always surfaced as inconclusive. -/
+def progressCheck (rules : List Rule) (ds : List ToolDeclaration) : Except String String := do
+  -- Any of the six rule forms may constrain the terminal action.
+  let constrains := fun p : Pattern => matchesTool p.tools stopGate.tool
+  for r in rules do
+    if let .deny p := r.kind then
+      if p.pred == .tt && constrains p then
+        throw s!"Rule '{r.id}' denies every Stop."
+  if !rules.any (fun r => match r.kind with
+      | .obligate _ _ gate _ | .requireSince gate .. | .deny gate
+      | .forbidAfter _ gate .. | .limit gate .. => constrains gate
+      | .workflow _ _ fs => fs.any (fun f => constrains f.2)) then
+    return "no Stop constraints"
+  if ds.isEmpty || !rules.all nameRule || ds.any (fun d => d.successWhen != .tt) then
+    return "not checked (requires closed name-only rules)"
+  let names := ds.map (·.name)
+  let mut queue : Array (FastState × List String) := #[(initFast rules, [])]
+  let mut edges : Array (List FastState) := #[]
+  for i in [:256] do
+    let some (s, rev) := queue[i]? | break
+    let children := progressSuccessors rules names s
+    edges := edges.push (children.map Prod.snd)
+    for (n, child) in children do
+      if !queue.any (fun p => p.1 == child) then
+        if queue.size >= 256 then return "inconclusive (state cap 256)"
+        queue := queue.push (child, n :: rev)
+  let mut good := (queue.toList.map Prod.fst).filter (fun s => checkFast rules s stopGate)
+  for _ in [:queue.size] do
+    let before := good.length
+    for (p, next) in queue.toList.zip edges.toList do
+      if !good.contains p.1 && next.any (fun s => good.contains s) then
+        good := p.1 :: good
+    if before == good.length then break
+  let stuck := queue.toList.filter (fun p => !good.contains p.1)
+  if let some (_, rev) := stuck.head? then
+    if !closedTrap rules names (stuck.map Prod.fst) then
+      throw "Invalid progress certificate"
+    let path := if rev.isEmpty then "start" else String.intercalate " -> " rev.reverse
+    throw s!"No path to Stop after {path}. Check circular prerequisites and permanently blocked obligations."
+  return s!"Stop reachable from all {queue.size} name-only states (successful calls)"
+
+def validateMeta (rules : List Rule) (ms : List MetaRule)
+    (tools : List ToolDeclaration := []) : Except String Unit := do
+  let mut registered : List String := []
+  for tool in tools do
+    if !validDeclaration tool || registered.contains tool.name then
+      throw s!"Invalid or duplicate tool declaration '{tool.name}'."
+    registered := tool.name :: registered
+  let mut seen := rules.map (·.id)
+  for m in ms do
+    if m.id.isEmpty || seen.contains m.id then throw s!"Duplicate or empty meta ID '{m.id}'."
+    seen := m.id :: seen
+    if m.targets.any (fun n => n.isEmpty || n.contains '*') ||
+        m.evidence.any (fun n => n.isEmpty || n.contains '*') ||
+        m.allowedClears.any (fun n => !n.startsWith "$host:" || n == "$host:" || n.contains '*') then
+      throw s!"Meta '{m.id}' requires explicit tool and signal names."
+    if m.kind == "forbidAfter" && m.evidence.isEmpty then
+      throw s!"Meta '{m.id}' requires at least one trigger in evidence."
+    if m.evidence.any (fun n => n.startsWith "$lifecycle:") ||
+       m.targets.any (fun n => n.startsWith "$lifecycle:" &&
+          (n != "$lifecycle:stop" || m.kind == "obligate")) then
+      throw s!"Meta '{m.id}' may constrain Stop as a gate, never as prior evidence."
+    if !tools.isEmpty && (m.targets ++ m.evidence).any
+        (fun n => n != "$lifecycle:stop" && !n.startsWith "$host:" && !registered.contains n) then
+      throw s!"Meta '{m.id}' refers to an undeclared tool."
+    if !tools.all (declaredMetaFields m) then
+      throw s!"Meta '{m.id}' requires fields absent from a declared tool contract."
+    if !metaSelection tools m then
+      throw s!"Meta '{m.id}' target selection disagrees with the declared effect inventory."
+    if !metaSatisfied rules m tools then
+      let missing := m.targets.filter fun t => !(rules.any (metaWitness rules tools m t))
+      throw s!"Meta '{m.id}' requires {m.kind} coverage for {missing}. Check target and evidence coverage, binding, predicate, authorized clears, executable workflow witness, budget, freshness and consumption."
+
+
+/-- Source clauses carry executable acceptance examples, with the most recent
+event first in the reference semantics. The negative must be rejected by the
+named rule, even if another rule also blocks it. -/
+structure ClauseCase where
+  history : List Event
+  call : Call
+
+structure Clause where
+  id : String
+  intent : String
+  facts : List String
+  ruleId : String
+  positive : ClauseCase
+  negative : ClauseCase
+
+/-- All named facts must be observable in at least one of the two cases.
+This is a check on the supplied data, not a proof of source-language meaning. -/
+def ClauseCase.hasFact (sample : ClauseCase) (key : String) : Bool :=
+  key == "tool" || (key == "count" && !sample.history.isEmpty) ||
+  sample.call.tool == key || (sample.call.args.lookup key).isSome ||
+  sample.history.any fun ev => ev.call.tool == key ||
+    (ev.call.args.lookup key).isSome || (ev.out.lookup key).isSome
+
+def Clause.factsPresent (c : Clause) : Bool :=
+  c.facts.all fun key => !key.isEmpty && (c.positive.hasFact key || c.negative.hasFact key)
+
+/-- Examples may include failed calls. These still need a valid check
+and cannot publish successful result fields. -/
+private def clauseHistory (rules : List Rule) (tools : List ToolDeclaration) : List Event → Bool
+  | [] => true
+  | e :: hist =>
+    clauseHistory rules tools hist &&
+    !e.call.tool.isEmpty && !e.call.tool.toList.contains '*' &&
+    decide ((hist.head?.map (·.ts)).getD 0 ≤ e.call.ts) && decide (e.call.ts ≤ e.ts) &&
+    (e.ok || e.out.isEmpty) &&
+    (tools.isEmpty || "$host:".toList.isPrefixOf e.call.tool.toList ||
+      tools.any (fun d => if e.ok then contractSuccess d e else contractInputs d e.call)) &&
+    allowed rules hist e.call
+
+def ClauseCase.executable (s : ClauseCase) (rules : List Rule)
+    (tools : List ToolDeclaration) : Bool :=
+  !s.call.tool.isEmpty && !s.call.tool.toList.contains '*' &&
+  clauseHistory rules tools s.history &&
+  decide ((s.history.head?.map (·.ts)).getD 0 ≤ s.call.ts) &&
+  (tools.isEmpty || s.call.tool == "$lifecycle:stop" || tools.any (fun d => contractInputs d s.call))
+
+def coversClause (rules : List Rule) (c : Clause) : Bool :=
+  !c.id.isEmpty && !c.intent.isEmpty && !c.facts.isEmpty && c.factsPresent &&
+  allowed rules c.positive.history c.positive.call &&
+  rules.any (fun r => r.id == c.ruleId && !check r c.negative.history c.negative.call)
+
+theorem covered_clause_facts (rules : List Rule) (c : Clause)
+    (h : coversClause rules c = true) (key : String) (hk : key ∈ c.facts) :
+    c.positive.hasFact key = true ∨ c.negative.hasFact key = true := by
+  simp only [coversClause, Clause.factsPresent, Bool.and_eq_true, List.all_eq_true,
+    Bool.or_eq_true] at h
+  exact (h.1.1.2 key hk).2
+
+theorem covered_clause_decisions (rules : List Rule) (c : Clause)
+    (h : coversClause rules c = true) :
+    allowed rules c.positive.history c.positive.call = true ∧
+    allowed rules c.negative.history c.negative.call = false := by
+  simp only [coversClause, Bool.and_eq_true, List.any_eq_true, Bool.not_eq_true'] at h
+  obtain ⟨r, hr, _, blocked⟩ := h.2
+  exact ⟨h.1.2, by
+    cases he : allowed rules c.negative.history c.negative.call with
+    | false => rfl
+    | true =>
+      simp only [allowed, List.all_eq_true] at he
+      have hh := he r hr
+      simp [blocked] at hh⟩
 
 /-! ## 8. 官方通用规则预设包（编译为同一套通用 `Rule` IR） -/
 
@@ -3416,11 +4042,23 @@ private def browserPageActionTools : List String :=
     "list_console_messages", "get_console_message", "wait_for", "open_devtools",
     "screencast_start", "take_heapsnapshot", "lighthouse_audit",
     "performance_start_trace", "performance_stop_trace",
+    "get_css_styles", "get_devtools_comments", "performance_analyze_custom_track",
+    "performance_analyze_insight", "resolve_devtools_comment", "reveal_in_devtools",
+    "screencast_stop", "set_logpoints",
     "browser_navigate", "browser_click", "browser_type", "browser_fill_form",
     "browser_press_key", "browser_hover", "browser_drag", "browser_evaluate",
     "browser_snapshot", "browser_take_screenshot", "browser_file_upload",
     "browser_handle_dialog", "browser_select_option", "browser_resize",
     "browser_network_requests", "browser_console_messages" ]
+
+private def missingPageReceipt : Rule := {
+  id := "browser:missing-page-receipt"
+  kind := .obligate
+    { tools := ["new_page", "browser_new_tab"], pred := .not (.atom (.existsKey (.out "pageId"))) }
+    { tools := ["$host:pages_reconciled"] }
+    { tools := ["$lifecycle:stop"] }
+  message := some "An opened tab has no pageId. Reconcile browser state with the host before stopping."
+}
 
 private def singlePresetRules (name : String) : Except String (List Rule) :=
   match name with
@@ -3439,22 +4077,32 @@ private def singlePresetRules (name : String) : Except String (List Rule) :=
       kind := .requireSince
         { tools := ["Edit", "MultiEdit", "Write"],
           pred := .not (.atom (.eq (.arg "file_exists") (.bool false))) }
-        { tools := ["Read"] }
+        { tools := ["Read"], pred := .and
+            (.not (.atom (.eq (.arg "metadata_only") (.bool true))))
+            (.not (.atom (.eq (.out "metadata_only") (.bool true)))) }
         (some { earlierField := .arg "path", targetArg := "path", invalidateField := some (.arg "path") })
         (some { tools := ["$host:file_changed"] })
         false
       message := some "Read existing files before editing or overwriting them (brand-new files do not require a prior Read; re-read if modified externally)."
     }]
   | "work/verifier-gate" =>
+    let scope := Field.composite [.arg "doc", .arg "version"]
+    let binding : Binding := { earlierField := scope, targetArg := "doc",
+                               targetFields := ["doc", "version"], invalidateField := some scope }
+    let publish : Pattern := { tools := ["deploy", "publish", "release"] }
+    let passed : Pred := .atom (.eq (.out "verdict") (.str "pass"))
+    let witness : Pattern := { tools := ["verify_quality"], pred := passed }
     .ok [{
       id := "work:verifier-gate"
-      kind := .requireSince
-        { tools := ["deploy", "publish", "release"] }
-        { tools := ["verify_quality"], pred := .atom (.eq (.out "verdict") (.str "pass")) }
-        none
-        (some { tools := ["Edit", "MultiEdit", "Write"] })
-        false
-      message := some "Quality verifier must return verdict='pass' after the latest edit before deploy/publish/release."
+      kind := .requireSince publish witness (some binding)
+        (some { tools := ["Edit", "MultiEdit", "Write", "Delete"] }) false
+      message := some "Verify the same doc and version after the latest edit."
+    }, {
+      id := "work:latest-verdict"
+      kind := .forbidAfter
+        { tools := ["verify_quality"], pred := .not passed, requireOk := false }
+        publish (some witness) (some binding)
+      message := some "A later failed or inconclusive review revokes the previous verdict."
     }]
   | "coding/test-before-push" =>
     .ok [{
@@ -3507,7 +4155,7 @@ private def singlePresetRules (name : String) : Except String (List Rule) :=
     .ok [{
       id := "browser:own-page"
       kind := .requireSince
-        { tools := browserPageActionTools ++ ["select_page", "browser_select_tab"] }
+        { tools := browserPageActionTools ++ ["select_page", "browser_select_tab", "close_page", "browser_close_tab"] }
         { tools := ["new_page", "browser_new_tab"] }
         (some { earlierField := .out "pageId", targetArg := "pageId", invalidateField := some (.arg "pageId") })
         (some { tools := ["close_page", "browser_close_tab"] })
@@ -3556,7 +4204,7 @@ private def singlePresetRules (name : String) : Except String (List Rule) :=
       message := some "Code was modified — run verified tests before ending your turn."
     }]
   | "browser/close-own-pages" =>
-    .ok [{
+    .ok [missingPageReceipt, {
       id := "browser:close-own-pages"
       kind := .obligate
         { tools := ["new_page", "browser_new_tab"] }
@@ -3566,11 +4214,11 @@ private def singlePresetRules (name : String) : Except String (List Rule) :=
       message := some "Close every browser tab you opened via new_page before ending the task."
     }]
   | "browser/strict-active-tab" =>
-    .ok [
+    .ok [missingPageReceipt,
       {
         id := "browser:active-tab-session"
         kind := .workflow "foreign_tab"
-          [ { fromState := "*", onEvent := { tools := ["new_page", "browser_new_tab"], pred := .not (.atom (.eq (.arg "background") (.bool true))) }, toState := "own_tab" },
+          [ { fromState := "*", onEvent := { tools := ["new_page", "browser_new_tab"], pred := .and (.atom (.existsKey (.out "pageId"))) (.not (.atom (.eq (.arg "background") (.bool true)))) }, toState := "own_tab" },
             { fromState := "*", onEvent := { tools := ["select_page", "browser_select_tab"] }, toState := "own_tab" },
             { fromState := "own_tab", onEvent := { tools := ["close_page", "browser_close_tab"] }, toState := "foreign_tab" } ]
           [ ("foreign_tab", { tools := browserPageActionTools }) ]
@@ -3579,17 +4227,17 @@ private def singlePresetRules (name : String) : Except String (List Rule) :=
       {
         id := "browser:select-own-tab-only"
         kind := .requireSince
-          { tools := ["select_page", "browser_select_tab"] }
+          { tools := ["select_page", "browser_select_tab", "close_page", "browser_close_tab"] }
           { tools := ["new_page", "browser_new_tab"] }
           (some { earlierField := .out "pageId", targetArg := "pageId", invalidateField := some (.arg "pageId") })
           (some { tools := ["close_page", "browser_close_tab"] })
           false
-        message := some "You may only select tabs opened by this agent session (never user-owned pre-existing tabs)."
+        message := some "You may only select or close tabs opened by this agent session (never user-owned pre-existing tabs)."
       },
       {
         id := "browser:own-tab-by-pageid"
         kind := .requireSince
-          { tools := browserPageActionTools, pred := .atom (.existsKey (.arg "pageId")) }
+          { pred := .atom (.existsKey (.arg "pageId")) }
           { tools := ["new_page", "browser_new_tab"] }
           (some { earlierField := .out "pageId", targetArg := "pageId", invalidateField := some (.arg "pageId") })
           (some { tools := ["close_page", "browser_close_tab"] })
@@ -3783,6 +4431,9 @@ private def testReadBeforeOverwrite : List Rule :=
 #guard allowed testReadBeforeOverwrite [] (mkCall "Write" [("path", .str "src/old.rs"), ("file_exists", .bool true)]) == false
 #guard allowed testReadBeforeOverwrite [] (mkCall "Write" [("path", .str "src/unknown.rs")]) == false
 #guard allowed testReadBeforeOverwrite [mkEv "Read" [("path", .str "src/old.rs")]] (mkCall "Write" [("path", .str "src/old.rs"), ("file_exists", .bool true)]) == true
+#guard allowed testReadBeforeOverwrite
+  [mkEv "Read" [("path", .str "src/old.rs")] true [("metadata_only", .bool true)]]
+  (mkCall "Edit" [("path", .str "src/old.rs")]) == false
 
 -- 9) Workspace sandbox (`coding/workspace-sandbox`, bundled in `coding/strict-pack`):
 --    even AFTER reading an outside-workspace file, Edit/Write/Delete outside workspace is ALWAYS blocked!
@@ -3793,7 +4444,7 @@ private def testWorkspaceSandbox : List Rule :=
 
 #guard allowed testWorkspaceSandbox [] (mkCall "Edit" [("path", .str "src/main.rs")]) == true
 #guard allowed testWorkspaceSandbox [mkEv "Read" [("path", .str "/etc/hosts")]] (mkCall "Edit" [("path", .str "/etc/hosts")]) == false
-#guard allowed testWorkspaceSandbox [] (mkCall "Write" [("path", .str "/Users/ray/.bashrc"), ("file_exists", .bool false)]) == false
+#guard allowed testWorkspaceSandbox [] (mkCall "Write" [("path", .str "/Users/example/.bashrc"), ("file_exists", .bool false)]) == false
 #guard allowed testWorkspaceSandbox [] (mkCall "Delete" [("path", .str "/tmp/outside.txt")]) == false
 #guard allowed testWorkspaceSandbox [] (mkCall "Write" []) == false
 

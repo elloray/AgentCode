@@ -31,6 +31,7 @@ import pathlib
 import random
 import subprocess
 import sys
+import os
 import tempfile
 import time
 from typing import Any, Dict, List
@@ -362,11 +363,11 @@ context_anchor: true
                             resp["pageId"] = rng.choice([1, 2])
                         elif ok and item["tool"] == "create_draft":
                             resp["draftId"] = rng.choice(["d1", "d2"])
-                        rpc({"cmd": "postCommit", "session": sid, "tool": item["tool"], "args": item["args"], "toolUseId": item["tid"], "response": resp, "ts": ts})
+                        rpc({"cmd": "postCommit", "session": sid, "tool": item["tool"], "args": item["args"], "toolUseId": item["tid"], "agent": item["agent"], "response": resp, "ts": ts})
                         total_ops += 1
                     elif action == "release" and in_flight:
                         item = in_flight.pop(rng.randrange(len(in_flight)))
-                        rpc({"cmd": "releasePending", "session": sid, "toolUseId": item["tid"]})
+                        rpc({"cmd": "releasePending", "session": sid, "toolUseId": item["tid"], "agent": item["agent"]})
                         total_ops += 1
                     elif action == "signal":
                         sig = rng.choice(["test_pass", "declassify", "reset_budget"])
@@ -388,10 +389,11 @@ context_anchor: true
                         elif tool == "WebFetch":
                             args["url"] = "https://example.com"
                         tid = f"f-{s}-{step}"
-                        r = rpc({"cmd": "preCheck", "session": sid, "tool": tool, "args": args, "toolUseId": tid, "ts": ts, "agent": rng.choice(["a1", "a2"])})
+                        agent = rng.choice(["a1", "a2"])
+                        r = rpc({"cmd": "preCheck", "session": sid, "tool": tool, "args": args, "toolUseId": tid, "ts": ts, "agent": agent})
                         total_ops += 1
                         if r["allow"]:
-                            in_flight.append({"tool": tool, "args": args, "tid": tid})
+                            in_flight.append({"agent": agent, "tool": tool, "args": args, "tid": tid})
         finally:
             proc.stdin.close()
             proc.wait(timeout=5)
@@ -416,6 +418,7 @@ context_anchor: true
 
 
 def main() -> None:
+    os.environ["AGENT_GUARD_SIMULATION"] = "1"  # Isolated fixtures, never real evidence.
     parser = argparse.ArgumentParser(description="Agents.lean Differential Fuzzer")
     parser.add_argument("--policies", type=int, default=200)
     parser.add_argument("--steps", type=int, default=50)

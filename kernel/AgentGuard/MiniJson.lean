@@ -4,7 +4,7 @@
 Zero dependency on `Lean.*` / `libLean` — uses ONLY Lean 4 `Init`!
 Replacing `import Lean.Data.Json` shrinks the compiled `agent-guard-kernel`
 binary by ~95% (removing the entire ~219 MB Lean compiler library from linkage)
-while keeping 100% RFC 8259 JSON compatibility for the kernel protocol.
+while using the integer-only, duplicate-free object subset of JSON for the kernel protocol.
 -/
 
 namespace AgentGuard
@@ -150,12 +150,16 @@ private partial def parseStringLoop (cs : Array Char) (pos : Nat) (acc : String)
               let combined := 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00)
               parseStringLoop cs p3 (acc.push (Char.ofNat combined))
             else
-              parseStringLoop cs p2 (acc.push (Char.ofNat code))
+              throw "invalid UTF-16 surrogate pair"
+          else if code >= 0xD800 && code <= 0xDFFF then
+            throw "unpaired UTF-16 surrogate"
           else
             parseStringLoop cs p2 (acc.push (Char.ofNat code))
         | other => throw s!"invalid JSON escape sequence '\\{other}'"
       else
         throw "unterminated escape sequence in JSON string"
+    else if c.toNat < 0x20 then
+      throw "raw control character in JSON string"
     else
       parseStringLoop cs (pos + 1) (acc.push c)
   else
@@ -178,11 +182,6 @@ private partial def consumeDigits (cs : Array Char) (pos : Nat) (acc : Nat) : Na
     else (acc, pos)
   else (acc, pos)
 
-private partial def skipDigits (cs : Array Char) (pos : Nat) : Nat :=
-  if h : pos < cs.size then
-    if isDigit cs[pos] then skipDigits cs (pos + 1) else pos
-  else pos
-
 private def parseNumber (cs : Array Char) (pos : Nat) : Except String (Int × Nat) := do
   let (neg, p0) :=
     if h : pos < cs.size then
@@ -191,25 +190,13 @@ private def parseNumber (cs : Array Char) (pos : Nat) : Except String (Int × Na
   if p0 >= cs.size || !isDigit cs[p0]! then
     throw s!"invalid JSON number at position {pos}"
   let (mag, p1) := consumeDigits cs p0 0
-  -- Skip optional fractional part (.digits)
-  let p2 :=
-    if h : p1 < cs.size then
-      if cs[p1] == '.' then skipDigits cs (p1 + 1) else p1
-    else p1
-  -- Skip optional exponent part ([eE][+-]?digits)
-  let p3 :=
-    if h : p2 < cs.size then
-      if cs[p2] == 'e' || cs[p2] == 'E' then
-        let pe := p2 + 1
-        let pe2 :=
-          if h2 : pe < cs.size then
-            if cs[pe] == '+' || cs[pe] == '-' then pe + 1 else pe
-          else pe
-        skipDigits cs pe2
-      else p2
-    else p2
+  -- The typed wire domain has integers only. Never reinterpret a fractional
+  -- timestamp or an exponent as the integer portion of a different amount.
+  if cs[p0]! == '0' && p1 > p0 + 1 then throw "invalid leading zero"
+  if h : p1 < cs.size then
+    if cs[p1] == '.' || cs[p1] == 'e' || cs[p1] == 'E' then throw "expected a JSON integer"
   let val : Int := if neg then -(Int.ofNat mag) else Int.ofNat mag
-  pure (val, p3)
+  pure (val, p1)
 
 private def matchKeyword (cs : Array Char) (pos : Nat) (kw : List Char) : Option Nat :=
   let rec go (p : Nat) : List Char → Option Nat
@@ -279,6 +266,7 @@ mutual
     let rec loop (cur : Nat) (acc : List (String × Json)) : Except String (Json × Nat) := do
       let pk := skipWs cs cur
       let (k, p1) ← parseString cs pk
+      if acc.any (fun kv => kv.1 == k) then throw "duplicate JSON object key"
       let p2 := skipWs cs p1
       if p2 >= cs.size || cs[p2]! != ':' then
         throw s!"expected ':' after object key '{k}' at position {p2}"

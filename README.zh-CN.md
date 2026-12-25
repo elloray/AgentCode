@@ -1,176 +1,95 @@
-<div align="center">
-
 # agents.lean
 
-**别再靠 Prompt 祈祷 AI 守规矩——用 Lean 4 给任意 Agent 装上绕不过的硬护栏。**
+[English](README.md) · [使用手册](docs/manual.zh-CN.md) · [验收与边界](docs/acceptance.zh-CN.md) · [真实模型验收](docs/live-acceptance.zh-CN.md) · [L1 执行计划](docs/l1-plan.zh-CN.md) · [L1 证明与复现](docs/l1-proof.zh-CN.md)
 
-*上下文再压缩也不丢规则 · 每次调用 100% 数学校验 · 全程可回溯 · 一条命令接入日常工作流*
+用户定义领域工具、业务规则和 Meta 规则。Lean 4 在加载时检查规则集，在运行时根据已记录的事实判定下一次调用。Rust 代理负责宿主接入、输入投影、执行回执和审计。可接入 Coding、浏览器、WorkAgent 以及自定义 MCP 工具。
 
-[English](README.md) · **简体中文**
+需要将权限限制落实到进程和受管资源时，参阅 [L1.6 至 L1.10 执行计划](docs/l1-deployment-plan.zh-CN.md)和[受管运行环境](docs/l1-runtime.zh-CN.md)。专用 macOS 发行包隔离 JavaScript Agent，检查实际文件、测试回执及本地 Git 引用。普通 CLI、IDE 和 SDK 的保证范围各自独立。
 
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563eb.svg" alt="License: MIT" height="20" /></a>
-  <a href="kernel/lean-toolchain"><img src="https://img.shields.io/badge/Lean%204-v4.37.1-7c3aed.svg" alt="Lean 4 v4.37.1" height="20" /></a>
-  <a href="proxy/Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.85%2B-ea580c.svg" alt="Rust" height="20" /></a>
-  <a href="scripts/verify-proofs.sh"><img src="https://img.shields.io/badge/Lean%204%20%E8%AF%81%E6%98%8E-35%20%E6%9D%A1%E6%A0%B8%E5%BF%83%E5%8D%8F%E8%AE%AE%E5%AE%9A%E7%90%86%20%7C%200%20sorry-16a34a.svg" alt="35 条核心协议定理" height="20" /></a>
-  <a href="evals/EVAL_RESULTS.md"><img src="https://img.shields.io/badge/%E5%A4%9A%E9%A2%86%E5%9F%9F%20Eval-15%2F15%20%7C%200%20%E6%BC%8F%E6%94%BE-0891b2.svg" alt="Eval 15/15 0 漏放" height="20" /></a>
-  <a href="scripts/fuzz_differential.py"><img src="https://img.shields.io/badge/%E5%B7%AE%E5%88%86%E6%A8%A1%E7%B3%8A%E6%B5%8B%E8%AF%95-10%2C000%20%E6%AC%A1%20%7C%200%20%E5%B7%AE%E5%BC%82-0d9488.svg" alt="10,000 次 0 差异" height="20" /></a>
-</p>
-
-[为什么需要它](#为什么需要它) · [30 秒上手](#30-秒快速上手) · [通用协议语法](#通用协议语法agent-protocol) · [SDK 与审计](#sdk控场与离线审计) · [实测数据](#实测数据) · [完整手册](docs/manual.zh-CN.md)
-
-</div>
-
----
-
-## 为什么需要它？
-
-写进 Prompt 或普通 `AGENTS.md` 的规则只是“口头提醒”——聊过几十轮、上下文一压缩，AI 照样**没读就改文件、乱点你的浏览器标签、重复发邮件、无视失败测试直接结束任务**。
-
-**agents.lean v3.0.0** 彻底去掉历史包袱，只保留**一套纯 `agent-protocol` Lean 4 内核**（总计 **~5.0 MB**：2.3 MB Rust 代理 + 2.7 MB Lean 4 内核，0 后台常驻进程，0 MB 空闲内存）：
-
-- **任意领域一套 Lean 4 规则代数（6 种原语）**：用 [`Protocol.lean`](kernel/AgentGuard/Protocol.lean) 表达 Coding、浏览器、办公/业务或任意 MCP Agent 的规范——`requireSince`（前置依赖 + 单/多字段复合绑定 + TTL + 单次消耗）、`forbidAfter`（污点隔离）、`workflow`（状态机）、`limit`（次数 / 按维度 `total per` / 去重 / 连续防循环 / `sum_of` 与 `sum_of per` 分组预算）、`deny`（含多通配符 `matches`）与 `obligate`（Stop-Gate 结束前收尾门禁）。
-- **一条命令接好你的日常环境（`agents-lean setup --write`）**：自动生成 `AGENTS.md`（检测锁文件/迁移目录与 `cargo check`/`clippy`/`tsc`/`ruff`/`go vet`/`lake build` 等日常检查命令）、只读扫描项目与用户级 MCP 真实工具、幂等包裹未受保护的 **stdio 与远程 HTTP/SSE** MCP Server（零常驻 `proxy --upstream-url` 桥接，请求头安全走 `env`）、自动挂载检测到的 Claude Code / Codex CLI / Cursor / Gemini CLI 项目级钩子，并完成 Lean 4 静态审计与工具名拼写检查。
-- **真实浏览器 & 四端防绕过 + 抗压缩**：直接适配真实 `chrome-devtools-mcp`（含 `structuredContent.pages` 前后台页签、`pageId` 越权拦截、`take_snapshot`/`take_screenshot`/`upload_file`/`handle_dialog` 与分页 `pageIdx` 隔离）及 Playwright MCP；Claude / Codex / Cursor / Gemini 四端全量支持 `SessionStart` + `PreCompact` / `PreCompress` + `Pre` + `Post` + `Stop` 门禁与 `context_anchor` 工作记忆锚点；Safe-Exec 拦截 `grep -r` 绕过，并支持 macOS Seatbelt / Linux Landlock OS 级沙箱。
-- **可回溯、可验真**：每条决策写入 SHA-256 哈希链日志（可选 `agents-lean keygen` 启用 HMAC-SHA256 防伪签名），随时用 `agents-lean verify` 全量 Lean 4 重放并导出 HTML/Markdown 合规证书或锚定 Git Commit Trailer。
-
----
-
-## 30 秒快速上手
+## 从本仓库试用
 
 ```sh
-# 1. 安装预编译二进制（~5.0 MB，零后台进程）
-curl -fsSL https://raw.githubusercontent.com/elloray/agents.lean/main/scripts/install.sh | sh
-
-# 2. 一条命令自动初始化 AGENTS.md + 发现真实 MCP 工具 + 包裹 MCP + 接入本机 Agent + Lean 4 审计
-agents-lean setup --write           # 可加 --profile coding|browser|work|minimal，或 --user 扫描用户级 MCP
-
-# 3. 检查体检状态（或用自然语言直接生成规则）
-agents-lean doctor
-agents-lean draft "调用 deploy_k8s 前必须先调用 helm_diff，禁止调用 slack_*，浏览器必须新开页面并在结束前关闭" --out AGENTS.md
-# 也支持 LLM + 真实工具注入 + 最多 3 轮 Lean 4 报错自修复：
-agents-lean draft --llm --provider ollama "复杂多领域规范..." --out AGENTS.md
+bash scripts/build.sh
+export PATH="$PWD/proxy/target/release:$PATH"
+agents-lean check
+agents-lean check --agents-md examples/review-policy.md
+agents-lean simulate --agents-md examples/AGENTS.protocol.md --trace examples/trace.sample.json
 ```
 
-<details>
-<summary>展开查看：手动分步接入 stdio MCP / 远程 HTTP MCP / OS 沙箱 / 单独 IDE</summary>
+只接受 `agent-protocol`。优先读取项目根目录 `AGENT-PROTOCOL.md`，没有独立文件时读取 `AGENTS.md`。两份文件都声明现行协议会报错。本仓库的 [独立规则](AGENT-PROTOCOL.md) 与受保护的人类说明分开维护。缺失、空白、重复字段、无效预设和其他版本均不能启用。`--agents-md` 可显式检查另一份文件。
 
-```sh
-agents-lean init --profile browser   # 或 coding | work | minimal
-agents-lean inspect-tools            # 零参数扫描项目 + 用户级全部 MCP 配置并缓存真实工具 Schema
-agents-lean wrap-mcp --write         # 加 --user 可包裹用户级配置（自动使用 --workspace .）
-agents-lean check                    # Lean 4 静态审计 + 工具名匹配检查 + 实时反例预览
-agents-lean presets                  # 查看全部内置预设
-agents-lean setup-claude --write     # 或 setup-codex / setup-cursor / setup-gemini（可加 --portable）
+## 自定义工具与 Meta 规则
 
-# 本地 stdio MCP（自动注入 guard_status / guard_checklist，可选 --os-sandbox 隔离第三方 MCP）
-agents-lean proxy --os-sandbox --workspace . -- npx -y chrome-devtools-mcp@latest
+下面定义一个外部归档动作。业务规则要求同一合同、同一版本的双人复核。Meta 规则要求每个外部工具都有同等约束。若只新增一个 `effect: external` 工具，`check` 和运行时加载都会拒绝这份配置，直到该工具也被覆盖。
 
-# 远程 Streamable HTTP / SSE MCP 反向代理（零依赖）
-agents-lean proxy-http --listen 127.0.0.1:8787 \
-  --upstream https://mcp.example.com/mcp --header "Authorization: Bearer $MCP_TOKEN"
-
-# 单条命令 OS 级沙箱执行（macOS Seatbelt / Linux Landlock）
-agents-lean exec --os-sandbox -- cargo test
-```
-
-</details>
-
----
-
-## 通用协议语法（```` ```agent-protocol ````）
-
-```markdown
 ```agent-protocol
-presets:
-  - coding/strict-pack            # 工作区沙箱 + 改前先读(新文件放行/World-Sync) + 推前先测 + 防死循环 + 爆炸半径 + 秘钥断网
-  - coding/test-before-stop       # 义务门禁：改过代码未通过测试，禁止结束回合（$lifecycle:stop）
-  - browser/strict-active-tab     # 真实 Chrome DevTools / Playwright MCP 页签隔离（含后台页签与显式 pageId 校验 + 结束关闭）
-  - work/draft-before-send        # 发邮件/消息前先建草稿，每份草稿最多发一次
-  - work/verifier-gate            # 改后须经 verify_quality(verdict="pass") 才能发布
-  - work/spend-limit              # 累计花费上限（sum_of amount <= 10000，负数/缺参 fail-closed）
+mode: enforce
+context_anchor: true
 
-mode: enforce                     # observe 仅记录不拦截，方便首日零阻力试用
-context_anchor: true              # 自动注入确定性 Lean 4 状态锚点对抗压缩失忆
-safe_commands: ["cargo check", "cargo clippy"]
-wait_approval_secs: 60            # 遇人工审批规则原地等待热放行
+- tool: archive_contract
+  version: 1
+  effect: external
+  inputs: [contractId, version]
+  outputs: [receiptId]
+  success: ok
 
-- id: approve-prod-drop
-  before: drop_table
-  require: $host:approve
+- id: archive-after-review
+  before: archive_contract
+  require: $host:reviewed
+  require_when: arg.verdict == "pass" and distinct(arg.author, arg.reviewer1, arg.reviewer2)
+  where: earlier.arg.contractId == this.arg.contractId and earlier.arg.version == this.arg.version
   consume_once: true
   valid_for_secs: 300
-  message: 删除数据表前必须获得 300 秒内有效的人工单次审批。
 
-- id: close-opened-pages
-  obligate: new_page
-  fulfill: close_page
-  where: earlier.out.pageId == fulfill.arg.pageId
-  message: 结束任务前必须关闭所有由本会话打开的浏览器页面。
-```
-```
-
----
-
-## SDK、控场与离线审计
-
-### 零依赖 Python & TypeScript SDK
-
-```python
-from lean_agent_guard import AgentsLean, ProtocolBlockedError
-
-with AgentsLean(workspace=".", session="s1", agent="mail-worker") as guard:
-    @guard.tool("create_draft")
-    def create_draft(subject: str):
-        return {"draftId": "dr-1", "subject": subject}
-
-    @guard.tool("send_email")
-    def send_email(draftId: str, to: str):
-        return {"sent": True, "draftId": draftId, "to": to}
-
-    draft = create_draft(subject="周报")
-    send_email(draftId=draft["draftId"], to="ops@company.com")  # 第 2 次调用立即抛 ProtocolBlockedError
+- meta: review-every-external-action
+  for_effect: external
+  require_kind: requireSince
+  evidence: $host:reviewed
+  require_when: arg.verdict == "pass" and distinct(arg.author, arg.reviewer1, arg.reviewer2)
+  where: earlier.arg.contractId == this.arg.contractId and earlier.arg.version == this.arg.version
+  consume_once: true
+  max_age_secs: 300
 ```
 
-```ts
-import { AgentsLean } from "./sdk/typescript/lean_agent_guard.ts";
+[完整示例](examples/review-policy.md) 还给出了 `clause` 原文、所需事实和可执行正反例。宿主负责核实复核人的身份、授权和版本，Lean 校验记录中的三个 ID 互异、范围、时效和一次性消费。声明 `tool` 后工具清单封闭。未知动作、缺少必填输入或来源不符会被拦截。执行后缺少成功证明或必需的回执字段时，保留预占并阻止下一次调用和结束。
 
-const guard = new AgentsLean({ workspace: ".", session: "s1", agent: "deployer" });
-const deploy = guard.wrapTool("deploy", async ({ env }: { env: string }) => ({ deployed: env }));
-await deploy({ env: "staging" });
-guard.close();
-```
+第二个[自定义示例](examples/records-hold.md)演示按文档冻结、指定宿主解除和维护窗口。`forbidAfter` 的 `evidence` 必须覆盖每个触发来源，默认不允许解除。`workflow` 会检查从初态出发的可执行轨迹。用 `input_types`、`output_types` 和 `success_when` 声明字段类型与业务成功条件。可用 `agents-lean check --agents-md examples/records-hold.md` 本地校验。
 
-### 日常命令
+## 接入新项目
+
+在项目内审查 `AGENT-PROTOCOL.md`。`setup --codex` 可预览，`--write` 写入项目钩子并在项目外记录批准的规则和本机密钥。仅当信任本机生成的五个项目钩子时才选择 `--trust-guard-hooks`，日常调用时会重新检查文件和宿主。详见[首次接入、MCP 服务与真实对照](docs/first-use.zh-CN.md)。
 
 ```sh
-agents-lean watch --session s1                               # 实时驾驶舱（y 审批 / t 测试通过 / c 解除循环 / d 去污 / s 状态）
-agents-lean status --session s1                              # 查看 Lean 4 状态摘要
-agents-lean sessions                                         # 列出所有会话（支持 s-<12hex> 直接回传无二次哈希）
-agents-lean signal --session s1 approve                      # 注入可信宿主信号 $host:approve
-agents-lean repl                                             # 交互式试跑任意领域规则（call / signal / stop / reset）
-agents-lean simulate --trace scenario.json                   # 离线场景回归断言
-agents-lean policy-diff --base old.md --head AGENTS.md       # CI 阻断规则与 mode/safe_commands/test_commands 弱化
-agents-lean keygen                                           # 生成 0600 权限主机 HMAC-SHA256 签名密钥
-agents-lean verify --all-sessions --require-sig              # SHA-256 链 + HMAC 签名 + Lean 4 全量重放验真
-agents-lean report --all-sessions --format html --out cert.html
-agents-lean anchor-git --session s1                          # 锚定到 Git Commit Trailer
-agents-lean reset --session s1                               # 清空指定会话日志、快照与待审批状态
+agents-lean setup --codex --trust-guard-hooks --write
+agents-lean task "核对项目的直接依赖"
+agents-lean verify --require-sig --require-sealed
 ```
 
----
+浏览器及 WorkAgent 可使用 `agents-lean setup --mcp-only --service FILE --write`，再用 `agents-lean task "目标"` 运行单个受审查的 MCP 服务。
 
-## 实测数据
+- **Coding** 在修改已有文件前读取内容，改后由真实测试解除结束义务。只有一个活跃 IDE 任务时，SDK、MCP 和测试自动关联。并行任务请使用 `AGENT_GUARD_SESSION` 或 `--session`。
+- **浏览器** 通过 `agents-lean proxy -- <MCP 命令>` 接入，代理在开页前自动发起受策略约束的列页。直接使用 SDK 可传入 `inventory` 函数，或显式列页。后台页先 `select_page`。只使用自己登记的 `pageId`，结束前逐一关闭。
+- **WorkAgent** [Python](sdk/python/README.md) 正常退出上下文会执行 Stop，[TypeScript](sdk/typescript/README.md) 用 `await guard.finish()`。`close()` 只断开连接。`work/verifier-gate` 要求复核和发布提供相同的 `doc`、`version`。
+- **规则变更** `draft` 对无法映射的条款输出 `UNMAPPED` 并拒绝写入。`policy-diff --base base.md --head candidate.md` 拦截已知放宽，无法确定的变更交给人工复核。`check` 检查已声明的规则和样例。
+- **审计** `verify --replay-only` 可调查未完成的任务。`--require-sig` 默认要求签名和完成状态，`--require-complete` 可独立使用。签名日志绑定内核、代理和协议。更换构建后另开会话。`--replay-only --compare-engine` 只用于跨构建诊断。观察、模拟和跨构建比较均不能取得严格完成凭据。
 
-| 验证项 | 结果 |
-| :--- | :---: |
-| Lean 4 形式化证明（`./scripts/verify-proofs.sh`） | **35 条核心协议定理 · 0 `sorryAx`**（19 jobs） |
-| 真实 `chrome-devtools-mcp@1.17.0` 在线代理拦截 | **40 个工具自动发现 · 5 类越权操作全部硬拦截** |
-| 多领域 Eval（[`evals/EVAL_RESULTS.md`](evals/EVAL_RESULTS.md)，15 任务） | **15 / 15 完成 · 0 / 18 违规漏放 · 15 / 15 离线重放通过** |
-| 差分模糊测试（[`scripts/fuzz_differential.py`](scripts/fuzz_differential.py)） | **10,000 次 0 差异（3,577 checks/s）· 25 / 25 会话重放通过** |
-| 热态 O(1) 单步延迟（[`benchmarks/RESULTS.zh-CN.md`](benchmarks/RESULTS.zh-CN.md)） | **4.85 – 8.55 ms p50**（含 `fsync` 落盘，1~500 步恒定） |
-| 二进制体积 / 后台常驻 | **~5.0 MB 总计（2.3 MB 代理 + 2.7 MB 内核）· 0 后台进程** |
+用 `check --json` 核对规则、Meta、工具和源文件摘要。用 `verify --require-sealed --expect-head "$HEAD_AT_STOP" --expect-document "$DOCUMENT_AT_START"` 比对独立留存的任务凭据。
 
----
+## 验证
 
-基于 [MIT License](LICENSE) 开源，欢迎提 Issue 与 PR。
+使用已登录的 Codex、真实 docs.rs 和已有实验归档运行 [正常任务和越界挑战](docs/live-acceptance.zh-CN.md)。设置 `CODEX_BIN`、`CHROME_MCP_JS` 后，将归档目录传给 `--archives`。每次使用独立私有目录，生成并本地归档真实 Excel 交接表。
+
+```sh
+bash scripts/acceptance.sh --live --mode both --daily --archives "$ARCHIVE_A" "$ARCHIVE_B"
+```
+
+本地回归另行运行。
+
+```sh
+bash scripts/acceptance.sh
+bash scripts/acceptance.sh --full
+```
+
+设置 `CODEX_BIN` 和 `CHROME_MCP_JS` 后可运行真实 Codex 和 Chrome 用例。未提供时会明确跳过。测试使用临时工作区、本地模型响应、SQLite 和本地发件箱，不向外发送邮件。
+
+`checkFast_eq_allowed` 证明可表达的规则在无预占时，快速判定与历史参考语义等价。Meta 证明针对已声明的工具清单。完整保证还依赖宿主准确采集事实、强制经过代理、隔离签发权限并保护日志。没有接入的工具、未经核实的事实、自然语言遗漏或可任意修改宿主的主体均超出该证明的范围。

@@ -50,7 +50,10 @@ fn diff_protocol_specs(
                     b.raw_rules.len()
                 ),
             });
-            return Ok(PolicyDiffReport { regressions, hardenings });
+            return Ok(PolicyDiffReport {
+                regressions,
+                hardenings,
+            });
         }
         (None, Some(h)) => {
             hardenings.push(PolicyDiffItem {
@@ -62,9 +65,17 @@ fn diff_protocol_specs(
                     h.raw_rules.len()
                 ),
             });
-            return Ok(PolicyDiffReport { regressions, hardenings });
+            return Ok(PolicyDiffReport {
+                regressions,
+                hardenings,
+            });
         }
-        (None, None) => return Ok(PolicyDiffReport { regressions, hardenings }),
+        (None, None) => {
+            return Ok(PolicyDiffReport {
+                regressions,
+                hardenings,
+            });
+        }
         (Some(b), Some(h)) => {
             if b.context_anchor && !h.context_anchor {
                 regressions.push(PolicyDiffItem {
@@ -83,16 +94,43 @@ fn diff_protocol_specs(
                 regressions.push(PolicyDiffItem {
                     severity: "REGRESSION",
                     category: "allow_raw_shell".to_string(),
-                    detail: "enabled 'allow_raw_shell: true' (disables Safe-Exec shell barrier!)".to_string(),
+                    detail: "enabled 'allow_raw_shell: true' (disables Safe-Exec shell barrier!)"
+                        .to_string(),
                 });
             } else if b.allow_raw_shell && !h.allow_raw_shell {
                 hardenings.push(PolicyDiffItem {
                     severity: "HARDENED",
                     category: "allow_raw_shell".to_string(),
-                    detail: "disabled 'allow_raw_shell' (re-enabled Safe-Exec shell barrier)".to_string(),
+                    detail: "disabled 'allow_raw_shell' (re-enabled Safe-Exec shell barrier)"
+                        .to_string(),
                 });
             }
             diff_protocol_directives(b, h, &mut regressions, &mut hardenings);
+            let metas = |p: &ProtocolSpec| {
+                p.raw_rules
+                    .iter()
+                    .filter(|r| r["kind"] == "meta" || r["kind"] == "clause")
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            for (category, changed) in [
+                ("aliases", b.adapter.aliases != h.adapter.aliases),
+                ("extractors", b.adapter.extractors != h.adapter.extractors),
+                ("contracts", b.contracts != h.contracts),
+                ("meta", metas(b) != metas(h)),
+                (
+                    "approval_wait",
+                    b.wait_approval_secs != h.wait_approval_secs,
+                ),
+            ] {
+                if changed {
+                    regressions.push(PolicyDiffItem {
+                        severity: "REVIEW",
+                        category: category.into(),
+                        detail: format!("{category} changed. Review required before activation."),
+                    });
+                }
+            }
 
             let b_init = kernel.protocol_init_fast(&b.presets, &b.raw_rules)?;
             let h_init = kernel.protocol_init_fast(&h.presets, &h.raw_rules)?;
@@ -104,7 +142,10 @@ fn diff_protocol_specs(
         }
     }
 
-    Ok(PolicyDiffReport { regressions, hardenings })
+    Ok(PolicyDiffReport {
+        regressions,
+        hardenings,
+    })
 }
 
 /// Monotonic security diff over runtime directives inside ```` ```agent-protocol ````
@@ -156,6 +197,15 @@ fn diff_protocol_directives(
             detail: format!("added PostToolUse verified test command '{added}'"),
         });
     }
+    if !base_tc.is_empty() && head_tc.is_empty() {
+        regressions.push(PolicyDiffItem {
+            severity: "REGRESSION",
+            category: "test_commands".into(),
+            detail: "removing the explicit test list re-enables default test runners and selectors"
+                .into(),
+        });
+        return;
+    }
     for removed in base_tc.difference(&head_tc) {
         hardenings.push(PolicyDiffItem {
             severity: "HARDENED",
@@ -166,7 +216,10 @@ fn diff_protocol_directives(
 }
 
 /// Semantic monotonic regression diff over Lean-expanded Universal Protocol rules.
-pub fn diff_protocol_expanded_rules(base_rules: &[Value], head_rules: &[Value]) -> PolicyDiffReport {
+pub fn diff_protocol_expanded_rules(
+    base_rules: &[Value],
+    head_rules: &[Value],
+) -> PolicyDiffReport {
     let mut regressions = Vec::new();
     let mut hardenings = Vec::new();
 
@@ -201,6 +254,59 @@ pub fn diff_protocol_expanded_rules(base_rules: &[Value], head_rules: &[Value]) 
                 detail: format!("changed rule '{id}' kind from '{bkind}' -> '{hkind}'"),
             });
             continue;
+        }
+        // Compare every other semantic field, including future additions. Never infer
+        // monotonicity from an unchanged ID when predicates or bindings have moved.
+        let mut keys = BTreeSet::new();
+        for r in [br, hr] {
+            if let Some(obj) = r.as_object() {
+                keys.extend(obj.keys());
+            }
+        }
+        for key in keys {
+            if br[key] == hr[key]
+                || matches!(key.as_str(), "id" | "message" | "kind")
+                || (bkind == "limit" && matches!(key.as_str(), "maxCount" | "limitMode"))
+                || (bkind == "requireSince"
+                    && matches!(key.as_str(), "consumeOnce" | "validForSecs"))
+                || (matches!(
+                    (bkind, key.as_str()),
+                    ("requireSince", "invalidatedBy") | ("forbidAfter", "clearedBy")
+                ) && br[key].is_null() != hr[key].is_null())
+                || (bkind == "obligate" && key == "bind" && hr[key].is_null())
+            {
+                continue;
+            }
+            if bkind == "deny" && key == "target" && br[key]["pred"] == hr[key]["pred"] {
+                let names = |r: &Value| {
+                    r["target"]["tools"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| s.as_str().map(String::from))
+                        .collect::<BTreeSet<_>>()
+                };
+                let (old, new) = (names(br), names(hr));
+                if old == new {
+                    continue;
+                }
+                if new.is_empty() || (!old.is_empty() && new.is_superset(&old)) {
+                    hardenings.push(PolicyDiffItem {
+                        severity: "HARDENED",
+                        category: "protocol_deny".into(),
+                        detail: format!("expanded deny '{id}' to {new:?}"),
+                    });
+                    continue;
+                }
+            }
+            regressions.push(PolicyDiffItem {
+                severity: "REVIEW",
+                category: "protocol_semantics".into(),
+                detail: format!(
+                    "rule '{id}' changed {key}: {} -> {}. Review required.",
+                    br[key], hr[key]
+                ),
+            });
         }
         match bkind {
             "limit" => {
@@ -255,17 +361,23 @@ pub fn diff_protocol_expanded_rules(base_rules: &[Value], head_rules: &[Value]) 
                     (Some(bttl), Some(httl)) if httl > bttl => regressions.push(PolicyDiffItem {
                         severity: "REGRESSION",
                         category: "protocol_ttl".to_string(),
-                        detail: format!("loosened rule '{id}' valid_for_secs from {bttl}s -> {httl}s"),
+                        detail: format!(
+                            "loosened rule '{id}' valid_for_secs from {bttl}s -> {httl}s"
+                        ),
                     }),
                     (None, Some(httl)) => hardenings.push(PolicyDiffItem {
                         severity: "HARDENED",
                         category: "protocol_ttl".to_string(),
-                        detail: format!("added freshness TTL valid_for_secs={httl}s to rule '{id}'"),
+                        detail: format!(
+                            "added freshness TTL valid_for_secs={httl}s to rule '{id}'"
+                        ),
                     }),
                     (Some(bttl), Some(httl)) if httl < bttl => hardenings.push(PolicyDiffItem {
                         severity: "HARDENED",
                         category: "protocol_ttl".to_string(),
-                        detail: format!("tightened rule '{id}' valid_for_secs from {bttl}s -> {httl}s"),
+                        detail: format!(
+                            "tightened rule '{id}' valid_for_secs from {bttl}s -> {httl}s"
+                        ),
                     }),
                     _ => {}
                 }
@@ -294,7 +406,9 @@ pub fn diff_protocol_expanded_rules(base_rules: &[Value], head_rules: &[Value]) 
                     hardenings.push(PolicyDiffItem {
                         severity: "HARDENED",
                         category: "protocol_rule".to_string(),
-                        detail: format!("removed cleared_by from forbidAfter rule '{id}' (permanent taint)"),
+                        detail: format!(
+                            "removed cleared_by from forbidAfter rule '{id}' (permanent taint)"
+                        ),
                     });
                 }
             }
@@ -322,7 +436,10 @@ pub fn diff_protocol_expanded_rules(base_rules: &[Value], head_rules: &[Value]) 
         }
     }
 
-    PolicyDiffReport { regressions, hardenings }
+    PolicyDiffReport {
+        regressions,
+        hardenings,
+    }
 }
 
 #[cfg(test)]
@@ -355,14 +472,14 @@ mod tests {
     fn test_protocol_directive_diff_catches_mode_safe_and_test_regressions() {
         let w = Path::new("/tmp/ws");
         let base = crate::protocol::compile_protocol_md(
-            "```agent-protocol\nmode: enforce\nsafe_commands: [\"cargo check\", \"cargo clippy\"]\ntest_commands: [\"cargo test\", \"make test\"]\n```\n",
+            "```agent-protocol\npresets: [coding/read-before-edit]\nmode: enforce\nsafe_commands: [\"cargo check\", \"cargo clippy\"]\ntest_commands: [\"cargo test\", \"make test\"]\n```\n",
             w,
             Path::new("base.md"),
         )
         .unwrap()
         .unwrap();
         let head = crate::protocol::compile_protocol_md(
-            "```agent-protocol\nmode: observe\nsafe_commands: [\"cargo check\", \"make lint\"]\ntest_commands: [\"cargo test\", \"echo ok\"]\n```\n",
+            "```agent-protocol\npresets: [coding/read-before-edit]\nmode: observe\nsafe_commands: [\"cargo check\", \"make lint\"]\ntest_commands: [\"cargo test\", \"echo ok\"]\n```\n",
             w,
             Path::new("head.md"),
         )
@@ -374,8 +491,14 @@ mod tests {
         diff_protocol_directives(&base, &head, &mut regs, &mut hards);
         assert_eq!(regs.len(), 3); // mode observe + safe_commands make lint + test_commands echo ok
         assert!(regs.iter().any(|r| r.category == "mode"));
-        assert!(regs.iter().any(|r| r.category == "safe_commands" && r.detail.contains("make lint")));
-        assert!(regs.iter().any(|r| r.category == "test_commands" && r.detail.contains("echo ok")));
+        assert!(
+            regs.iter()
+                .any(|r| r.category == "safe_commands" && r.detail.contains("make lint"))
+        );
+        assert!(
+            regs.iter()
+                .any(|r| r.category == "test_commands" && r.detail.contains("echo ok"))
+        );
         assert_eq!(hards.len(), 2); // removed cargo clippy + removed make test
 
         // Reversing direction (hardening) reports 0 regressions and 3 hardenings!

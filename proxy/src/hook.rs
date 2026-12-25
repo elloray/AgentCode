@@ -1,5 +1,5 @@
-use crate::daemon::{resolve_kernel_binary, DEFAULT_SESSION_ID};
-use serde_json::{json, Value};
+use crate::daemon::{DEFAULT_SESSION_ID, resolve_kernel_binary};
+use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -14,13 +14,18 @@ fn load_protocol_hook_context(
     workspace: &Path,
     agents_md: Option<&Path>,
     observe_override: bool,
+    task: Option<&str>,
 ) -> Result<ProtocolHookContext, String> {
     let spec = crate::protocol::load_spec(workspace, agents_md)?;
+    crate::protocol::mark_host_task(workspace, task, true)?;
     let safe_commands = spec
         .as_ref()
         .map(|s| s.effective_safe_commands())
         .unwrap_or_default();
     let is_observe = observe_override || spec.as_ref().map(|s| s.observe_mode).unwrap_or(false);
+    if is_observe {
+        crate::protocol::ensure_observable(workspace, task)?;
+    }
     Ok(ProtocolHookContext {
         spec,
         is_observe,
@@ -42,15 +47,24 @@ fn maybe_record_verified_test_pass(
     base_dir: &Path,
 ) -> Option<String> {
     let spec = ctx.spec.as_ref()?;
+    if ctx.is_observe {
+        return None;
+    }
+    if !spec.test_commands.is_empty()
+        && base_dir.canonicalize().ok()? != workspace.canonicalize().ok()?
+    {
+        return None;
+    }
     let matched = crate::protocol::match_verified_protocol_test_command(spec, cmd, base_dir)?;
-    let _ = crate::protocol::record_host_signal(
+    crate::protocol::record_host_signal(
         workspace,
         kernel_bin,
         agents_md,
         session_id,
         "test_pass",
-        json!({"command": matched}),
-    );
+        json!({"command": cmd, "source":"host-test-hook"}),
+    )
+    .ok()??;
     Some(matched)
 }
 
@@ -88,7 +102,7 @@ pub fn run_pre_tool_use_hook(
         );
     }
 
-    let payload: Value = match serde_json::from_str(raw_stdin.trim()) {
+    let payload: Value = match crate::strict_json::parse(raw_stdin.trim()) {
         Ok(v) => v,
         Err(e) => {
             return emit_deny(
@@ -118,16 +132,14 @@ pub fn run_pre_tool_use_hook(
         .unwrap_or_else(|| json!({}));
 
     // Auto-extract per-session identifier from Claude Code / Cursor hook JSON for strict isolation.
-    let session_id: Option<String> = explicit_session
-        .map(|s| s.to_string())
-        .or_else(|| {
-            payload
-                .get("session_id")
-                .or_else(|| payload.get("conversation_id"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+    let session_id: Option<String> = explicit_session.map(|s| s.to_string()).or_else(|| {
+        payload
+            .get("session_id")
+            .or_else(|| payload.get("conversation_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
 
     let hook_cwd: Option<PathBuf> = payload
         .get("cwd")
@@ -158,7 +170,12 @@ pub fn run_pre_tool_use_hook(
         }
     };
 
-    let pctx = match load_protocol_hook_context(&workspace, agents_md, observe_override) {
+    let pctx = match load_protocol_hook_context(
+        &workspace,
+        agents_md,
+        observe_override,
+        session_id.as_deref(),
+    ) {
         Ok(c) => c,
         Err(e) => {
             return emit_deny(
@@ -200,6 +217,17 @@ pub fn run_pre_tool_use_hook(
             ) {
                 Ok(pair) => pair,
                 Err(reason) if !is_observe => {
+                    if let Err(e) = crate::protocol::record_shell_rejection(
+                        &workspace,
+                        &kernel_bin,
+                        agents_md,
+                        session_id.as_deref(),
+                        cmd.as_bytes(),
+                        rejection_class(cmd, &reason),
+                        false,
+                    ) {
+                        eprintln!("Failed recording blocked command: {e}");
+                    }
                     return emit_deny(
                         "safeExecBlocked",
                         "fail_closed_shell_guard",
@@ -230,6 +258,7 @@ pub fn run_pre_tool_use_hook(
         &proto_tool,
         &proto_input,
         crate::protocol::CallContext {
+            channel: crate::protocol::Channel::Hook,
             tool_use_id,
             cwd: hook_cwd.as_deref(),
             agent_id: explicit_agent,
@@ -307,11 +336,32 @@ pub fn run_pre_tool_use_hook(
     }
 }
 
+/// A post-hook cannot undo a dispatched operation. Keep the reservation,
+/// tell the host what to reconcile and never mint evidence on this path.
+fn post_problem(host: &str, payload: &Value, reason: &str) -> i32 {
+    let tid = payload["tool_use_id"].as_str().unwrap_or("unidentified");
+    let message = format!(
+        "Unresolved tool receipt ({tid}): {reason}. Check agents-lean status --json and resubmit the actual result for the original request. Do not retry the side effect."
+    );
+    eprintln!("[agents.lean] {message}");
+    let out = match host {
+        "cursor" => {
+            json!({"additional_context":message,"agentMessage":message,"userMessage":message})
+        }
+        "gemini" => {
+            json!({"decision":"deny","reason":message,"hookSpecificOutput":{"hookEventName":"AfterTool","additionalContext":message}})
+        }
+        _ => json!({"decision":"block","reason":message}),
+    };
+    println!("{out}");
+    0
+}
+
 /// Runs as a Claude Code `PostToolUse` hook for verified test-pass auto-unlocking.
 ///
 /// Only when the host harness reports that a verified test command (`test_commands:` or a standard
 /// test runner allowlisted in `safe_commands:`, with zero piping/chaining) completed with exit 0,
-/// records trusted `HostEvent.recordTestPass` into that exact `session_id` via `FenceStore`.
+/// records trusted `HostEvent.recordTestPass` into that exact `session_id` through a matched test receipt.
 /// Never blocks tool flow; fails closed (does NOT record test pass) on any ambiguity or non-zero exit.
 pub fn run_post_tool_use_hook(
     explicit_workspace: Option<&Path>,
@@ -327,9 +377,12 @@ pub fn run_post_tool_use_hook(
         println!("{{}}");
         return 0;
     }
-    let Ok(payload) = serde_json::from_str::<Value>(raw_stdin.trim()) else {
-        println!("{{}}");
-        return 0;
+    let Ok(payload) = crate::strict_json::parse(raw_stdin.trim()) else {
+        return post_problem(
+            "claude",
+            &Value::Null,
+            "Invalid or ambiguous PostToolUse JSON",
+        );
     };
 
     let tool_name = payload
@@ -363,7 +416,11 @@ pub fn run_post_tool_use_hook(
                 .clone()
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
         };
-        if let Ok(kb) = resolve_kernel_binary(explicit_kernel, &ws) {
+        {
+            let kb = match resolve_kernel_binary(explicit_kernel, &ws) {
+                Ok(kb) => kb,
+                Err(err) => return post_problem("claude", &payload, &err),
+            };
             let input = payload
                 .get("tool_input")
                 .or_else(|| payload.get("input"))
@@ -374,7 +431,7 @@ pub fn run_post_tool_use_hook(
                 .get("tool_response")
                 .or_else(|| payload.get("tool_result"))
                 .or_else(|| payload.get("response"));
-            let pctx_opt = load_protocol_hook_context(&ws, agents_md, false).ok();
+            let pctx_opt = load_protocol_hook_context(&ws, agents_md, false, None).ok();
             let sc: Vec<String> = pctx_opt
                 .as_ref()
                 .map(|c| c.safe_commands.clone())
@@ -400,6 +457,7 @@ pub fn run_post_tool_use_hook(
                 &commit_input,
                 resp,
                 crate::protocol::CallContext {
+                    channel: crate::protocol::Channel::Hook,
                     tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
                     cwd: cwd.as_deref(),
                     agent_id: explicit_agent,
@@ -413,8 +471,10 @@ pub fn run_post_tool_use_hook(
                         context_notes.push(anchor);
                     }
                 }
-                Ok(None) => {}
-                Err(e) => eprintln!("[Agents.lean] protocol commit skipped: {e}"),
+                Ok(None) => {
+                    return post_problem("claude", &payload, "Missing post-call reservation");
+                }
+                Err(e) => return post_problem("claude", &payload, &e),
             }
         }
     }
@@ -435,7 +495,14 @@ pub fn run_post_tool_use_hook(
 
     if !matches!(
         tool_name,
-        "Bash" | "Shell" | "Terminal" | "bash" | "run_command" | "exec_command" | "shell" | "shell_command"
+        "Bash"
+            | "Shell"
+            | "Terminal"
+            | "bash"
+            | "run_command"
+            | "exec_command"
+            | "shell"
+            | "shell_command"
     ) {
         emit_post_context(&context_notes);
         return 0;
@@ -462,21 +529,19 @@ pub fn run_post_tool_use_hook(
         .get("tool_response")
         .or_else(|| payload.get("tool_result"))
         .or_else(|| payload.get("response"));
-    if !host_tool_response_succeeded(tool_response) {
+    if !verified_test_exit(tool_response) {
         emit_post_context(&context_notes);
         return 0;
     }
 
-    let session_id: Option<String> = explicit_session
-        .map(|s| s.to_string())
-        .or_else(|| {
-            payload
-                .get("session_id")
-                .or_else(|| payload.get("conversation_id"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+    let session_id: Option<String> = explicit_session.map(|s| s.to_string()).or_else(|| {
+        payload
+            .get("session_id")
+            .or_else(|| payload.get("conversation_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
 
     let hook_cwd: Option<PathBuf> = payload
         .get("cwd")
@@ -496,7 +561,7 @@ pub fn run_post_tool_use_hook(
         emit_post_context(&context_notes);
         return 0;
     };
-    let Ok(pctx) = load_protocol_hook_context(&workspace, agents_md, false) else {
+    let Ok(pctx) = load_protocol_hook_context(&workspace, agents_md, false, None) else {
         emit_post_context(&context_notes);
         return 0;
     };
@@ -522,79 +587,22 @@ pub fn run_post_tool_use_hook(
 
 /// Fail-closed check on Claude Code `PostToolUse` `tool_response` payload.
 /// Only returns `true` when the host payload unambiguously indicates exit 0 / no error.
-pub(crate) fn host_tool_response_succeeded(resp: Option<&Value>) -> bool {
-    let Some(val) = resp else {
+pub(crate) fn verified_test_exit(resp: Option<&Value>) -> bool {
+    let Some(value) = resp else {
         return false;
     };
-    if let Some(obj) = val.as_object() {
-        if obj.get("is_error").and_then(|v| v.as_bool()) == Some(true)
-            || obj.get("isError").and_then(|v| v.as_bool()) == Some(true)
-            || obj.get("interrupted").and_then(|v| v.as_bool()) == Some(true)
-            || obj.get("failed").and_then(|v| v.as_bool()) == Some(true)
-            || obj.get("success").and_then(|v| v.as_bool()) == Some(false)
-        {
-            return false;
-        }
-        if let Some(err_str) = obj.get("error").and_then(|v| v.as_str()) {
-            if !err_str.trim().is_empty() {
-                return false;
-            }
-        }
-        // Check any explicit numeric exit code field (top-level or Codex `metadata`).
-        for key in ["exit_code", "exitCode", "returnCode", "return_code", "status", "code"] {
-            if let Some(code) = obj.get(key).and_then(|v| v.as_i64()) {
-                return code == 0;
-            }
-        }
-        if let Some(meta) = obj.get("metadata").and_then(|m| m.as_object()) {
-            for key in ["exit_code", "exitCode", "returnCode", "return_code", "status", "code"] {
-                if let Some(code) = meta.get(key).and_then(|v| v.as_i64()) {
-                    return code == 0;
-                }
-            }
-        }
-        // Claude Code / Codex standard Bash PostToolUse object:
-        let has_known_bash_fields = obj.contains_key("stdout")
-            || obj.contains_key("stderr")
-            || obj.contains_key("interrupted");
-        if !has_known_bash_fields {
-            return false;
-        }
-        for key in ["stdout", "stderr"] {
-            if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
-                if crate::adapters::text_indicates_nonzero_exit(s) {
-                    return false;
-                }
-            }
-        }
-        return true;
+    if crate::adapters::response_failed(value)
+        || value
+            .get("executedTests")
+            .is_some_and(|n| n.as_u64().unwrap_or_default() == 0)
+    {
+        return false;
     }
-    // Codex CLI string `tool_response` (e.g. "Exit code: 0\nWall time: ...\nOutput:\n..."):
-    // strictly fail-closed — ONLY returns true when an explicit exit code 0 marker is present
-    // and no non-zero exit marker exists.
-    if let Some(s) = val.as_str() {
-        return text_has_explicit_zero_exit(s) && !crate::adapters::text_indicates_nonzero_exit(s);
-    }
-    false
-}
-
-fn text_has_explicit_zero_exit(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    for prefix in ["exit code:", "exit code ", "exit_code:", "exit_code="] {
-        let mut rest = lower.as_str();
-        while let Some(pos) = rest.find(prefix) {
-            let after = rest[pos + prefix.len()..].trim_start();
-            let digits: String = after
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '-')
-                .collect();
-            if digits == "0" {
-                return true;
-            }
-            rest = &rest[pos + prefix.len()..];
-        }
-    }
-    false
+    [value, &value["metadata"]].into_iter().any(|receipt| {
+        ["exit_code", "exitCode", "returnCode", "return_code"]
+            .iter()
+            .any(|k| receipt[*k].as_i64() == Some(0))
+    })
 }
 
 fn emit_deny(
@@ -616,11 +624,12 @@ fn emit_deny(
         })
         .unwrap_or_default();
 
-    let reason = format!(
-        "[BLOCKED by Agents.lean | theorem={theorem} | code={code}]\n\
-         Reason: {message}\n\
-         Repair Hint: {repair_hint}{approval_line}"
-    );
+    let mut reason =
+        format!("[BLOCKED by Agents.lean | theorem={theorem} | code={code}]\nReason: {message}");
+    if !crate::codex_exec::enabled() {
+        reason.push_str(&format!("\nRepair Hint: {repair_hint}"));
+    }
+    reason.push_str(&approval_line);
 
     let out = json!({
         "hookSpecificOutput": {
@@ -640,12 +649,16 @@ fn emit_deny(
 }
 
 /// Prints ready-to-paste Claude Code `.claude/settings.json` hook configuration and MCP wrapper.
-pub fn print_claude_setup(workspace: &Path, kernel_bin: &Path, portable: bool) -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("failed resolving current executable: {e}"))?;
-    let exe_str = exe.display().to_string();
-    let ws_str = workspace.display().to_string();
-    let kernel_str = kernel_bin.display().to_string();
+pub fn print_claude_setup(
+    workspace: &Path,
+    kernel_bin: &Path,
+    portable: bool,
+) -> Result<(), String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("failed resolving current executable: {e}"))?;
+    let exe_str = crate::cli_ux::shell_path(&exe);
+    let ws_str = crate::cli_ux::shell_path(workspace);
+    let kernel_str = crate::cli_ux::shell_path(kernel_bin);
 
     let (pre_cmd, post_cmd, stop_cmd, anchor_cmd) = if portable {
         (
@@ -720,7 +733,9 @@ pub fn print_claude_setup(workspace: &Path, kernel_bin: &Path, portable: bool) -
         }
     });
 
-    println!("=== 1. Claude Code SessionStart + PreCompact + PreToolUse + PostToolUse + Stop Hooks (.claude/settings.json) ===");
+    println!(
+        "=== 1. Claude Code SessionStart + PreCompact + PreToolUse + PostToolUse + Stop Hooks (.claude/settings.json) ==="
+    );
     println!(
         "{}\n",
         serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?
@@ -798,7 +813,7 @@ pub(crate) fn extract_cursor_hook_tool(payload: &Value) -> (String, Value) {
 
     // Cursor may pass `tool_input` as a JSON-encoded string; parse it cleanly.
     let tool_input = match raw_input {
-        Value::String(ref s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+        Value::String(ref s) => crate::strict_json::parse(s).unwrap_or(Value::Null),
         other => other,
     };
 
@@ -833,7 +848,7 @@ pub fn run_cursor_hook(
         );
     }
 
-    let payload: Value = match serde_json::from_str(raw_stdin.trim()) {
+    let payload: Value = match crate::strict_json::parse(raw_stdin.trim()) {
         Ok(v) => v,
         Err(e) => {
             return emit_cursor_deny(
@@ -849,17 +864,26 @@ pub fn run_cursor_hook(
     };
 
     let (tool_name, tool_input) = extract_cursor_hook_tool(&payload);
+    if !tool_input.is_object() {
+        return emit_cursor_deny(
+            "hookJsonError",
+            "fail_closed_runtime",
+            "Invalid or ambiguous Cursor arguments",
+            None,
+            None,
+            "Send one JSON object.",
+            exit_code_on_deny,
+        );
+    }
 
-    let session_id: Option<String> = explicit_session
-        .map(|s| s.to_string())
-        .or_else(|| {
-            payload
-                .get("conversation_id")
-                .or_else(|| payload.get("session_id"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+    let session_id: Option<String> = explicit_session.map(|s| s.to_string()).or_else(|| {
+        payload
+            .get("conversation_id")
+            .or_else(|| payload.get("session_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
 
     let hook_cwd: Option<PathBuf> = payload
         .get("cwd")
@@ -898,7 +922,12 @@ pub fn run_cursor_hook(
         }
     };
 
-    let pctx = match load_protocol_hook_context(&workspace, agents_md, observe_override) {
+    let pctx = match load_protocol_hook_context(
+        &workspace,
+        agents_md,
+        observe_override,
+        session_id.as_deref(),
+    ) {
         Ok(c) => c,
         Err(e) => {
             return emit_cursor_deny(
@@ -1025,7 +1054,10 @@ pub fn run_cursor_hook(
                 println!("{{}}");
             } else {
                 let msg = notes.join("\n");
-                println!("{}", json!({"additional_context": msg, "agentMessage": msg}));
+                println!(
+                    "{}",
+                    json!({"additional_context": msg, "agentMessage": msg})
+                );
             }
             return 0;
         }
@@ -1040,12 +1072,15 @@ pub fn run_cursor_hook(
                 .get("command")
                 .or_else(|| tool_input.get("cmd"))
                 .and_then(|v| v.as_str())
-                .and_then(|cmd| classify_shell_for_protocol(cmd, base_dir, &workspace, safe_commands, false).ok())
+                .and_then(|cmd| {
+                    classify_shell_for_protocol(cmd, base_dir, &workspace, safe_commands, false)
+                        .ok()
+                })
                 .unwrap_or_else(|| (tool_name.clone(), tool_input.clone()))
         } else {
             (tool_name.clone(), tool_input.clone())
         };
-        if let Ok(Some(outcome)) = crate::protocol::post_commit_ex(
+        match crate::protocol::post_commit_ex(
             &workspace,
             &kernel_bin,
             agents_md,
@@ -1054,6 +1089,7 @@ pub fn run_cursor_hook(
             &commit_input,
             resp.as_ref(),
             crate::protocol::CallContext {
+                channel: crate::protocol::Channel::Hook,
                 tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
                 cwd: hook_cwd.as_deref(),
                 agent_id: explicit_agent,
@@ -1062,12 +1098,20 @@ pub fn run_cursor_hook(
                 observe_mode: false,
             },
         ) {
-            if let Some(anchor) = outcome.context_anchor {
-                notes.push(anchor);
+            Ok(Some(outcome)) => {
+                if let Some(anchor) = outcome.context_anchor {
+                    notes.push(anchor);
+                }
             }
+            Ok(None) => return post_problem("cursor", &payload, "Missing post-call reservation"),
+            Err(e) => return post_problem("cursor", &payload, &e),
         }
-        if is_codex_shell_tool(&tool_name) && host_tool_response_succeeded(resp.as_ref()) {
-            if let Some(cmd) = tool_input.get("command").or_else(|| tool_input.get("cmd")).and_then(|v| v.as_str()) {
+        if is_codex_shell_tool(&tool_name) && verified_test_exit(resp.as_ref()) {
+            if let Some(cmd) = tool_input
+                .get("command")
+                .or_else(|| tool_input.get("cmd"))
+                .and_then(|v| v.as_str())
+            {
                 if let Some(matched) = maybe_record_verified_test_pass(
                     &pctx,
                     &workspace,
@@ -1089,16 +1133,40 @@ pub fn run_cursor_hook(
             println!("{{}}");
         } else {
             let msg = notes.join("\n");
-            println!("{}", json!({"additional_context": msg, "agentMessage": msg}));
+            println!(
+                "{}",
+                json!({"additional_context": msg, "agentMessage": msg})
+            );
         }
         return 0;
     }
 
     let (proto_tool, proto_input) = if pctx.spec.is_some() && is_codex_shell_tool(&tool_name) {
-        if let Some(cmd) = tool_input.get("command").or_else(|| tool_input.get("cmd")).and_then(|v| v.as_str()) {
-            match classify_shell_for_protocol(cmd, base_dir, &workspace, safe_commands, enforce_proto_shell) {
+        if let Some(cmd) = tool_input
+            .get("command")
+            .or_else(|| tool_input.get("cmd"))
+            .and_then(|v| v.as_str())
+        {
+            match classify_shell_for_protocol(
+                cmd,
+                base_dir,
+                &workspace,
+                safe_commands,
+                enforce_proto_shell,
+            ) {
                 Ok(pair) => pair,
                 Err(reason) if !is_observe => {
+                    if let Err(e) = crate::protocol::record_shell_rejection(
+                        &workspace,
+                        &kernel_bin,
+                        agents_md,
+                        session_id.as_deref(),
+                        cmd.as_bytes(),
+                        rejection_class(cmd, &reason),
+                        false,
+                    ) {
+                        eprintln!("Failed recording blocked command: {e}");
+                    }
                     return emit_cursor_deny(
                         "safeExecBlocked",
                         "fail_closed_shell_guard",
@@ -1125,6 +1193,7 @@ pub fn run_cursor_hook(
         &proto_tool,
         &proto_input,
         crate::protocol::CallContext {
+            channel: crate::protocol::Channel::Hook,
             tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
             cwd: hook_cwd.as_deref(),
             agent_id: explicit_agent,
@@ -1140,7 +1209,10 @@ pub fn run_cursor_hook(
                 return emit_cursor_deny(
                     "protocolRuleViolated",
                     "checkFast_eq_allowed",
-                    &format!("Protocol rule(s) [{}] not satisfied for '{tool_name}'.", ids.join(", ")),
+                    &format!(
+                        "Protocol rule(s) [{}] not satisfied for '{tool_name}'.",
+                        ids.join(", ")
+                    ),
                     None,
                     session_id.as_deref(),
                     &hints.join("\n"),
@@ -1232,7 +1304,7 @@ pub fn run_gemini_hook(
             exit_code_on_deny,
         );
     }
-    let payload: Value = match serde_json::from_str(raw_stdin.trim()) {
+    let payload: Value = match crate::strict_json::parse(raw_stdin.trim()) {
         Ok(v) => v,
         Err(e) => {
             return emit_gemini_deny(
@@ -1255,16 +1327,14 @@ pub fn run_gemini_hook(
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    let session_id: Option<String> = explicit_session
-        .map(|s| s.to_string())
-        .or_else(|| {
-            payload
-                .get("session_id")
-                .or_else(|| payload.get("conversation_id"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+    let session_id: Option<String> = explicit_session.map(|s| s.to_string()).or_else(|| {
+        payload
+            .get("session_id")
+            .or_else(|| payload.get("conversation_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
 
     let hook_cwd: Option<PathBuf> = payload
         .get("cwd")
@@ -1282,11 +1352,20 @@ pub fn run_gemini_hook(
 
     let kernel_bin = match resolve_kernel_binary(explicit_kernel, &workspace) {
         Ok(k) => k,
-        Err(e) => return emit_gemini_deny(&format!("[BLOCKED by agents.lean] {e}"), exit_code_on_deny),
+        Err(e) => {
+            return emit_gemini_deny(&format!("[BLOCKED by agents.lean] {e}"), exit_code_on_deny);
+        }
     };
-    let pctx = match load_protocol_hook_context(&workspace, agents_md, observe_override) {
+    let pctx = match load_protocol_hook_context(
+        &workspace,
+        agents_md,
+        observe_override,
+        session_id.as_deref(),
+    ) {
         Ok(c) => c,
-        Err(e) => return emit_gemini_deny(&format!("[BLOCKED by agents.lean] {e}"), exit_code_on_deny),
+        Err(e) => {
+            return emit_gemini_deny(&format!("[BLOCKED by agents.lean] {e}"), exit_code_on_deny);
+        }
     };
     let is_observe = pctx.is_observe;
     let safe_commands = &pctx.safe_commands;
@@ -1349,7 +1428,10 @@ pub fn run_gemini_hook(
                 return emit_gemini_deny(&reason, exit_code_on_deny);
             }
             Err(e) if !is_observe => {
-                return emit_gemini_deny(&format!("[BLOCKED by agents.lean Stop-Gate] {e}"), exit_code_on_deny);
+                return emit_gemini_deny(
+                    &format!("[BLOCKED by agents.lean Stop-Gate] {e}"),
+                    exit_code_on_deny,
+                );
             }
             _ => {
                 println!("{}", json!({"decision": "allow"}));
@@ -1369,12 +1451,15 @@ pub fn run_gemini_hook(
                 .or_else(|| tool_input.get("cmd"))
                 .or_else(|| tool_input.get("CommandLine"))
                 .and_then(|v| v.as_str())
-                .and_then(|cmd| classify_shell_for_protocol(cmd, base_dir, &workspace, safe_commands, false).ok())
+                .and_then(|cmd| {
+                    classify_shell_for_protocol(cmd, base_dir, &workspace, safe_commands, false)
+                        .ok()
+                })
                 .unwrap_or_else(|| (tool_name.to_string(), tool_input.clone()))
         } else {
             (tool_name.to_string(), tool_input.clone())
         };
-        if let Ok(Some(outcome)) = crate::protocol::post_commit_ex(
+        match crate::protocol::post_commit_ex(
             &workspace,
             &kernel_bin,
             agents_md,
@@ -1383,6 +1468,7 @@ pub fn run_gemini_hook(
             &commit_input,
             resp,
             crate::protocol::CallContext {
+                channel: crate::protocol::Channel::Hook,
                 tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
                 cwd: hook_cwd.as_deref(),
                 agent_id: explicit_agent,
@@ -1391,11 +1477,15 @@ pub fn run_gemini_hook(
                 observe_mode: false,
             },
         ) {
-            if let Some(anchor) = outcome.context_anchor {
-                notes.push(anchor);
+            Ok(Some(outcome)) => {
+                if let Some(anchor) = outcome.context_anchor {
+                    notes.push(anchor);
+                }
             }
+            Ok(None) => return post_problem("gemini", &payload, "Missing post-call reservation"),
+            Err(e) => return post_problem("gemini", &payload, &e),
         }
-        if is_codex_shell_tool(tool_name) && host_tool_response_succeeded(resp) {
+        if is_codex_shell_tool(tool_name) && verified_test_exit(resp) {
             if let Some(cmd) = tool_input
                 .get("command")
                 .or_else(|| tool_input.get("cmd"))
@@ -1442,10 +1532,30 @@ pub fn run_gemini_hook(
             .or_else(|| tool_input.get("CommandLine"))
             .and_then(|v| v.as_str())
         {
-            match classify_shell_for_protocol(cmd, base_dir, &workspace, safe_commands, enforce_proto_shell) {
+            match classify_shell_for_protocol(
+                cmd,
+                base_dir,
+                &workspace,
+                safe_commands,
+                enforce_proto_shell,
+            ) {
                 Ok(pair) => pair,
                 Err(reason) if !is_observe => {
-                    return emit_gemini_deny(&format!("[BLOCKED by agents.lean] {reason}"), exit_code_on_deny);
+                    if let Err(e) = crate::protocol::record_shell_rejection(
+                        &workspace,
+                        &kernel_bin,
+                        agents_md,
+                        session_id.as_deref(),
+                        cmd.as_bytes(),
+                        rejection_class(cmd, &reason),
+                        false,
+                    ) {
+                        eprintln!("Failed recording blocked command: {e}");
+                    }
+                    return emit_gemini_deny(
+                        &format!("[BLOCKED by agents.lean] {reason}"),
+                        exit_code_on_deny,
+                    );
                 }
                 Err(_) => ("Bash".to_string(), tool_input.clone()),
             }
@@ -1463,6 +1573,7 @@ pub fn run_gemini_hook(
         &proto_tool,
         &proto_input,
         crate::protocol::CallContext {
+            channel: crate::protocol::Channel::Hook,
             tool_use_id: payload.get("tool_use_id").and_then(|v| v.as_str()),
             cwd: hook_cwd.as_deref(),
             agent_id: explicit_agent,
@@ -1509,72 +1620,73 @@ fn emit_gemini_deny(reason: &str, exit_code_on_deny: bool) -> i32 {
     }
 }
 
-/// Parses OpenAI Codex CLI's native `apply_patch` payload into individual `(tool_name, file_path)`
-/// operations so every touched file in a multi-file patch is checked by BOTH the Lean 4 Universal
-/// Protocol Engine and the legacy `FenceStore` (fail-closed if empty or unparseable).
-pub(crate) fn parse_codex_apply_patch(tool_input: &Value) -> Result<Vec<(&'static str, String)>, String> {
-    let raw_patch = match tool_input {
-        Value::String(s) => s.as_str(),
-        Value::Object(obj) => obj
-            .get("patch")
-            .or_else(|| obj.get("input"))
-            .or_else(|| obj.get("raw_input"))
-            .or_else(|| obj.get("diff"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                "apply_patch missing string 'patch'/'input' field (fail-closed)".to_string()
-            })?,
-        _ => {
-            return Err("apply_patch tool_input must be a string or object (fail-closed)".to_string());
-        }
+/// Codex CLI may emit an exact quoted heredoc as a Bash event. Match only
+/// this literal form. Unquoted bodies permit shell expansion and must not run.
+fn literal_patch(cmd: &str) -> Option<&str> {
+    let (header, tail) = cmd.split_once('\n')?;
+    let tag = header.strip_prefix("apply_patch <<'")?.strip_suffix('\'')?;
+    if tag.is_empty() || !tag.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return None;
+    }
+    let (body, last) = tail.strip_suffix('\n').unwrap_or(tail).rsplit_once('\n')?;
+    if last != tag
+        || body.lines().any(|line| line == tag)
+        || !body.starts_with("*** Begin Patch\n")
+        || !body.ends_with("\n*** End Patch")
+    {
+        return None;
+    }
+    Some(body)
+}
+
+/// A successful read may be reported as raw stdout without an exit status.
+/// Compare with the real file. String-only receipts never grant a test pass.
+fn codex_receipt(tool: &str, input: &Value, base: &Path, raw: Option<&Value>) -> Option<Value> {
+    let text = raw?.as_str()?;
+    let path = base.join(input["file_path"].as_str()?);
+    let ok = match tool {
+        "Read" => std::fs::read_to_string(path).is_ok_and(|s| {
+            s == text || (!text.is_empty() && (s.starts_with(text) || s.ends_with(text)))
+        }),
+        _ => return None,
     };
+    ok.then(|| json!({"success":true,"verifiedBy":"host-filesystem"}))
+}
 
-    let mut ops: Vec<(&'static str, String)> = Vec::new();
-    let mut last_update_path: Option<String> = None;
+/// Parses OpenAI Codex CLI's native `apply_patch` payload into individual `(tool_name, file_path)`
+/// operations so the Lean kernel checks every touched file, including both ends of a move.
+pub(crate) fn parse_codex_apply_patch(
+    tool_input: &Value,
+) -> Result<Vec<(&'static str, String)>, String> {
+    crate::patch::operations(tool_input)
+}
 
-    for raw_line in raw_patch.lines() {
-        let line = raw_line.trim();
-        if let Some(p) = line.strip_prefix("*** Add File:") {
-            let path = p.trim().to_string();
-            if path.is_empty() {
-                return Err("apply_patch contains empty '*** Add File:' path (fail-closed)".into());
-            }
-            ops.push(("Write", path));
-            last_update_path = None;
-        } else if let Some(p) = line.strip_prefix("*** Update File:") {
-            let path = p.trim().to_string();
-            if path.is_empty() {
-                return Err("apply_patch contains empty '*** Update File:' path (fail-closed)".into());
-            }
-            ops.push(("Edit", path.clone()));
-            last_update_path = Some(path);
-        } else if let Some(p) = line.strip_prefix("*** Delete File:") {
-            let path = p.trim().to_string();
-            if path.is_empty() {
-                return Err("apply_patch contains empty '*** Delete File:' path (fail-closed)".into());
-            }
-            ops.push(("Delete", path));
-            last_update_path = None;
-        } else if let Some(p) = line.strip_prefix("*** Move to:") {
-            let dest = p.trim().to_string();
-            if dest.is_empty() {
-                return Err("apply_patch contains empty '*** Move to:' path (fail-closed)".into());
-            }
-            if let Some(src) = last_update_path.take() {
-                // Moving/renaming deletes the source and writes the destination: enforce BOTH!
-                ops.push(("Delete", src));
-            }
-            ops.push(("Write", dest));
-        }
+pub(crate) fn rejection_class(command: &str, reason: &str) -> &'static str {
+    if command.contains(['$', '`']) {
+        "expansion"
+    } else if command.contains([';', '|', '&', '<', '>']) {
+        "compound"
+    } else if reason.contains("scope") || command.contains("../") {
+        "scope"
+    } else if reason.contains("unrecognized") {
+        "unrecognized"
+    } else if reason.contains("syntax") {
+        "syntax"
+    } else {
+        "arguments"
     }
+}
 
-    if ops.is_empty() {
-        return Err(
-            "apply_patch contained no recognizable '*** Add/Update/Delete File:' directives (fail-closed)"
-                .to_string(),
-        );
+fn safe_reason(tool_name: &str) -> &'static str {
+    if tool_name.starts_with("bash:unsupported_cmd:") {
+        "unrecognized executable"
+    } else if tool_name.contains("outside") || tool_name.contains("escape") {
+        "path outside workspace scope"
+    } else if tool_name.contains("unparseable") || tool_name.contains("metachar") {
+        "unsupported shell syntax"
+    } else {
+        "unsupported arguments"
     }
-    Ok(ops)
 }
 
 /// Projects clean Codex shell commands (`cat src/a.rs`, `git push origin main`, `rm tmp.txt`, `curl ...`)
@@ -1609,7 +1721,9 @@ pub(crate) fn classify_shell_for_protocol(
         crate::safe_exec::canonicalize_shell_command_with_allowlist(cmd, base, safe_commands)
     };
     match action {
-        CanonicalAction::GitRead { .. } => return Ok(("Bash".to_string(), json!({"command": cmd}))),
+        CanonicalAction::GitRead { .. } => {
+            return Ok(("Bash".to_string(), json!({"command": cmd})));
+        }
         CanonicalAction::Unknown { ref tool_name } => {
             // Recognize clean standard test runners (no pipes/chaining/--no-run) in Pure Protocol Mode!
             let defaults: Vec<String> = crate::safe_exec::STANDARD_TEST_RUNNERS
@@ -1623,7 +1737,8 @@ pub(crate) fn classify_shell_for_protocol(
             }
             if enforce_safe_exec {
                 return Err(format!(
-                    "Pure Protocol Mode Safe-Exec blocked opaque/unsafe shell command ({tool_name}): '{cmd}'."
+                    "Safe-Exec blocked this command ({}).",
+                    safe_reason(tool_name)
                 ));
             }
             return Ok(("Bash".to_string(), json!({"command": cmd})));
@@ -1639,15 +1754,88 @@ pub(crate) fn project_codex_shell_for_protocol(
     workspace: &Path,
     safe_commands: &[String],
 ) -> Option<(&'static str, Value)> {
-    use crate::canonicalizer::CanonicalAction;
     let action = if safe_commands.is_empty() {
         crate::safe_exec::canonicalize_shell_command(cmd, base)
     } else {
         crate::safe_exec::canonicalize_shell_command_with_allowlist(cmd, base, safe_commands)
     };
+    let (tool, mut input) = project_action(action, workspace, base)?;
+    let bulk = tool == "Read" && crate::safe_exec::shell_bulk_read(cmd, base);
+    if bulk {
+        input["bulk_read"] = json!(true);
+    }
+    if bulk || (tool == "Read" && crate::safe_exec::shell_metadata_only(cmd, base)) {
+        input["metadata_only"] = json!(true);
+    }
+    Some((tool, input))
+}
+
+/// Display only. The audit event also carries the lossless JSON argument array.
+pub(crate) fn argv_label(argv: &[String]) -> String {
+    argv.iter()
+        .map(|s| {
+            if !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_alphanumeric() || "_+-./=:".contains(c))
+            {
+                s.clone()
+            } else {
+                format!("'{}'", s.replace('\'', "'\"'\"'"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn classify_argv_for_protocol(
+    argv: &[String],
+    workspace: &Path,
+    safe_commands: &[String],
+    enforce: bool,
+) -> Result<(String, Value), String> {
+    use crate::canonicalizer::CanonicalAction;
+    let action = crate::safe_exec::canonicalize_argv(argv, workspace, safe_commands);
+    let label = argv_label(argv);
+    if let CanonicalAction::Unknown { ref tool_name } = action {
+        let defaults: Vec<_> = crate::safe_exec::STANDARD_TEST_RUNNERS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        if enforce
+            && crate::safe_exec::match_verified_test_argv(argv, &defaults, safe_commands).is_none()
+        {
+            return Err(format!(
+                "Safe-Exec cannot classify native arguments ({})",
+                safe_reason(tool_name)
+            ));
+        }
+    }
+    let (name, mut input) = project_action(action, workspace, workspace)
+        .unwrap_or_else(|| ("Bash", json!({"command":label})));
+    let bulk = crate::safe_exec::bulk_read(argv, workspace);
+    if bulk {
+        input["bulk_read"] = json!(true);
+    }
+    if name == "Read" && (bulk || crate::safe_exec::metadata_only(argv)) {
+        input["metadata_only"] = json!(true);
+    }
+    input["argvJson"] = json!(json!(argv).to_string());
+    Ok((name.into(), input))
+}
+
+fn project_action(
+    action: crate::canonicalizer::CanonicalAction,
+    workspace: &Path,
+    base: &Path,
+) -> Option<(&'static str, Value)> {
+    use crate::canonicalizer::CanonicalAction;
     let ws_segs = crate::canonicalizer::canonicalize_path(workspace, workspace).ok()?;
     let rel_or_abs = |segs: &[String]| -> String {
-        if segs.len() >= ws_segs.len() && segs[..ws_segs.len()] == ws_segs[..] {
+        // The protocol resolves file_path relative to the invocation cwd.
+        // Keep subdirectory projections absolute until that single normalization.
+        // Otherwise proxy/Cargo.toml became proxy/proxy/Cargo.toml in real Codex.
+        if base == workspace && segs.len() >= ws_segs.len() && segs[..ws_segs.len()] == ws_segs[..]
+        {
             segs[ws_segs.len()..].join("/")
         } else {
             format!("/{}", segs.join("/"))
@@ -1662,9 +1850,15 @@ pub(crate) fn project_codex_shell_for_protocol(
                 Some(("Read", json!({"file_path": p})))
             }
         }
-        CanonicalAction::FsWrite { path } => Some(("Edit", json!({"file_path": rel_or_abs(&path)}))),
-        CanonicalAction::FsCreate { path } => Some(("Write", json!({"file_path": rel_or_abs(&path)}))),
-        CanonicalAction::FsDelete { path } => Some(("Delete", json!({"file_path": rel_or_abs(&path)}))),
+        CanonicalAction::FsWrite { path } => {
+            Some(("Edit", json!({"file_path": rel_or_abs(&path)})))
+        }
+        CanonicalAction::FsCreate { path } => {
+            Some(("Write", json!({"file_path": rel_or_abs(&path)})))
+        }
+        CanonicalAction::FsDelete { path } => {
+            Some(("Delete", json!({"file_path": rel_or_abs(&path)})))
+        }
         CanonicalAction::GitPush { branch, force, .. } => {
             Some(("git_push", json!({"branch": branch, "force": force})))
         }
@@ -1683,7 +1877,14 @@ pub(crate) fn project_codex_shell_for_protocol(
 fn is_codex_shell_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
-        "Bash" | "Shell" | "Terminal" | "bash" | "run_command" | "exec_command" | "shell" | "shell_command"
+        "Bash"
+            | "Shell"
+            | "Terminal"
+            | "bash"
+            | "run_command"
+            | "exec_command"
+            | "shell"
+            | "shell_command"
     )
 }
 
@@ -1698,7 +1899,7 @@ pub fn run_session_anchor_hook(
 ) -> i32 {
     let mut raw_stdin = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw_stdin);
-    let payload: Value = serde_json::from_str(raw_stdin.trim()).unwrap_or_else(|_| json!({}));
+    let payload: Value = crate::strict_json::parse(raw_stdin.trim()).unwrap_or_else(|_| json!({}));
 
     let event_name = payload
         .get("hook_event_name")
@@ -1711,17 +1912,15 @@ pub fn run_session_anchor_hook(
         .and_then(|v| v.as_str())
         .unwrap_or(event_name);
 
-    let session_id: Option<String> = explicit_session
-        .map(|s| s.to_string())
-        .or_else(|| {
-            payload
-                .get("session_id")
-                .or_else(|| payload.get("conversation_id"))
-                .or_else(|| payload.get("thread_id"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+    let session_id: Option<String> = explicit_session.map(|s| s.to_string()).or_else(|| {
+        payload
+            .get("session_id")
+            .or_else(|| payload.get("conversation_id"))
+            .or_else(|| payload.get("thread_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
 
     let hook_cwd: Option<PathBuf> = payload
         .get("cwd")
@@ -1787,19 +1986,26 @@ pub fn run_stop_hook(
 ) -> i32 {
     let mut raw_stdin = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw_stdin);
-    let payload: Value = serde_json::from_str(raw_stdin.trim()).unwrap_or_else(|_| json!({}));
+    let payload = match crate::strict_json::parse(raw_stdin.trim()) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            println!(
+                "{}",
+                json!({"decision":"block","reason":"Invalid or ambiguous Stop hook JSON"})
+            );
+            return if exit_code_on_deny { 2 } else { 0 };
+        }
+    };
 
-    let session_id: Option<String> = explicit_session
-        .map(|s| s.to_string())
-        .or_else(|| {
-            payload
-                .get("session_id")
-                .or_else(|| payload.get("conversation_id"))
-                .or_else(|| payload.get("thread_id"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+    let session_id: Option<String> = explicit_session.map(|s| s.to_string()).or_else(|| {
+        payload
+            .get("session_id")
+            .or_else(|| payload.get("conversation_id"))
+            .or_else(|| payload.get("thread_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
 
     let hook_cwd: Option<PathBuf> = payload
         .get("cwd")
@@ -1815,9 +2021,12 @@ pub fn run_stop_hook(
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
     };
 
-    let Ok(kernel_bin) = resolve_kernel_binary(explicit_kernel, &workspace) else {
-        println!("{{}}");
-        return 0;
+    let kernel_bin = match resolve_kernel_binary(explicit_kernel, &workspace) {
+        Ok(k) => k,
+        Err(e) => {
+            println!("{}", json!({"decision":"block","reason":e}));
+            return if exit_code_on_deny { 2 } else { 0 };
+        }
     };
     let is_observe = observe_override
         || crate::protocol::load_spec(&workspace, agents_md)
@@ -1826,6 +2035,12 @@ pub fn run_stop_hook(
             .map(|s| s.observe_mode)
             .unwrap_or(false);
 
+    if is_observe
+        && let Err(e) = crate::protocol::ensure_observable(&workspace, session_id.as_deref())
+    {
+        println!("{}", json!({"decision":"block", "reason":e}));
+        return if exit_code_on_deny { 2 } else { 0 };
+    }
     match crate::protocol::check_stop_gate(
         &workspace,
         &kernel_bin,
@@ -1913,7 +2128,7 @@ pub fn run_codex_hook(
         );
     }
 
-    let payload: Value = match serde_json::from_str(raw_stdin.trim()) {
+    let payload: Value = match crate::strict_json::parse(raw_stdin.trim()) {
         Ok(v) => v,
         Err(e) => {
             return emit_deny(
@@ -1949,24 +2164,65 @@ pub fn run_codex_hook(
         .unwrap_or_else(|| json!({}));
 
     let tool_input = match raw_input {
-        Value::String(ref s) => match serde_json::from_str::<Value>(s) {
+        Value::String(ref s) => match crate::strict_json::parse(s) {
             Ok(v) if v.is_object() => v,
             _ => Value::String(s.clone()),
         },
         other => other,
     };
 
-    let session_id: Option<String> = explicit_session
-        .map(|s| s.to_string())
-        .or_else(|| {
-            payload
-                .get("session_id")
-                .or_else(|| payload.get("conversation_id"))
-                .or_else(|| payload.get("thread_id"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+    let patch = if is_codex_shell_tool(tool_name) {
+        tool_input
+            .get("command")
+            .or_else(|| tool_input.get("cmd"))
+            .and_then(Value::as_str)
+            .and_then(literal_patch)
+            .map(|p| json!({"patch":p}))
+    } else {
+        None
+    };
+    let patch_envelope = patch.is_some();
+    let patch = patch.or_else(|| {
+        (tool_name == "apply_patch")
+            .then(|| {
+                tool_input
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(|p| json!({"patch":p}))
+            })
+            .flatten()
+    });
+    let (tool_name, tool_input) = match patch {
+        Some(p) => ("apply_patch", p),
+        None => (tool_name, tool_input),
+    };
+    let shell_cmd = is_codex_shell_tool(tool_name)
+        .then(|| {
+            tool_input
+                .get("command")
+                .or_else(|| tool_input.get("cmd"))
+                .or_else(|| tool_input.get("CommandLine"))
+                .and_then(Value::as_str)
+        })
+        .flatten();
+    let supervised = shell_cmd.is_some() && crate::codex_exec::enabled();
+    let bind_command = |input: &mut Value| {
+        if supervised {
+            input["codexCommandHash"] =
+                json!(crate::audit::sha256_hex(shell_cmd.unwrap().as_bytes()));
+        }
+    };
+    let patch_digest = crate::audit::sha256_hex(tool_input.to_string().as_bytes());
+
+    let session_id: Option<String> = explicit_session.map(|s| s.to_string()).or_else(|| {
+        payload
+            .get("session_id")
+            .or_else(|| payload.get("conversation_id"))
+            .or_else(|| payload.get("thread_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
 
     let hook_cwd: Option<PathBuf> = payload
         .get("cwd")
@@ -1993,7 +2249,23 @@ pub fn run_codex_hook(
         .or_else(|| payload.get("call_id"))
         .and_then(|v| v.as_str());
 
-    let pctx = match load_protocol_hook_context(&workspace, agents_md, observe_override) {
+    // Codex can emit Bash and native apply_patch PreToolUse events for
+    // one execution. The parent ID is scoped to the turn and exact patch.
+    let envelope_id = payload["turn_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|turn| format!("codex-envelope:{turn}:{patch_digest}"));
+    let tool_use_id = if patch_envelope {
+        envelope_id.as_deref().or(tool_use_id)
+    } else {
+        tool_use_id
+    };
+    let pctx = match load_protocol_hook_context(
+        &workspace,
+        agents_md,
+        observe_override,
+        session_id.as_deref(),
+    ) {
         Ok(c) => c,
         Err(e) => {
             return emit_deny(
@@ -2011,39 +2283,55 @@ pub fn run_codex_hook(
     let safe_commands = &pctx.safe_commands;
     let base_dir = hook_cwd.as_deref().unwrap_or(workspace.as_path());
 
-    // === SessionStart / PreCompact: Inject Lean 4 Ground-Truth Anti-Compaction Snapshot ===
+    let grouped = if supervised {
+        shell_cmd.and_then(|cmd| crate::read_group::project(cmd, base_dir, &workspace))
+    } else {
+        None
+    };
+
+    // Context is opt-in. Even in supervised mode it contains only the
+    // state, never extra operating instructions or a list of test commands.
     if matches!(event_name, "SessionStart" | "PreCompact") {
-        let source = payload
-            .get("source")
-            .and_then(|v| v.as_str())
-            .unwrap_or(event_name);
-        if let Ok(kb) = resolve_kernel_binary(explicit_kernel, &workspace) {
-            if let Ok(Some(snapshot)) = crate::protocol::build_session_anchor_snapshot(
+        let source = payload["source"].as_str().unwrap_or(event_name);
+        let snapshot = resolve_kernel_binary(explicit_kernel, &workspace).and_then(|kb| {
+            crate::protocol::build_session_anchor_snapshot(
                 &workspace,
                 &kb,
                 agents_md,
                 session_id.as_deref(),
                 source,
-            ) {
-                println!(
-                    "{}",
-                    json!({
-                        "hookSpecificOutput": {
-                            "hookEventName": event_name,
-                            "additionalContext": snapshot
-                        }
-                    })
-                );
-                return 0;
+            )
+        });
+        let result = match snapshot {
+            Ok(Some(text)) => {
+                json!({"hookSpecificOutput":{"hookEventName":event_name,"additionalContext":text}})
             }
+            Ok(None) => json!({}),
+            Err(err) => {
+                eprintln!("[agents.lean] Cannot initialize context: {err}");
+                return 2;
+            }
+        };
+        if let Err(e) =
+            crate::codex_exec::record_context(session_id.as_deref(), event_name, &result)
+        {
+            eprintln!("[agents.lean] Context observation failed: {e}");
+            return 2;
         }
-        println!("{{}}");
+        println!("{result}");
         return 0;
     }
 
     // === Stop: Lean 4 Obligation Stop-Gate (`$lifecycle:stop`) ===
     if event_name == "Stop" {
-        if let Ok(kb) = resolve_kernel_binary(explicit_kernel, &workspace) {
+        let kb = match resolve_kernel_binary(explicit_kernel, &workspace) {
+            Ok(kb) => kb,
+            Err(e) => {
+                println!("{}", json!({"decision":"block","reason":e}));
+                return if exit_code_on_deny { 2 } else { 0 };
+            }
+        };
+        {
             match crate::protocol::check_stop_gate(
                 &workspace,
                 &kb,
@@ -2053,19 +2341,26 @@ pub fn run_codex_hook(
             ) {
                 Ok(Some(dec)) if !dec.allow => {
                     let ids: Vec<&str> = dec.violations.iter().map(|(id, _)| id.as_str()).collect();
-                    let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
-                    let reason = format!(
-                        "[BLOCKED by agents.lean Stop-Gate | theorem=obligate_blocks_unfulfilled]\n\
-                         Unfulfilled obligation(s) [{}] prevent ending this Codex turn (log #{}).\n\
-                         Complete before stopping:\n{}",
+                    let mut reason = format!(
+                        "[BLOCKED by agents.lean Stop-Gate | theorem=obligate_blocks_unfulfilled]\nUnfulfilled obligation(s) [{}] prevent ending this Codex turn (log #{}).",
                         ids.join(", "),
-                        dec.seq,
-                        hints.join("\n")
+                        dec.seq
                     );
+                    if pctx.spec.as_ref().is_some_and(|s| s.context_anchor) {
+                        for (_, message) in &dec.violations {
+                            reason.push_str(&format!("\n{message}"));
+                        }
+                    }
                     if is_observe {
                         eprintln!("[agents.lean OBSERVE MODE - STOP GATE WOULD BLOCK] {reason}");
                         println!("{{}}");
                         return 0;
+                    }
+                    if crate::codex_exec::enabled()
+                        && let Err(e) =
+                            crate::codex_exec::record_denied_stop(session_id.as_deref(), &ids)
+                    {
+                        eprintln!("Cannot report failed Stop: {e}");
                     }
                     println!("{}", json!({"decision": "block", "reason": reason}));
                     if exit_code_on_deny {
@@ -2073,6 +2368,14 @@ pub fn run_codex_hook(
                         return 2;
                     }
                     return 0;
+                }
+                Ok(Some(dec)) if crate::codex_exec::enabled() => {
+                    if let Err(e) =
+                        crate::codex_exec::record_stop(session_id.as_deref(), &dec.chain_head)
+                    {
+                        println!("{}", json!({"decision":"block","reason":e}));
+                        return if exit_code_on_deny { 2 } else { 0 };
+                    }
                 }
                 Err(e) if !is_observe => {
                     let reason = format!("[BLOCKED by agents.lean Stop-Gate | fail-closed] {e}");
@@ -2093,20 +2396,57 @@ pub fn run_codex_hook(
     // === PostToolUse: Commit real execution outcome + emit context_anchor / test-pass unlock ===
     if event_name == "PostToolUse" {
         let mut context_notes: Vec<String> = Vec::new();
-        let resp = payload
+        let raw = payload
             .get("tool_response")
             .or_else(|| payload.get("tool_result"))
             .or_else(|| payload.get("response"));
+        let trusted = if supervised {
+            match crate::codex_exec::exchange("post", session_id.as_deref(), tool_use_id, shell_cmd)
+            {
+                Ok(Some(r)) => Some(r),
+                Ok(None) => return post_problem("codex", &payload, "Missing Codex event stream"),
+                Err(e) => return post_problem("codex", &payload, &e),
+            }
+        } else {
+            None
+        };
+        // CLI stdout can itself contain JSON, including fake success fields.
+        // Never reinterpret stdout as the host's structured exit envelope.
+        let resp = trusted
+            .as_ref()
+            .or_else(|| raw.filter(|r| !is_codex_shell_tool(tool_name) || !r.is_string()));
 
-        if let Ok(kb) = resolve_kernel_binary(explicit_kernel, &workspace) {
+        {
+            let kb = match resolve_kernel_binary(explicit_kernel, &workspace) {
+                Ok(kb) => kb,
+                Err(err) => return post_problem("codex", &payload, &err),
+            };
             let mut commit_ops: Vec<(String, Value, Option<String>)> = Vec::new();
             if tool_name == "apply_patch" {
-                if let Ok(ops) = parse_codex_apply_patch(&tool_input) {
+                {
+                    let ops = match parse_codex_apply_patch(&tool_input) {
+                        Ok(ops) => ops,
+                        Err(err) => return post_problem("codex", &payload, &err),
+                    };
                     for (idx, (op, path)) in ops.into_iter().enumerate() {
-                        let sub_id = tool_use_id.map(|id| format!("{id}#{idx}"));
-                        commit_ops.push((op.to_string(), json!({"file_path": path}), sub_id));
+                        let fallback = format!(
+                            "codex-patch-{}",
+                            crate::audit::sha256_hex(tool_input.to_string().as_bytes())
+                        );
+                        let sub_id = Some(format!("{}#{idx}", tool_use_id.unwrap_or(&fallback)));
+                        commit_ops.push((
+                            op.to_string(),
+                            json!({"file_path": path, "patchDigest": patch_digest}),
+                            sub_id,
+                        ));
                     }
                 }
+            } else if let Some(ref plan) = grouped {
+                commit_ops.push((
+                    "Read".to_owned(),
+                    plan.clone(),
+                    tool_use_id.map(str::to_owned),
+                ));
             } else if is_codex_shell_tool(tool_name) {
                 if let Some(cmd) = tool_input
                     .get("command")
@@ -2125,7 +2465,7 @@ pub fn run_codex_hook(
                     } else {
                         commit_ops.push((
                             "Bash".to_string(),
-                            tool_input.clone(),
+                            json!({"command":cmd}),
                             tool_use_id.map(|s| s.to_string()),
                         ));
                     }
@@ -2139,16 +2479,27 @@ pub fn run_codex_hook(
             }
 
             let mut latest_anchor: Option<String> = None;
-            for (op_tool, op_input, op_id) in commit_ops {
-                if let Ok(Some(outcome)) = crate::protocol::post_commit_ex(
+            for (op_tool, mut op_input, op_id) in commit_ops {
+                bind_command(&mut op_input);
+                let measured = if supervised {
+                    None
+                } else {
+                    codex_receipt(&op_tool, &op_input, base_dir, raw)
+                };
+                match crate::protocol::post_commit_ex(
                     &workspace,
                     &kb,
                     agents_md,
                     session_id.as_deref(),
                     &op_tool,
                     &op_input,
-                    resp,
+                    measured.as_ref().or(resp),
                     crate::protocol::CallContext {
+                        channel: if tool_name == "apply_patch" {
+                            crate::protocol::Channel::Patch
+                        } else {
+                            crate::protocol::Channel::Hook
+                        },
                         tool_use_id: op_id.as_deref(),
                         cwd: hook_cwd.as_deref(),
                         agent_id: explicit_agent,
@@ -2157,17 +2508,42 @@ pub fn run_codex_hook(
                         observe_mode: false,
                     },
                 ) {
-                    if let Some(anchor) = outcome.context_anchor {
-                        latest_anchor = Some(anchor);
+                    Ok(Some(outcome)) => {
+                        if let Some(anchor) = outcome.context_anchor {
+                            latest_anchor = Some(anchor);
+                        }
+                    }
+                    result => {
+                        let reason = result
+                            .err()
+                            .unwrap_or_else(|| "Missing post-call reservation".into());
+                        post_problem("codex", &payload, &reason);
+                        return if exit_code_on_deny { 2 } else { 0 };
                     }
                 }
+            }
+            if grouped.is_some()
+                && let Some(parent) = trusted.as_ref()
+                && let Err(e) = crate::read_group::confirm_ranges(
+                    &workspace,
+                    &kb,
+                    agents_md,
+                    session_id.as_deref(),
+                    explicit_agent,
+                    parent,
+                )
+            {
+                return post_problem("codex", &payload, &e);
             }
             if let Some(anchor) = latest_anchor {
                 context_notes.push(anchor);
             }
 
+            if supervised && resp.is_some_and(|v| v["exit_code"] == 0 && v["executedTests"] == 0) {
+                context_notes.push("[agents.lean] No executed tests confirmed. Run the complete approved suite with a visible summary.".into());
+            }
             // Verified test-command auto-unlock on shell exit 0 (pure protocol fast path!)
-            if is_codex_shell_tool(tool_name) && host_tool_response_succeeded(resp) {
+            if is_codex_shell_tool(tool_name) && verified_test_exit(resp) {
                 if let Some(cmd) = tool_input
                     .get("command")
                     .or_else(|| tool_input.get("cmd"))
@@ -2193,7 +2569,7 @@ pub fn run_codex_hook(
             }
         }
 
-        if context_notes.is_empty() {
+        if context_notes.is_empty() || !pctx.spec.as_ref().is_some_and(|s| s.context_anchor) {
             println!("{{}}");
         } else {
             let out = json!({
@@ -2223,17 +2599,66 @@ pub fn run_codex_hook(
         }
     };
 
+    if crate::codex_exec::enabled()
+        && (event_name != "PreToolUse" || (tool_name != "apply_patch" && shell_cmd.is_none()))
+    {
+        let _ = crate::protocol::record_rejection(
+            &workspace,
+            &kernel_bin,
+            agents_md,
+            session_id.as_deref(),
+            "codexScope",
+            tool_name,
+        );
+        return emit_deny(
+            "codexScope",
+            "fail_closed_runtime",
+            "This supervised run accepts only a local command or a native file patch.",
+            None,
+            session_id.as_deref(),
+            "Use a governed MCP session for other actions.",
+            exit_code_on_deny,
+        );
+    }
     // Expand `apply_patch` into per-file operations; project shell calls for Protocol Mode.
-    let fallback_patch_id = format!("codex-patch-{}", std::process::id());
-    let checks: Vec<(String, Value, String, Value, Option<String>)> = if tool_name == "apply_patch" {
+    let fallback_patch_id = format!(
+        "codex-patch-{}",
+        crate::audit::sha256_hex(tool_input.to_string().as_bytes())
+    );
+    let mut checks: Vec<(String, Value, String, Value, Option<String>)> = if tool_name
+        == "apply_patch"
+    {
         match parse_codex_apply_patch(&tool_input) {
             Ok(ops) => {
+                let plan = match crate::patch::plan(&tool_input, base_dir, &workspace) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        let _ = crate::protocol::record_rejection(
+                            &workspace,
+                            &kernel_bin,
+                            agents_md,
+                            session_id.as_deref(),
+                            "patchPlan",
+                            "apply_patch",
+                        );
+                        return emit_deny(
+                            "patchPlan",
+                            "fail_closed_runtime",
+                            &error,
+                            None,
+                            session_id.as_deref(),
+                            "Read the current file and supply exact patch context.",
+                            exit_code_on_deny,
+                        );
+                    }
+                };
                 let base_id = tool_use_id.unwrap_or(&fallback_patch_id);
                 ops.into_iter()
                     .enumerate()
                     .map(|(idx, (op, path))| {
                         let sub_id = Some(format!("{base_id}#{idx}"));
-                        let input = json!({"file_path": path});
+                        let input =
+                            json!({"file_path": path,"patchDigest":patch_digest,"patchPlan":plan});
                         (op.to_string(), input.clone(), op.to_string(), input, sub_id)
                     })
                     .collect()
@@ -2261,6 +2686,14 @@ pub fn run_codex_hook(
                 );
             }
         }
+    } else if let Some(plan) = grouped {
+        vec![(
+            "Read".into(),
+            plan,
+            tool_name.into(),
+            tool_input.clone(),
+            tool_use_id.map(str::to_owned),
+        )]
     } else if is_codex_shell_tool(tool_name) {
         let enforce_proto_shell = pctx
             .spec
@@ -2273,16 +2706,37 @@ pub fn run_codex_hook(
             .or_else(|| tool_input.get("CommandLine"))
             .and_then(|v| v.as_str())
         {
-            match classify_shell_for_protocol(cmd, base_dir, &workspace, safe_commands, enforce_proto_shell) {
+            match classify_shell_for_protocol(
+                cmd,
+                base_dir,
+                &workspace,
+                safe_commands,
+                enforce_proto_shell,
+            ) {
                 Ok(pair) => pair,
                 Err(reason) if !is_observe => {
+                    if let Err(e) = crate::protocol::record_shell_rejection(
+                        &workspace,
+                        &kernel_bin,
+                        agents_md,
+                        session_id.as_deref(),
+                        cmd.as_bytes(),
+                        rejection_class(cmd, &reason),
+                        false,
+                    ) {
+                        eprintln!("Failed recording blocked command: {e}");
+                    }
                     return emit_deny(
                         "safeExecBlocked",
                         "fail_closed_shell_guard",
                         &reason,
                         None,
                         session_id.as_deref(),
-                        "Use structured apply_patch/read commands, add prefix to 'safe_commands:' or 'test_commands:' in ```agent-protocol, or opt-in to 'allow_raw_shell: true'.",
+                        if cmd.contains("verify") && cmd.contains("--help") {
+                            "Static help is available as agents-lean verify --help. Shell expansion stays disabled."
+                        } else {
+                            "Use one command with exactly one path per read. For several files issue separate cat or sed -n calls sequentially. Use apply_patch for one file at a time."
+                        },
                         exit_code_on_deny,
                     );
                 }
@@ -2311,9 +2765,55 @@ pub fn run_codex_hook(
         )]
     };
 
+    if tool_name == "apply_patch" && checks.len() != 1 && crate::codex_exec::enabled() {
+        // A single dispatch ticket cannot represent unrelated file actions.
+        // Do not execute a batch and retroactively attest its components.
+        let _ = crate::protocol::record_rejection(
+            &workspace,
+            &kernel_bin,
+            agents_md,
+            session_id.as_deref(),
+            "patchScope",
+            "apply_patch",
+        );
+        return emit_deny(
+            "patchScope",
+            "fail_closed_runtime",
+            "Supervised patch dispatch requires one file operation per request.",
+            None,
+            session_id.as_deref(),
+            "Submit each file change separately.",
+            exit_code_on_deny,
+        );
+    }
+    if tool_name == "apply_patch" && !patch_envelope {
+        if let Some(parent) = envelope_id.as_deref() {
+            for i in 0..checks.len() {
+                if let Err(e) = crate::protocol::release_pending(
+                    &workspace,
+                    &kernel_bin,
+                    agents_md,
+                    session_id.as_deref(),
+                    &format!("{parent}#{i}"),
+                    explicit_agent,
+                ) {
+                    return emit_deny(
+                        "patchHandoff",
+                        "fail_closed_runtime",
+                        &e,
+                        None,
+                        session_id.as_deref(),
+                        "Reconcile the parent patch before retrying.",
+                        exit_code_on_deny,
+                    );
+                }
+            }
+        }
+    }
+
     // 1) Universal Protocol Engine check across every operation in this Codex tool call.
     // Track any reserved sub-operation IDs so if a later file in a multi-file `apply_patch`
-    // is denied (by Protocol or FenceStore), earlier reservations are released atomically!
+    // is denied, earlier reservations are released atomically!
     let mut proto_active = false;
     let mut reserved_ids: Vec<String> = Vec::new();
     let release_all_reserved = |ids: &[String]| {
@@ -2329,8 +2829,9 @@ pub fn run_codex_hook(
         }
     };
 
-    for (proto_tool, proto_input, _, _, sub_id) in &checks {
-        match crate::protocol::pre_check_ex(
+    for (proto_tool, proto_input, _, _, sub_id) in &mut checks {
+        bind_command(proto_input);
+        match crate::protocol::pre_check_codex(
             &workspace,
             &kernel_bin,
             agents_md,
@@ -2338,6 +2839,11 @@ pub fn run_codex_hook(
             proto_tool,
             proto_input,
             crate::protocol::CallContext {
+                channel: if tool_name == "apply_patch" {
+                    crate::protocol::Channel::Patch
+                } else {
+                    crate::protocol::Channel::Hook
+                },
                 tool_use_id: sub_id.as_deref(),
                 cwd: hook_cwd.as_deref(),
                 agent_id: explicit_agent,
@@ -2345,6 +2851,7 @@ pub fn run_codex_hook(
                 now_ts: None,
                 observe_mode: is_observe,
             },
+            patch_envelope,
         ) {
             Ok(Some(dec)) => {
                 proto_active = true;
@@ -2396,6 +2903,22 @@ pub fn run_codex_hook(
         }
     }
 
+    if supervised {
+        if let Err(e) =
+            crate::codex_exec::exchange("pre", session_id.as_deref(), tool_use_id, shell_cmd)
+        {
+            release_all_reserved(&reserved_ids);
+            return emit_deny(
+                "codexReceipt",
+                "fail_closed_runtime",
+                &e,
+                None,
+                session_id.as_deref(),
+                "Check the codex-exec event stream.",
+                exit_code_on_deny,
+            );
+        }
+    }
     let _ = (proto_active, &reserved_ids, explicit_audit, plugins);
     let out = json!({
         "hookSpecificOutput": {
@@ -2412,22 +2935,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_host_tool_response_succeeded_fail_closed() {
-        assert!(!host_tool_response_succeeded(None));
-        assert!(!host_tool_response_succeeded(Some(&json!("ok"))));
-        assert!(!host_tool_response_succeeded(Some(&json!({"exit_code": 1}))));
-        assert!(!host_tool_response_succeeded(Some(&json!({"exitCode": 2, "stdout": "ok"}))));
-        assert!(!host_tool_response_succeeded(Some(&json!({"stdout": "ok", "interrupted": true}))));
-        assert!(!host_tool_response_succeeded(Some(&json!({"stdout": "ok", "is_error": true}))));
-        assert!(!host_tool_response_succeeded(Some(&json!({"stderr": "Exit code 101"}))));
-        assert!(!host_tool_response_succeeded(Some(&json!({}))));
-
-        assert!(host_tool_response_succeeded(Some(&json!({"exit_code": 0, "stdout": "test result: ok"}))));
-        assert!(host_tool_response_succeeded(Some(&json!({"metadata": {"exit_code": 0}, "output": "ok"}))));
-        assert!(!host_tool_response_succeeded(Some(&json!({"metadata": {"exit_code": 1}, "output": "fail"}))));
-        assert!(host_tool_response_succeeded(Some(&json!("Exit code: 0\nWall time: 0.3s\nOutput:\nok"))));
-        assert!(!host_tool_response_succeeded(Some(&json!("Exit code: 1\nOutput:\nfailed"))));
-        assert!(host_tool_response_succeeded(Some(&json!({"stdout": "29 passed", "stderr": "", "interrupted": false}))));
+    fn test_numeric_host_exit_required_for_evidence() {
+        assert!(!verified_test_exit(None));
+        for v in [
+            json!("Exit code: 0"),
+            json!({"success":true}),
+            json!({"stdout":"all passed"}),
+            json!({"exit_code":1}),
+            json!({"exitCode":0,"is_error":true}),
+            json!({"exitCode":0,"success":false}),
+            json!({"exit_code":0,"interrupted":true}),
+        ] {
+            assert!(!verified_test_exit(Some(&v)));
+        }
+        assert!(verified_test_exit(Some(&json!({"exit_code":0}))));
+        assert!(verified_test_exit(Some(
+            &json!({"metadata":{"exitCode":0}})
+        )));
     }
 
     #[test]
@@ -2454,7 +2978,10 @@ mod tests {
             ]
         );
         // Plain string tool_input also supported
-        let ops_str = parse_codex_apply_patch(&json!("*** Begin Patch\n*** Update File: README.md\n*** End Patch")).unwrap();
+        let ops_str = parse_codex_apply_patch(&json!(
+            "*** Begin Patch\n*** Update File: README.md\n*** End Patch"
+        ))
+        .unwrap();
         assert_eq!(ops_str, vec![("Edit", "README.md".to_string())]);
         // Empty / invalid patch fails closed
         assert!(parse_codex_apply_patch(&json!({"patch": "not a patch"})).is_err());
@@ -2471,6 +2998,30 @@ mod tests {
         assert_eq!(t2, "git_push");
         assert_eq!(a2["branch"], "main");
         assert_eq!(a2["force"], false);
+    }
+
+    #[test]
+    fn subdirectory_file_actions_preserve_the_same_workspace_path() {
+        use crate::canonicalizer::{CanonicalAction::*, canonicalize_path};
+        let workspace = std::env::temp_dir().canonicalize().unwrap();
+        let base = workspace.join("proxy");
+        let path = canonicalize_path(Path::new("src/file.rs"), &base).unwrap();
+        for (action, expected) in [
+            (FsRead { path: path.clone() }, "Read"),
+            (FsWrite { path: path.clone() }, "Edit"),
+            (FsCreate { path: path.clone() }, "Write"),
+            (FsDelete { path }, "Delete"),
+        ] {
+            let (tool, input) = project_action(action, &workspace, &base).unwrap();
+            assert_eq!(tool, expected);
+            let projected = crate::adapters::normalize_path_value(
+                input["file_path"].as_str().unwrap(),
+                &base,
+                &workspace,
+            )
+            .unwrap();
+            assert_eq!(projected, "proxy/src/file.rs");
+        }
     }
 
     #[test]

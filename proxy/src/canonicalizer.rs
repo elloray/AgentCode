@@ -118,8 +118,12 @@ pub fn canonicalize_path(raw: &Path, workspace_root: &Path) -> Result<Vec<String
             .ok_or_else(|| "path has no existing ancestor".to_string())?;
     }
 
-    let mut final_resolved = std::fs::canonicalize(existing)
-        .map_err(|e| format!("failed to canonicalize ancestor '{}': {e}", existing.display()))?;
+    let mut final_resolved = std::fs::canonicalize(existing).map_err(|e| {
+        format!(
+            "failed to canonicalize ancestor '{}': {e}",
+            existing.display()
+        )
+    })?;
 
     for seg in trailing.into_iter().rev() {
         if seg == "." || seg == ".." || seg.is_empty() || seg.contains('\0') {

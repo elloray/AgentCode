@@ -15,13 +15,13 @@ use crate::http_mcp::{extract_sse_jsonrpc_message, parse_raw_http_response};
 use crate::kernel_client::KernelClient;
 use crate::protocol;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -99,14 +99,20 @@ pub fn parse_mcp_tools_array(tools_arr: &[Value], source: &str) -> Vec<Discovere
             .collect();
         let schema = t.get("inputSchema").or_else(|| t.get("parameters"));
         let mut arg_keys = Vec::new();
-        if let Some(props) = schema.and_then(|s| s.get("properties")).and_then(|p| p.as_object()) {
+        if let Some(props) = schema
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.as_object())
+        {
             for k in props.keys() {
                 arg_keys.push(k.clone());
             }
             arg_keys.sort();
         }
         let mut required_args = Vec::new();
-        if let Some(req) = schema.and_then(|s| s.get("required")).and_then(|r| r.as_array()) {
+        if let Some(req) = schema
+            .and_then(|s| s.get("required"))
+            .and_then(|r| r.as_array())
+        {
             for r in req.iter().filter_map(|v| v.as_str()) {
                 required_args.push(r.to_string());
             }
@@ -188,15 +194,29 @@ pub fn check_rules_against_catalog(
             continue;
         }
         let mut referenced: Vec<String> = Vec::new();
-        for key in ["target", "need", "trigger", "forbidden", "fulfill", "invalidatedBy"] {
-            if let Some(arr) = r.get(key).and_then(|p| p.get("tools")).and_then(|t| t.as_array()) {
+        for key in [
+            "target",
+            "need",
+            "trigger",
+            "forbidden",
+            "fulfill",
+            "invalidatedBy",
+        ] {
+            if let Some(arr) = r
+                .get(key)
+                .and_then(|p| p.get("tools"))
+                .and_then(|t| t.as_array())
+            {
                 for s in arr.iter().filter_map(|v| v.as_str()) {
                     referenced.push(s.to_string());
                 }
             }
         }
         for tool_pat in referenced {
-            if tool_pat.starts_with("$host:") || tool_pat.starts_with("$lifecycle:") || tool_pat == "*" {
+            if tool_pat.starts_with("$host:")
+                || tool_pat.starts_with("$lifecycle:")
+                || tool_pat == "*"
+            {
                 continue;
             }
             let matched = if tool_pat.contains('*') {
@@ -260,7 +280,7 @@ pub fn inspect_stdio_mcp_tools(
     if cmd.is_empty() {
         return Err("MCP command cannot be empty".to_string());
     }
-    let mut child = Command::new(&cmd[0])
+    let mut child = crate::daemon::tool_command(&cmd[0])
         .args(&cmd[1..])
         .current_dir(workspace)
         .stdin(Stdio::piped())
@@ -324,7 +344,10 @@ pub fn inspect_stdio_mcp_tools(
 
     let tools_res = match rx.recv_timeout(Duration::from_secs(8)) {
         Ok(r) => r,
-        Err(_) => Err(format!("timed out after 8s waiting for MCP tools/list from '{}'", cmd[0])),
+        Err(_) => Err(format!(
+            "timed out after 8s waiting for MCP tools/list from '{}'",
+            cmd[0]
+        )),
     };
     let _ = child.kill();
     let _ = child.wait();
@@ -346,11 +369,16 @@ pub fn inspect_http_mcp_tools(
     url: &str,
     headers: &[(String, String)],
 ) -> Result<Vec<DiscoveredTool>, String> {
-    let post_rpc = |payload: &Value, extra_session: Option<&str>| -> Result<(Option<String>, Value), String> {
+    let post_rpc = |payload: &Value,
+                    extra_session: Option<&str>|
+     -> Result<(Option<String>, Value), String> {
         let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
         let mut all_hdrs = headers.to_vec();
         all_hdrs.push(("Content-Type".into(), "application/json".into()));
-        all_hdrs.push(("Accept".into(), "application/json, text/event-stream".into()));
+        all_hdrs.push((
+            "Accept".into(),
+            "application/json, text/event-stream".into(),
+        ));
         if let Some(sid) = extra_session {
             all_hdrs.push(("Mcp-Session-Id".into(), sid.to_string()));
         }
@@ -376,29 +404,47 @@ pub fn inspect_http_mcp_tools(
                 req.push_str(&format!("{k}: {v}\r\n"));
             }
             req.push_str("\r\n");
-            stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+            stream
+                .write_all(req.as_bytes())
+                .map_err(|e| e.to_string())?;
             stream.write_all(&body).map_err(|e| e.to_string())?;
             let mut raw = Vec::new();
             stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
             parse_raw_http_response(&raw)?
         } else if url.starts_with("https://") {
-            let mut c = Command::new("curl");
-            c.args(["-sS", "-i", "--http1.1", "-X", "POST", "--data-binary", "@-"]);
+            let mut c = crate::daemon::tool_command("curl");
+            c.args([
+                "-sS",
+                "-i",
+                "--http1.1",
+                "-X",
+                "POST",
+                "--data-binary",
+                "@-",
+            ]);
             for (k, v) in &all_hdrs {
                 c.arg("-H").arg(format!("{k}: {v}"));
             }
-            c.arg(url).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            c.arg(url)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             let mut ch = c.spawn().map_err(|e| format!("curl spawn error: {e}"))?;
             if let Some(mut sin) = ch.stdin.take() {
                 let _ = sin.write_all(&body);
             }
             let out = ch.wait_with_output().map_err(|e| e.to_string())?;
             if !out.status.success() {
-                return Err(format!("HTTPS request failed: {}", String::from_utf8_lossy(&out.stderr)));
+                return Err(format!(
+                    "HTTPS request failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
             }
             parse_raw_http_response(&out.stdout)?
         } else {
-            return Err(format!("invalid URL '{url}' (expected http:// or https://)"));
+            return Err(format!(
+                "invalid URL '{url}' (expected http:// or https://)"
+            ));
         };
         let mcp_sid = resp
             .headers
@@ -408,7 +454,12 @@ pub fn inspect_http_mcp_tools(
         let val = serde_json::from_slice::<Value>(&resp.body)
             .ok()
             .or_else(|| extract_sse_jsonrpc_message(&resp.body, payload.get("id")))
-            .ok_or_else(|| format!("unparseable MCP response from '{url}' (HTTP {})", resp.status_code))?;
+            .ok_or_else(|| {
+                format!(
+                    "unparseable MCP response from '{url}' (HTTP {})",
+                    resp.status_code
+                )
+            })?;
         Ok((mcp_sid, val))
     };
 
@@ -856,7 +907,8 @@ pub fn discover_user_mcp_configs(workspace: &Path) -> Vec<ConfiguredMcpServer> {
         }
     }
     let codex_toml = home.join(".codex").join("config.toml");
-    if codex_toml.exists() && !same_path(&codex_toml, &workspace.join(".codex").join("config.toml")) {
+    if codex_toml.exists() && !same_path(&codex_toml, &workspace.join(".codex").join("config.toml"))
+    {
         out.extend(scan_codex_toml_mcp_servers(&codex_toml, true));
     }
     out
@@ -1267,7 +1319,16 @@ pub fn wrap_workspace_mcp_configs(
     for rel in [".mcp.json", ".cursor/mcp.json", ".gemini/settings.json"] {
         let path = workspace.join(rel);
         if path.exists() {
-            wrap_json_mcp_file(&path, rel, workspace, kernel_bin, portable, false, write, &mut report)?;
+            wrap_json_mcp_file(
+                &path,
+                rel,
+                workspace,
+                kernel_bin,
+                portable,
+                false,
+                write,
+                &mut report,
+            )?;
         }
     }
     let codex_path = workspace.join(".codex").join("config.toml");
@@ -1325,7 +1386,8 @@ pub fn wrap_workspace_mcp_configs(
                 }
             }
             let ucodex = home.join(".codex").join("config.toml");
-            if ucodex.exists() && !same_path(&ucodex, &workspace.join(".codex").join("config.toml")) {
+            if ucodex.exists() && !same_path(&ucodex, &workspace.join(".codex").join("config.toml"))
+            {
                 wrap_codex_toml_file(
                     &ucodex,
                     "~/.codex/config.toml",
@@ -1351,7 +1413,9 @@ fn rewrite_codex_toml_mcp_servers(
     let mut cur_server: Option<String> = None;
     let mut wrote_args_in_section = false;
 
-    let flush_missing_args = |cur: &Option<String>, wrote_args: &mut bool, out: &mut Vec<String>| {
+    let flush_missing_args = |cur: &Option<String>,
+                              wrote_args: &mut bool,
+                              out: &mut Vec<String>| {
         if let Some(sname) = cur {
             if !*wrote_args {
                 if let Some((_, new_args)) = replacements.get(sname) {
@@ -1390,19 +1454,23 @@ fn rewrite_codex_toml_mcp_servers(
                     let key = k.trim();
                     if let Some((new_cmd, new_args)) = replacements.get(sname) {
                         if key == "command" {
-                            let cmd_json = serde_json::to_string(new_cmd).unwrap_or_else(|_| "\"agents-lean\"".into());
+                            let cmd_json = serde_json::to_string(new_cmd)
+                                .unwrap_or_else(|_| "\"agents-lean\"".into());
                             out.push(format!("command = {cmd_json}"));
                             continue;
                         }
                         if key == "args" {
-                            let args_json = serde_json::to_string(new_args).unwrap_or_else(|_| "[]".into());
+                            let args_json =
+                                serde_json::to_string(new_args).unwrap_or_else(|_| "[]".into());
                             out.push(format!("args = {args_json}"));
                             wrote_args_in_section = true;
                             continue;
                         }
                         if key == "url" {
-                            let cmd_json = serde_json::to_string(new_cmd).unwrap_or_else(|_| "\"agents-lean\"".into());
-                            let args_json = serde_json::to_string(new_args).unwrap_or_else(|_| "[]".into());
+                            let cmd_json = serde_json::to_string(new_cmd)
+                                .unwrap_or_else(|_| "\"agents-lean\"".into());
+                            let args_json =
+                                serde_json::to_string(new_args).unwrap_or_else(|_| "[]".into());
                             out.push(format!("command = {cmd_json}"));
                             out.push(format!("args = {args_json}"));
                             wrote_args_in_section = true;
@@ -1492,8 +1560,16 @@ mod tests {
 
         let found = discover_workspace_mcp_configs(&dir);
         assert_eq!(found.len(), 6);
-        assert!(found.iter().any(|s| s.server_name == "chrome" && !s.already_wrapped));
-        assert!(found.iter().any(|s| s.server_name == "playwright" && !s.already_wrapped));
+        assert!(
+            found
+                .iter()
+                .any(|s| s.server_name == "chrome" && !s.already_wrapped)
+        );
+        assert!(
+            found
+                .iter()
+                .any(|s| s.server_name == "playwright" && !s.already_wrapped)
+        );
 
         // Wrap idempotently (portable mode)
         let rep1 = wrap_workspace_mcp_configs(&dir, Path::new("/k"), true, true, false).unwrap();
@@ -1509,10 +1585,12 @@ mod tests {
         assert!(rs.get("headers").is_none());
         let rs_args = serde_json::to_string(&rs["args"]).unwrap();
         assert!(!rs_args.contains("secret-123"));
-        assert!(rs["env"]["AGENT_GUARD_UPSTREAM_HEADERS_JSON"]
-            .as_str()
-            .unwrap()
-            .contains("secret-123"));
+        assert!(
+            rs["env"]["AGENT_GUARD_UPSTREAM_HEADERS_JSON"]
+                .as_str()
+                .unwrap()
+                .contains("secret-123")
+        );
 
         // Verify Codex TOML wrapped remote_open but left remote_auth untouched
         let codex_after = std::fs::read_to_string(dir.join(".codex/config.toml")).unwrap();
@@ -1525,9 +1603,16 @@ mod tests {
         assert!(chrome.already_wrapped);
         assert_eq!(
             chrome.transport,
-            McpTransport::Stdio(vec!["npx".into(), "-y".into(), "chrome-devtools-mcp@latest".into()])
+            McpTransport::Stdio(vec![
+                "npx".into(),
+                "-y".into(),
+                "chrome-devtools-mcp@latest".into()
+            ])
         );
-        let rs_found = found2.iter().find(|s| s.server_name == "remote_saas").unwrap();
+        let rs_found = found2
+            .iter()
+            .find(|s| s.server_name == "remote_saas")
+            .unwrap();
         assert!(rs_found.already_wrapped);
         assert_eq!(
             rs_found.transport,
@@ -1536,13 +1621,23 @@ mod tests {
                 headers: vec![("Authorization".into(), "Bearer secret-123".into())],
             }
         );
-        let pw = found2.iter().find(|s| s.server_name == "playwright").unwrap();
+        let pw = found2
+            .iter()
+            .find(|s| s.server_name == "playwright")
+            .unwrap();
         assert!(pw.already_wrapped);
         assert_eq!(
             pw.transport,
-            McpTransport::Stdio(vec!["npx".into(), "-y".into(), "@playwright/mcp@latest".into()])
+            McpTransport::Stdio(vec![
+                "npx".into(),
+                "-y".into(),
+                "@playwright/mcp@latest".into()
+            ])
         );
-        let ro = found2.iter().find(|s| s.server_name == "remote_open").unwrap();
+        let ro = found2
+            .iter()
+            .find(|s| s.server_name == "remote_open")
+            .unwrap();
         assert!(ro.already_wrapped);
         assert_eq!(
             ro.transport,
@@ -1605,7 +1700,9 @@ mod tests {
         let claude_after: Value =
             serde_json::from_str(&std::fs::read_to_string(fake_home.join(".claude.json")).unwrap())
                 .unwrap();
-        let c_args = claude_after["mcpServers"]["chrome"]["args"].as_array().unwrap();
+        let c_args = claude_after["mcpServers"]["chrome"]["args"]
+            .as_array()
+            .unwrap();
         let ws_pos = c_args.iter().position(|x| x == "--workspace").unwrap();
         assert_eq!(c_args[ws_pos + 1], ".");
 

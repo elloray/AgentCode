@@ -1,11 +1,12 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 /// Persistent client communicating with the compiled Lean 4 universal protocol kernel
 /// (`AgentGuard/ProtocolCodec.lean`) over NDJSON stdio.
 pub struct KernelClient {
+    pub engine: crate::engine::Engine,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -13,7 +14,8 @@ pub struct KernelClient {
 
 impl KernelClient {
     pub fn spawn_raw(kernel_bin: &Path) -> Result<Self, String> {
-        let mut child = Command::new(kernel_bin)
+        let image = crate::engine::Image::kernel(kernel_bin)?;
+        let mut child = crate::daemon::tool_command(image.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -25,6 +27,14 @@ impl KernelClient {
                 )
             })?;
 
+        let engine = match image.bind(child.id()) {
+            Ok(engine) => engine,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
         let stdin = child
             .stdin
             .take()
@@ -35,6 +45,7 @@ impl KernelClient {
             .ok_or_else(|| "kernel stdout unavailable".to_string())?;
 
         Ok(Self {
+            engine,
             child,
             stdin,
             stdout: BufReader::new(stdout),
@@ -63,11 +74,35 @@ impl KernelClient {
         Ok(resp)
     }
 
-    pub fn protocol_audit(
+    /// Re-evaluate the exact declaration on both dispatch and successful commit.
+    pub fn contract_valid(
         &mut self,
-        presets: &[String],
-        rules: &[Value],
-    ) -> Result<Value, String> {
+        declaration: &Value,
+        call: &Value,
+        event: Option<&Value>,
+    ) -> Result<bool, String> {
+        let mut req = json!({"cmd":"protocolContract","declaration":declaration,"call":call});
+        if let Some(event) = event {
+            req["event"] = event.clone();
+        }
+        let response = self.send_raw(&req)?;
+        if response["ok"] != true {
+            return Err(format!("Lean contract check failed: {response}"));
+        }
+        response["valid"]
+            .as_bool()
+            .ok_or_else(|| "Missing contract verdict".to_owned())
+    }
+
+    pub fn confirm_page_open(&mut self, evidence: &Value) -> Result<(), String> {
+        let response = self.send_raw(evidence)?;
+        if response["ok"] != true || response["valid"] != true {
+            return Err("Lean rejected the page ownership receipt".into());
+        }
+        Ok(())
+    }
+
+    pub fn protocol_audit(&mut self, presets: &[String], rules: &[Value]) -> Result<Value, String> {
         self.send_raw(&json!({
             "cmd": "protocolAudit",
             "presets": presets,
@@ -86,7 +121,9 @@ impl KernelClient {
             "rules": rules,
         }))?;
         if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            return Err(format!("Lean 4 protocolInitFast failed (fail-closed): {resp}"));
+            return Err(format!(
+                "Lean 4 protocolInitFast failed (fail-closed): {resp}"
+            ));
         }
         Ok(resp)
     }
@@ -106,7 +143,9 @@ impl KernelClient {
             "call": call,
         }))?;
         if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            return Err(format!("Lean 4 protocolEvalFast failed (fail-closed): {resp}"));
+            return Err(format!(
+                "Lean 4 protocolEvalFast failed (fail-closed): {resp}"
+            ));
         }
         Ok(resp)
     }
@@ -124,7 +163,29 @@ impl KernelClient {
             "event": event,
         }))?;
         if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            return Err(format!("Lean 4 protocolCommitFast failed (fail-closed): {resp}"));
+            return Err(format!(
+                "Lean 4 protocolCommitFast failed (fail-closed): {resp}"
+            ));
+        }
+        Ok(resp)
+    }
+
+    pub fn protocol_l1(&mut self, req: &Value) -> Result<Value, String> {
+        if !matches!(
+            req["cmd"].as_str(),
+            Some(
+                "protocolL1Live"
+                    | "protocolL1"
+                    | "protocolL1Session"
+                    | "protocolL1Audit"
+                    | "protocolL1Sealed"
+            )
+        ) {
+            return Err("Invalid L1 request".into());
+        }
+        let resp = self.send_raw(req)?;
+        if resp["ok"] != true || resp["schema"] != 1 {
+            return Err(format!("Lean L1 refused the transition: {}", resp["error"]));
         }
         Ok(resp)
     }
@@ -153,7 +214,7 @@ impl KernelClient {
             return Err("Lean 4 kernel closed stdout unexpectedly (fail-closed)".to_string());
         }
 
-        serde_json::from_str(&resp_line)
+        crate::strict_json::parse(&resp_line)
             .map_err(|e| format!("invalid JSON from Lean 4 kernel '{resp_line}': {e}"))
     }
 }

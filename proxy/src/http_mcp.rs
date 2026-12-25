@@ -1,16 +1,16 @@
 use crate::adapters::extract_mcp_jsonrpc_response;
 use crate::mcp::{
-    append_context_anchor_to_mcp_result, build_mcp_deny_response_pub,
-    virtual_guard_tool_defs_pub, ProtocolMcpContext, WarmProtocolKernel,
+    ProtocolMcpContext, WarmProtocolKernel, append_context_anchor_to_mcp_result,
+    build_mcp_deny_response_pub, virtual_guard_tool_defs_pub,
 };
 use crate::protocol;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -56,7 +56,11 @@ pub fn run_http_mcp_proxy(cfg: HttpMcpConfig) -> Result<(), String> {
     let listener = TcpListener::bind(&cfg.listen_addr)
         .map_err(|e| format!("failed binding proxy-http on '{}': {e}", cfg.listen_addr))?;
 
-    let mode = if cfg.proto_ctx.observe { "observe" } else { "enforce" };
+    let mode = if cfg.proto_ctx.observe {
+        "observe"
+    } else {
+        "enforce"
+    };
     eprintln!(
         "[agents.lean] Streamable HTTP/SSE MCP proxy listening on http://{} -> {} (mode={mode})",
         cfg.listen_addr, cfg.upstream_url
@@ -119,6 +123,18 @@ fn handle_connection(
         );
     }
 
+    if !(req.method.eq_ignore_ascii_case("POST")
+        || req.method.eq_ignore_ascii_case("GET") && req.body.is_empty())
+    {
+        return write_http_response(
+            &mut stream,
+            &json_error_response(
+                405,
+                "Method Not Allowed",
+                "Only MCP POST or SSE GET supported",
+            ),
+        );
+    }
     let resp = if req.method.eq_ignore_ascii_case("POST") {
         handle_mcp_post(&req, cfg, call_counter, warm_kernel)
     } else {
@@ -136,7 +152,7 @@ fn handle_mcp_post(
     call_counter: &AtomicU64,
     warm_kernel: &WarmProtocolKernel,
 ) -> HttpResponse {
-    let parsed: Value = match serde_json::from_slice(&req.body) {
+    let parsed: Value = match crate::strict_json::parse_bytes(&req.body) {
         Ok(v) => v,
         Err(e) => {
             let err_rpc = json!({
@@ -148,27 +164,20 @@ fn handle_mcp_post(
         }
     };
 
-    // Handle single JSON-RPC object (primary MCP Streamable HTTP path)
-    if parsed.is_object() {
-        return handle_single_jsonrpc(req, &parsed, cfg, call_counter, warm_kernel);
+    if let Some(err) = crate::mcp::rpc_problem(&parsed) {
+        return json_rpc_http_ok(&err);
     }
+    handle_single_jsonrpc(req, &parsed, cfg, call_counter, warm_kernel)
+}
 
-    // Handle JSON-RPC batch array by evaluating each item sequentially (fail-closed)
-    if let Some(arr) = parsed.as_array() {
-        let mut results = Vec::new();
-        for item in arr {
-            let r = handle_single_jsonrpc(req, item, cfg, call_counter, warm_kernel);
-            if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
-                results.push(v);
-            } else if let Some(v) = extract_sse_jsonrpc_message(&r.body, item.get("id")) {
-                results.push(v);
-            }
-        }
-        return json_rpc_http_ok(&Value::Array(results));
+fn response_message(response: &HttpResponse, id: &Value) -> Option<Value> {
+    if header_value(&response.headers, "content-type")
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+    {
+        extract_sse_jsonrpc_message(&response.body, Some(id))
+    } else {
+        crate::strict_json::parse_bytes(&response.body).ok()
     }
-
-    forward_to_upstream(req, &req.body, cfg)
-        .unwrap_or_else(|e| json_error_response(502, "Bad Gateway", &e))
 }
 
 fn handle_single_jsonrpc(
@@ -191,7 +200,7 @@ fn handle_single_jsonrpc(
                 let list_val = if is_sse {
                     extract_sse_jsonrpc_message(&up_resp.body, Some(&id))
                 } else {
-                    serde_json::from_slice::<Value>(&up_resp.body).ok()
+                    crate::strict_json::parse_bytes(&up_resp.body).ok()
                 };
                 if let Some(tools) = list_val
                     .as_ref()
@@ -277,7 +286,39 @@ fn handle_single_jsonrpc(
     }
 
     let seq_num = call_counter.fetch_add(1, Ordering::Relaxed) + 1;
-    let tool_use_id = format!("http-mcp-{seq_num}");
+    let tool_use_id = format!("http-mcp-{}-{seq_num}", std::process::id());
+    let session = match protocol::resolve_session(&pctx.workspace, pctx.session.as_deref()) {
+        Ok(s) => s.unwrap_or_else(|| "default".into()),
+        Err(e) => return json_error_response(409, "Ambiguous task", &e),
+    };
+
+    if let Err(why) = crate::mcp::guard_inventory(
+        pctx,
+        warm_kernel,
+        &session,
+        &tool_use_id,
+        tool_name,
+        &arguments,
+        |request| {
+            let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+            let upstream = forward_to_upstream(req, &body, cfg)?;
+            if !(200..300).contains(&upstream.status_code) {
+                return Err("HTTP inventory request failed".into());
+            }
+            response_message(&upstream, &request["id"])
+                .ok_or_else(|| "Missing browser inventory response".into())
+        },
+    ) {
+        return json_rpc_http_ok(&build_mcp_deny_response_pub(
+            &id,
+            tool_name,
+            "inventory",
+            "fail_closed_runtime",
+            &why,
+            None,
+            "Check the browser inventory and resolve any pending receipt.",
+        ));
+    }
 
     // 1. Lean 4 Universal Protocol Pre-Check using persistent warm kernel (honors native `mode: observe`)
     let mut protocol_active = false;
@@ -291,10 +332,11 @@ fn handle_single_jsonrpc(
                     k,
                     &pctx.workspace,
                     &spec,
-                    pctx.session.as_deref(),
+                    Some(&session),
                     tool_name,
                     &arguments,
                     protocol::CallContext {
+                        channel: crate::protocol::Channel::Mcp,
                         tool_use_id: Some(&tool_use_id),
                         cwd: None,
                         agent_id: pctx.agent_id.as_deref(),
@@ -307,8 +349,10 @@ fn handle_single_jsonrpc(
                 Ok(dec) => {
                     protocol_active = true;
                     if !dec.allow {
-                        let ids: Vec<&str> = dec.violations.iter().map(|(i, _)| i.as_str()).collect();
-                        let hints: Vec<&str> = dec.violations.iter().map(|(_, h)| h.as_str()).collect();
+                        let ids: Vec<&str> =
+                            dec.violations.iter().map(|(i, _)| i.as_str()).collect();
+                        let hints: Vec<&str> =
+                            dec.violations.iter().map(|(_, h)| h.as_str()).collect();
                         let reason = format!(
                             "Protocol rule(s) [{}] not satisfied for '{tool_name}' (log #{}).",
                             ids.join(", "),
@@ -333,7 +377,7 @@ fn handle_single_jsonrpc(
                     }
                     loaded_spec = Some(spec);
                 }
-                Err(e) if !eff_observe => {
+                Err(e) => {
                     let deny = build_mcp_deny_response_pub(
                         &id,
                         tool_name,
@@ -345,11 +389,10 @@ fn handle_single_jsonrpc(
                     );
                     return json_rpc_http_ok(&deny);
                 }
-                Err(e) => eprintln!("[agents.lean proxy-http OBSERVE] protocol error: {e}"),
             }
         }
         Ok(None) => {}
-        Err(e) if !pctx.observe => {
+        Err(e) => {
             let deny = build_mcp_deny_response_pub(
                 &id,
                 tool_name,
@@ -361,61 +404,28 @@ fn handle_single_jsonrpc(
             );
             return json_rpc_http_ok(&deny);
         }
-        Err(e) => eprintln!("[agents.lean proxy-http OBSERVE] protocol error: {e}"),
     }
 
-    let release_warm = |spec_opt: Option<&protocol::ProtocolSpec>| {
-        if let Some(spec) = spec_opt {
-            let _ = warm_kernel.with_kernel(|k| {
-                protocol::release_pending_with_kernel(
-                    k,
-                    &pctx.workspace,
-                    spec,
-                    pctx.session.as_deref(),
-                    &tool_use_id,
-                    pctx.agent_id.as_deref(),
-                )
-            });
-        }
-    };
-
+    if !protocol_active {
+        return json_error_response(403, "Forbidden", "Pre-check unavailable");
+    }
     // 2. Forward allowed call to upstream HTTP/HTTPS MCP server
     let forward_body = serde_json::to_vec(msg).unwrap_or_else(|_| req.body.clone());
     let mut up_resp = match forward_to_upstream(req, &forward_body, cfg) {
         Ok(r) => r,
         Err(e) => {
-            if protocol_active {
-                release_warm(loaded_spec.as_ref());
-            }
             return json_error_response(502, "Bad Gateway", &format!("upstream error: {e}"));
         }
     };
 
-    // 4. Race-free Warm Protocol Post-Commit + Context Anchor injection (JSON AND SSE!)
+    // Commit either JSON or SSE against the requested ID.
     if protocol_active {
-        let is_sse = header_value(&up_resp.headers, "content-type")
-            .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
-            .unwrap_or(false);
-        let rpc_msg = if is_sse {
-            extract_sse_jsonrpc_message(&up_resp.body, Some(&id))
-        } else {
-            serde_json::from_slice::<Value>(&up_resp.body).ok()
-        };
+        let rpc_msg = response_message(&up_resp, &id);
 
-        let commit_payload = if up_resp.status_code >= 200 && up_resp.status_code < 300 {
-            if let Some(m) = rpc_msg.as_ref() {
-                let (ok, resp_val) = extract_mcp_jsonrpc_response(m);
-                if ok {
-                    resp_val
-                } else {
-                    Some(json!({"isError": true, "raw": resp_val}))
-                }
-            } else {
-                Some(json!({"isError": true, "reason": "unparseable upstream MCP response"}))
-            }
-        } else {
-            Some(json!({"isError": true, "httpStatus": up_resp.status_code}))
-        };
+        let commit_payload = rpc_msg
+            .as_ref()
+            .filter(|m| m["id"] == id && (200..300).contains(&up_resp.status_code))
+            .and_then(|m| extract_mcp_jsonrpc_response(m).1);
 
         if let Some(spec) = loaded_spec.as_ref() {
             match warm_kernel.with_kernel(|k| {
@@ -423,11 +433,12 @@ fn handle_single_jsonrpc(
                     k,
                     &pctx.workspace,
                     spec,
-                    pctx.session.as_deref(),
+                    Some(&session),
                     tool_name,
                     &arguments,
                     commit_payload.as_ref(),
                     protocol::CallContext {
+                        channel: crate::protocol::Channel::Mcp,
                         tool_use_id: Some(&tool_use_id),
                         cwd: None,
                         agent_id: pctx.agent_id.as_deref(),
@@ -446,8 +457,12 @@ fn handle_single_jsonrpc(
                         );
                     }
                 }
-                Ok(None) => {}
-                Err(e) => eprintln!("[agents.lean proxy-http] post-commit warning: {e}"),
+                other => {
+                    let e = other
+                        .err()
+                        .unwrap_or_else(|| "Missing pre-check".to_string());
+                    return json_error_response(502, "Execution receipt unresolved", &e);
+                }
             }
         }
     }
@@ -465,10 +480,7 @@ pub fn resolve_upstream_target_url(upstream_base: &str, incoming_target: &str) -
         return upstream_base.to_string();
     }
     // Extract base path (after scheme://authority)
-    let after_scheme = base
-        .find("://")
-        .map(|i| &base[i + 3..])
-        .unwrap_or(base);
+    let after_scheme = base.find("://").map(|i| &base[i + 3..]).unwrap_or(base);
     let base_path = after_scheme
         .find('/')
         .map(|i| &after_scheme[i..])
@@ -513,7 +525,10 @@ fn collect_forward_headers(req: &HttpRequest, cfg: &HttpMcpConfig) -> Vec<(Strin
         out.push((k.clone(), v.clone()));
     }
     if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
-        out.push(("Accept".into(), "application/json, text/event-stream".into()));
+        out.push((
+            "Accept".into(),
+            "application/json, text/event-stream".into(),
+        ));
     }
     out
 }
@@ -556,9 +571,7 @@ fn forward_plain_http(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Result<HttpResponse, String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or("expected http:// URL")?;
+    let rest = url.strip_prefix("http://").ok_or("expected http:// URL")?;
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
@@ -574,9 +587,8 @@ fn forward_plain_http(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
 
-    let mut req_buf = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n"
-    );
+    let mut req_buf =
+        format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
     for (k, v) in headers {
         req_buf.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -608,7 +620,7 @@ fn forward_via_curl(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Result<HttpResponse, String> {
-    let mut cmd = Command::new("curl");
+    let mut cmd = crate::daemon::tool_command("curl");
     cmd.args(["-sS", "-i", "--http1.1", "--no-buffer", "-X", method]);
     for (k, v) in headers {
         cmd.arg("-H").arg(format!("{k}: {v}"));
@@ -654,7 +666,10 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<Option<HttpRequest>,
     if n == 0 {
         return Ok(None);
     }
-    let parts: Vec<&str> = req_line.trim_end_matches(['\r', '\n']).split_whitespace().collect();
+    let parts: Vec<&str> = req_line
+        .trim_end_matches(['\r', '\n'])
+        .split_whitespace()
+        .collect();
     if parts.len() < 2 {
         return Err(format!("malformed HTTP request line: {req_line:?}"));
     }
@@ -682,7 +697,10 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<Option<HttpRequest>,
         .unwrap_or(false);
     let body = if is_chunked {
         read_chunked_body(&mut reader)?
-    } else if let Some(cl) = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()) {
+    } else if let Some(cl) = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+    {
         if cl > 32 * 1024 * 1024 {
             return Err("HTTP body exceeds 32 MiB safety cap".to_string());
         }
@@ -714,12 +732,7 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
         if n == 0 {
             break;
         }
-        let hex_part = size_line
-            .trim()
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
         let sz = usize::from_str_radix(hex_part, 16)
             .map_err(|_| format!("invalid chunk size '{hex_part}'"))?;
         if sz == 0 {
@@ -816,7 +829,10 @@ fn write_http_response<W: Write>(stream: &mut W, resp: &HttpResponse) -> Result<
     let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status_code, resp.status_text);
     for (k, v) in &resp.headers {
         let kl = k.to_ascii_lowercase();
-        if matches!(kl.as_str(), "content-length" | "transfer-encoding" | "connection") {
+        if matches!(
+            kl.as_str(),
+            "content-length" | "transfer-encoding" | "connection"
+        ) {
             continue;
         }
         head.push_str(&format!("{k}: {v}\r\n"));
@@ -854,47 +870,28 @@ fn json_error_response(code: u16, status_text: &str, msg: &str) -> HttpResponse 
     }
 }
 
-/// Parses a `text/event-stream` SSE response body and extracts the JSON-RPC response message
-/// matching `want_id` (or the final JSON-RPC message containing `result`/`error`).
+/// Decode exactly one terminal JSON-RPC response for the outstanding id.
+/// Progress messages may precede it. Conflicting receipts are unresolved.
 pub fn extract_sse_jsonrpc_message(body: &[u8], want_id: Option<&Value>) -> Option<Value> {
-    let text = String::from_utf8_lossy(body);
-    let mut current_data: Vec<&str> = Vec::new();
-    let mut fallback: Option<Value> = None;
-
-    let mut flush_event = |data_lines: &mut Vec<&str>| -> Option<Value> {
-        if data_lines.is_empty() {
-            return None;
-        }
-        let joined = data_lines.join("\n");
-        data_lines.clear();
-        let v: Value = serde_json::from_str(joined.trim()).ok()?;
-        if v.get("result").is_some() || v.get("error").is_some() {
-            if let Some(wid) = want_id {
-                if v.get("id") == Some(wid) {
-                    return Some(v);
-                }
+    let text = std::str::from_utf8(body).ok()?;
+    let mut current_data = Vec::new();
+    let mut reply = None;
+    for line in text.lines().chain(std::iter::once("")) {
+        if let Some(data) = line.strip_prefix("data:") {
+            current_data.push(data.trim_start_matches(' '));
+        } else if line.is_empty() && !current_data.is_empty() {
+            let v = crate::strict_json::parse(&current_data.join("\n")).ok()?;
+            current_data.clear();
+            if v.get("result").is_none() && v.get("error").is_none() {
+                continue;
             }
-            fallback = Some(v);
-        }
-        None
-    };
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            if let Some(found) = flush_event(&mut current_data) {
-                return Some(found);
+            if want_id.is_some_and(|id| v.get("id") != Some(id)) || reply.is_some() {
+                return None;
             }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            current_data.push(rest.trim_start_matches(' '));
+            reply = Some(v);
         }
     }
-    if let Some(found) = flush_event(&mut current_data) {
-        return Some(found);
-    }
-    fallback
+    reply
 }
 
 /// Injects read-only `guard_status` & `guard_checklist` into an upstream `tools/list` response
@@ -905,7 +902,7 @@ pub fn inject_virtual_tools_into_response(headers: &[(String, String)], body: &[
         .unwrap_or(false);
 
     if !is_sse {
-        let Ok(mut msg) = serde_json::from_slice::<Value>(body) else {
+        let Ok(mut msg) = crate::strict_json::parse_bytes(body) else {
             return body.to_vec();
         };
         if inject_into_tools_list_val(&mut msg) {
@@ -920,7 +917,7 @@ pub fn inject_virtual_tools_into_response(headers: &[(String, String)], body: &[
     for raw_line in text.lines() {
         let line = raw_line.trim_end_matches('\r');
         if let Some(rest) = line.strip_prefix("data:") {
-            if let Ok(mut msg) = serde_json::from_str::<Value>(rest.trim()) {
+            if let Ok(mut msg) = crate::strict_json::parse(rest.trim()) {
                 if inject_into_tools_list_val(&mut msg) {
                     if let Ok(s) = serde_json::to_string(&msg) {
                         out.push_str("data: ");
@@ -949,7 +946,7 @@ pub fn inject_context_anchor_into_response(
         .unwrap_or(false);
 
     if !is_sse {
-        let Ok(mut msg) = serde_json::from_slice::<Value>(body) else {
+        let Ok(mut msg) = crate::strict_json::parse_bytes(body) else {
             return body.to_vec();
         };
         if append_context_anchor_to_mcp_result(&mut msg, anchor) {
@@ -963,7 +960,7 @@ pub fn inject_context_anchor_into_response(
     for raw_line in text.lines() {
         let line = raw_line.trim_end_matches('\r');
         if let Some(rest) = line.strip_prefix("data:") {
-            if let Ok(mut msg) = serde_json::from_str::<Value>(rest.trim()) {
+            if let Ok(mut msg) = crate::strict_json::parse(rest.trim()) {
                 if append_context_anchor_to_mcp_result(&mut msg, anchor) {
                     if let Ok(s) = serde_json::to_string(&msg) {
                         out.push_str("data: ");
@@ -1033,6 +1030,17 @@ mod tests {
     }
 
     #[test]
+    fn rejects_ambiguous_or_unrelated_sse_receipts() {
+        for text in [
+            "data: {\"id\":9,\"result\":{}}\n\n",
+            "data: {\"id\":7,\"result\":{\"ok\":false,\"ok\":true}}\n\n",
+            "data: {\"id\":7,\"result\":{}}\n\ndata: {\"id\":7,\"error\":{}}\n",
+            "data: {\"id\":7,\n\ndata: {\"id\":7,\"result\":{}}\n",
+        ] {
+            assert!(extract_sse_jsonrpc_message(text.as_bytes(), Some(&json!(7))).is_none());
+        }
+    }
+    #[test]
     fn injects_context_anchor_into_json_and_sse_and_skips_errors() {
         let anchor = "[agents.lean State Anchor] opened pageId=7";
         // JSON success preserves structuredContent and appends anchor text block
@@ -1047,9 +1055,10 @@ mod tests {
         }))
         .unwrap();
         let json_hdrs = vec![("Content-Type".into(), "application/json".into())];
-        let out_j: Value =
-            serde_json::from_slice(&inject_context_anchor_into_response(&json_hdrs, &ok_json, anchor))
-                .unwrap();
+        let out_j: Value = serde_json::from_slice(&inject_context_anchor_into_response(
+            &json_hdrs, &ok_json, anchor,
+        ))
+        .unwrap();
         assert_eq!(out_j["result"]["structuredContent"]["pageId"], 7);
         let content = out_j["result"]["content"].as_array().unwrap();
         assert_eq!(content.len(), 2);
@@ -1065,9 +1074,10 @@ mod tests {
             }
         }))
         .unwrap();
-        let out_e: Value =
-            serde_json::from_slice(&inject_context_anchor_into_response(&json_hdrs, &err_json, anchor))
-                .unwrap();
+        let out_e: Value = serde_json::from_slice(&inject_context_anchor_into_response(
+            &json_hdrs, &err_json, anchor,
+        ))
+        .unwrap();
         assert_eq!(out_e["result"]["content"].as_array().unwrap().len(), 1);
 
         // SSE response rewrites data line cleanly
