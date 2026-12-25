@@ -1,0 +1,15 @@
+;; Local test of the provider module on Homebrew Node, with stdin and stdout only.
+(version 1)
+(deny default)
+(allow process-exec (literal (param "NODE")))
+(allow sysctl-read)
+(allow file-read* file-map-executable
+  (literal "/") (subpath "/System/Library") (subpath "/System/Cryptexes")
+  (subpath "/System/Volumes/Preboot/Cryptexes") (subpath "/usr/lib") (subpath "/usr/share")
+  (subpath "/opt/homebrew/Cellar") (subpath "/opt/homebrew/opt") (literal (param "NODE")))
+(allow file-read-metadata (literal "/private") (literal "/private/tmp")
+  (literal "/dev") (literal "/usr") (literal "/opt") (literal "/opt/homebrew"))
+(allow file-read* (literal "/opt/homebrew/etc/openssl@3/openssl.cnf"))
+(allow file-read* (subpath (param "SCRATCH")) (literal "/dev/random")
+  (literal "/dev/urandom") (literal "/dev/zero"))
+(allow file-read* file-write* (literal "/dev/null"))

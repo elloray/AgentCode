@@ -1,0 +1,85 @@
+import AgentGuard.L1.Runtime.Client
+
+/-!
+Run-specific replay, with literal input data only. The operator recorded client
+strings and ledger frames. The check covers the four committed operations, not
+the absence of external effects. It compares all nine replay reply lines.
+-/
+namespace AgentGuard.L1.Runtime.ClientRun
+open Mediation.Gateway
+
+def epoch : String := include_str "data/epoch"
+def before : String := include_str "data/before"
+def after : String := include_str "data/after"
+def exported : String := include_str "data/exported"
+def opening : String := include_str "data/boot"
+def setup : Setup :=
+  ⟨epoch,[⟨"work.txt",0,before⟩],[⟨"work.txt","revision 1 你好 \"ok\"\n"⟩],"work.txt",[],[]⟩
+
+def jobs : List (String × String) := [
+  (include_str "data/p0",include_str "data/c0"),
+  (include_str "data/p1",include_str "data/c1"),
+  (include_str "data/p2",include_str "data/c2"),
+  (include_str "data/p3",include_str "data/c3")]
+def frames := [include_str "data/f0",include_str "data/f1",include_str "data/f2",include_str "data/f3"]
+def replies := [include_str "data/r0",include_str "data/r1",include_str "data/r2",
+  include_str "data/r3",include_str "data/r4",include_str "data/r5",include_str "data/r6",
+  include_str "data/r7",include_str "data/r8"]
+
+def exchange (s : Runner) : List (String × String) → Option (List String)
+  | [] => some []
+  | (p,c) :: xs => do
+    let (u,out) ← Client.transmit setup s p
+    let (v,ack) ← Wire.transmit setup u c
+    return (out ++ "\n") :: (ack ++ "\n") :: (← exchange v xs)
+
+def responses : Option (List String) := do
+  let hello ← Wire.emit setup (initial setup) .checked
+  return (hello ++ "\n") :: (← exchange (initial setup) jobs)
+
+def run (xs : List (String × String)) :=
+  let keys := xs.flatMap fun (p,c) =>
+    [Client.Input.request p,.persist,.apply,.receipt c,.record,.confirm,.finish]
+  Supervisor.execute setup (keys.map Client.signal)
+def result := run jobs
+def ready : Host.Stage → Bool | .ready => true | _ => false
+def frozen : Host.Stage → Bool | .frozen => true | _ => false
+
+set_option maxHeartbeats 64000000
+set_option maxRecDepth 32768
+
+theorem boots : Wire.boot opening = some (setup,initial setup) := by
+  have cfg : (Wire.boot opening).map Prod.fst = some setup := by decide +kernel
+  obtain ⟨⟨b,s⟩,ok,eq⟩ := Option.map_eq_some_iff.mp cfg
+  change b = setup at eq
+  subst b
+  obtain ⟨_,_,_,_,_,_,_,_,_,_,rfl⟩ := Wire.measured_boot ok
+  exact ok
+
+theorem replies_match : responses = some replies := by decide +kernel
+
+theorem ledger_matches :
+    frames.mapM (fun text => ((Text.parse text).bind Wire.frame).toOption) =
+      some result.trace ∧ result.trace.length = 4 ∧ ready result.stage = true ∧
+    result.current.gate.monitor.phase = .stopped 4 ∧ count result.device = 2 := by decide +kernel
+
+theorem export_matches :
+    result.volume = [⟨"work.txt",1,after⟩] ∧
+    result.device.disclosed = [⟨1,"work.txt",⟨0,before⟩⟩] ∧
+    result.device.pushes = [] ∧ result.device.packets = [] ∧ result.device.approvals = [] ∧
+    before = "draft\n" ∧ after = "revision 1 你好 \"ok\"\n" ∧ exported = after := by decide +kernel
+
+theorem altered_port :
+    (Client.unpack (include_str "data/wrongPort")).map Client.check = some false := by decide +kernel
+
+theorem altered_client :
+    (Client.unpack (include_str "data/wrongClient")).map Client.check = some false := by decide +kernel
+
+theorem substituted_admin :
+    (Client.unpack (include_str "data/wrongSource")).map Client.check = some false := by decide +kernel
+
+theorem invalid_test :
+    let bad := run (jobs.set 2 (include_str "data/p2",include_str "data/wrongTest"))
+    frozen bad.stage = true ∧ bad.trace.length = 3 := by decide +kernel
+
+end AgentGuard.L1.Runtime.ClientRun

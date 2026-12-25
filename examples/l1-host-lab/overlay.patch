@@ -1,0 +1,78 @@
+--- a/kernel/AgentGuard/L1/Runtime/Witness.lean
++++ b/kernel/AgentGuard/L1/Runtime/Witness.lean
+@@ -1,0 +2,2 @@
++import AgentGuard.L1.Runtime.Client
++import AgentGuard.L1.Runtime.Topology
+--- a/kernel/L1Main.lean
++++ b/kernel/L1Main.lean
+@@ -1,0 +2 @@
++import AgentGuard.L1.Runtime.Client
+@@ -22 +23,4 @@
+-    let some (next,out) := L1.Runtime.Wire.transmit b s line |
++    let answer := if line.startsWith "client " then
++      L1.Runtime.Client.transmit b s (line.drop 7).toString
++    else L1.Runtime.Wire.transmit b s line
++    let some (next,out) := answer |
+--- a/proxy/src/deployment/ledger.rs
++++ b/proxy/src/deployment/ledger.rs
+@@ -3,0 +4 @@
++mod client;
+@@ -309 +310 @@
+-                .prepare(b, &state, frame, &state.files)?
++                .prepare(b, &state, frame, &state.files, None)?
+--- a/proxy/src/deployment/ledger/transaction.rs
++++ b/proxy/src/deployment/ledger/transaction.rs
+@@ -46,0 +47,8 @@
++    dispatch_input(session, source, None)
++}
++
++pub(super) fn dispatch_input(
++    session: &mut Session<'_>,
++    source: Source,
++    client: Option<&str>,
++) -> Result<Option<Value>> {
+@@ -63 +71 @@
+-        .prepare(b, &session.state, &request, &actual)?
++        .prepare(b, &session.state, &request, &actual, client)?
+--- a/proxy/src/deployment/mod.rs
++++ b/proxy/src/deployment/mod.rs
+@@ -29,0 +30 @@
++  client    --expect-head SHA256  (experimental operator pipe)
+@@ -118 +119 @@
+-                "run" | "verify" | "approve" | "export" | "finalize"
++                "run" | "verify" | "approve" | "export" | "finalize" | "client"
+@@ -157,0 +159,3 @@
++        if op == "client" {
++            return session.client();
++        }
+--- a/proxy/src/deployment/process.rs
++++ b/proxy/src/deployment/process.rs
+@@ -193,0 +194 @@
++        client: Option<&str>,
+@@ -195,3 +196,8 @@
+-        let raw = self
+-            .0
+-            .ask(&json!({"cmd":"prepare","frame":f,"observed":actual}))?;
++        let wire = json!({"cmd":"prepare","frame":f,"observed":actual});
++        let raw = if let Some(packet) = client {
++            let triple = json!([f.port, packet, wire.to_string()]);
++            self.0
++                .exchange(format!("client {triple}").into_bytes(), true)?
++        } else {
++            self.0.ask(&wire)?
++        };
+--- a/scripts/l1_deploy.py
++++ b/scripts/l1_deploy.py
+@@ -232 +232 @@
+-            mode.add_argument("operation", choices=("init", "run", "verify", "export", "finalize", "approve"))
++            mode.add_argument("operation", choices=("init", "run", "verify", "export", "finalize", "approve", "client"))
+--- a/scripts/verify_l1.py
++++ b/scripts/verify_l1.py
+@@ -58 +58,3 @@
+-    "Runtime.Witness.boots", "Runtime.Witness.completes", "Runtime.Witness.issued_bytes",
++    "Runtime.Topology.deployment", "Runtime.Topology.arbitrary_clients",
++    "Runtime.Topology.snapshots_are_insufficient", "Runtime.Client.issued", "Runtime.Client.binding", "Runtime.Client.prefix_closed",
++    "Runtime.Client.all_clients", "Runtime.Witness.boots", "Runtime.Witness.completes", "Runtime.Witness.issued_bytes",
+@@ -108 +110 @@
+-            "L1.Runtime.Wire.emit b s .checked"]),
++            "L1.Runtime.Client.transmit b s", "L1.Runtime.Wire.emit b s .checked"]),

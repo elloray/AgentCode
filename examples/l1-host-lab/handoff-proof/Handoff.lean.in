@@ -1,0 +1,160 @@
+import AgentGuard.L1.Runtime.Client
+
+/-!
+Replay the entire nine-line Codex-to-Vim fixture, including denials.
+Only the request string can drive the decision. The file contents, recorded
+frames and reply bytes are compared afterwards. Port assignment and the fact
+of two successful checks on this exact snapshot are external inputs.
+-/
+namespace AgentGuard.L1.Runtime.Handoff
+open Mediation Mediation.Gateway
+
+def candidate (b : Setup) (port : Nat) (raw : String) : Option Frame := do
+  let (v,a) ← Client.parse raw
+  guard (Client.localAction a)
+  return ⟨b.epoch,v,port,.guest a⟩
+
+def issue (b : Setup) (s : Live) (port : Nat) (raw : String) : Option (Frame × Live) := do
+  let f ← candidate b port raw
+  return (f,← grant b s f)
+
+/-- For any recovered prefix, no edit packet can be the first accepted
+request on a freshly assigned channel. No assumption on the file or version. -/
+theorem first_edit_denied {b xs s raw rev key version text}
+    (seen : Host.replay b xs = some s)
+    (edit : Client.parse raw = some (rev,.edit key version text)) :
+    issue b s s.serial raw = none := by
+  let f : Frame := ⟨b.epoch,rev,s.serial,.guest (.edit key version text)⟩
+  have g : grant b s f = none :=
+    Host.reconnect_needs_read (f := f) (k := key) (v := version) (x := text) seen rfl rfl
+  have c : candidate b s.serial raw = some f := by
+    unfold candidate
+    rw [edit]
+    rfl
+  simp [issue,c,g]
+
+/-- Every checked candidate agrees with the frame used by the replay. -/
+theorem agrees {x} (ok : Client.check x = true) :
+    ∃ f seen, Wire.decode x.wire = .prepare f seen ∧
+      ∀ b : Setup, f.epoch = b.epoch → candidate b x.port x.raw = some f := by
+  obtain ⟨a,f,seen,decoded,wire,port,src,allowed⟩ := Client.binding ok
+  refine ⟨f,seen,wire,?_⟩
+  intro b epoch
+  simp [candidate,decoded,allowed,guard,← port,← epoch,← src]
+
+def rows : List String := [
+  include_str "hdata/0",include_str "hdata/1",include_str "hdata/2",
+  include_str "hdata/3",include_str "hdata/4",include_str "hdata/5",
+  include_str "hdata/6",include_str "hdata/7",include_str "hdata/8"]
+
+def input (line : String) : Option String := do
+  let j ← (Text.parse line).toOption
+  ((j.getObjVal? "packet").bind Json.getStr?).toOption
+
+def packet (i : Nat) : String := (rows[i]?.bind input).getD ""
+def config := ((Text.parse (include_str "hdata/setup")).bind Wire.setup).toOption
+def setup := config.getD ⟨"",[],[],"",[],[]⟩
+def frames : Option (List Frame) := do
+  let xs ← ((Text.parse (include_str "hdata/frames")).bind Json.getArr?).toOption
+  xs.toList.mapM fun j => (Wire.frame j).toOption
+def before := include_str "hdata/before"
+def after := include_str "hdata/after"
+def exported := include_str "hdata/exported"
+
+structure Cursor where
+  live : Live
+  history : List Frame
+  responses : List String
+  summary : List (Bool × Nat × Nat)
+
+def startRun : Cursor := ⟨origin setup,[],[],[]⟩
+
+def body (s : Live) : Option Frame → Json
+  | some ⟨_,_,_,.guest (.read k)⟩ =>
+    let cell := s.gate.items.files k
+    .obj [("key",.str k),("text",.str cell.data),("version",toJson cell.version)]
+  | some ⟨_,_,_,.guest .test⟩ => .obj [("executed",toJson (2 : Nat))]
+  | _ => .null
+
+def append (c : Cursor) (raw : String) (s : Live) (taken : Option Frame) : Cursor :=
+  let reply := Json.obj [("ok",.bool taken.isSome),("result",body s taken),
+    ("revision",toJson s.serial),("stopped",.bool (Wire.stopped ⟨s,.ready⟩))]
+  let row := Text.write (.obj [("packet",.str raw),("reply",reply)])
+  ⟨s, c.history ++ taken.toList, c.responses ++ [row.getD ""],
+    c.summary ++ [(taken.isSome,s.serial,count s.gate.items)]⟩
+
+def step (b : Setup) (port : Nat) (c : Cursor) (line : String) : Cursor :=
+  let raw := (input line).getD ""
+  match issue b c.live port raw with
+  | some (f,t) => append c raw t (some f)
+  | none => append c raw c.live none
+
+def Valid (b : Setup) (c : Cursor) := Host.replay b c.history = some c.live
+
+theorem preserved {b c} (ok : Valid b c) (port : Nat) (line : String) :
+    Valid b (step b port c line) := by
+  simp only [step]
+  split
+  · rename_i f t issued
+    unfold issue at issued
+    simp only [bind,Option.bind_eq_some_iff,pure,Option.some.injEq,Prod.mk.injEq] at issued
+    obtain ⟨_,_,_,g,rfl,rfl⟩ := issued
+    exact Host.appended ok g
+  · simpa [Valid,append] using ok
+
+def fold (b : Setup) (prior : List (Nat × String)) :=
+  prior.foldl (fun c e => step b e.1 c e.2) (⟨origin b,[],[],[]⟩ : Cursor)
+
+/-- Arbitrary callers, requests, channel numbers, accepted or rejected
+prefixes. Changing clients never grants an edit as the first operation. -/
+theorem arbitrary_prefix (b : Setup) (prior : List (Nat × String)) :
+    let c := fold b prior
+    Valid b c ∧ c.live.serial = c.history.length ∧ count c.live.gate.items ≤ 100 ∧
+    ∀ raw rev key version text, Client.parse raw = some (rev,.edit key version text) →
+      issue b c.live c.live.serial raw = none := by
+  have ok : Valid b (fold b prior) := by
+    induction prior using Host.reverseInduction with
+    | nil => rfl
+    | append_singleton xs e ih =>
+      simpa [fold] using preserved ih e.1 e.2
+  obtain ⟨possible,size,_⟩ := Host.replay_exact ok
+  exact ⟨ok,size,budget possible,fun _ _ _ _ _ edit => first_edit_denied ok edit⟩
+
+def applyOne := step setup
+def codex := (rows.take 3).foldl (applyOne 0) startRun
+def vim := (rows.drop 3).foldl (applyOne codex.live.serial) codex
+
+set_option maxHeartbeats 64000000
+set_option maxRecDepth 32768
+
+theorem fixture :
+    config = some setup ∧ setup.valid = true ∧ setup.files = [⟨"work.txt",0,before⟩] ∧
+    setup.checks = [⟨"work.txt","revision 1 你好 \"ok\"\n"⟩] ∧
+    setup.branches = [] ∧ setup.hosts = [] ∧
+    before = "draft\n" ∧ after = "revision 1 你好 \"ok\"\n" ∧ exported = after ∧
+    String.intercalate "\n" rows ++ "\n" = (include_str "hdata/journal") ∧
+    (rows.mapM input).isSome = true := by decide +kernel
+
+/-- The same edit is legal under the former principal and denied under
+the new one. The kernel cannot identify principals from packet content. -/
+theorem channel_matters :
+    codex.live.port = 0 ∧ codex.live.serial = 1 ∧
+    Client.parse (packet 3) = some (1,.edit "work.txt" 0 "blocked") ∧
+    (issue setup codex.live codex.live.port (packet 3)).isSome = true ∧
+    (issue setup codex.live codex.live.serial (packet 3)).isSome = false ∧
+    (issue setup (applyOne 1 codex (rows[4]!)).live 1 (packet 5)).isSome = true := by
+  decide +kernel
+
+theorem journal_matches : vim.responses = rows ∧ vim.summary =
+    [(false,0,0),(false,0,0),(true,1,1),(false,1,1),(true,2,2),(true,3,3),
+     (false,3,3),(true,4,3),(true,5,3)] := by decide +kernel
+
+theorem effects_match :
+    frames = some vim.history ∧ vim.history.map Frame.port = [0,1,1,1,1] ∧
+    snapshot setup vim.live = [⟨"work.txt",1,after⟩] ∧
+    vim.live.gate.items.disclosed = [⟨2,"work.txt",⟨0,before⟩⟩,⟨1,"work.txt",⟨0,before⟩⟩] ∧
+    vim.live.gate.items.edits = 1 ∧ vim.live.gate.monitor.phase = .stopped 5 ∧
+    vim.live.gate.items.packets = [] ∧ vim.live.gate.items.approvals = [] ∧
+    vim.live.gate.items.pushes = [] := by decide +kernel
+
+end AgentGuard.L1.Runtime.Handoff
