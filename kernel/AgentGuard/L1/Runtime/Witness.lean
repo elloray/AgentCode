@@ -3,6 +3,7 @@ import AgentGuard.L1.Runtime.Client
 import AgentGuard.L1.Runtime.Topology
 import AgentGuard.L1.Runtime.Managed
 import AgentGuard.L1.Runtime.OwnerWitness
+import AgentGuard.L1.External.Bundle
 
 /-!
 A concrete, successful execution. All data here are synthetic, including

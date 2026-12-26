@@ -10,6 +10,8 @@
 
 进一步限制写入权限时，使用 [L1.17 至 L1.22 执行计划](docs/l1-owner-plan.zh-CN.md)和[资源所有者手册](docs/l1-owner.zh-CN.md)中的 `owner-*` 入口。独立原生进程认证客户端，Lean 核对整页和回执，只有见证选中的页面才可见。[交接示例](examples/l1-owner/demo.sh)使用合成工程。两个部署等级都信任 macOS 和操作者账号。
 
+[L1.23 至 L1.28 执行计划](docs/l1-external-plan.zh-CN.md)和[本机操作手册](docs/l1-external.zh-CN.md)介绍独立的 `authority-local` 入口。Codex、Vim 和 Sublime Text 只提交操作请求，Lean 与 Rust 分别核验原文，三份记录一致后才选中结果。审批与 Git 条件更新走独立入口。[合成示例](examples/l1-external/demo.sh)只使用新建的本地裸库。当前版本拒绝启用抗桌面失守等级。
+
 ## 从本仓库试用
 
 ```sh

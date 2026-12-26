@@ -2,6 +2,7 @@
 name = "agent-guard-proxy"
 version = "0.1.0"
 edition = "2024"
+default-run = "agent-guard-proxy"
 description = "Thin Rust MCP Runtime Firewall Proxy with fail-closed canonicalization backed by a formally verified Lean 4 policy kernel"
 
 [dependencies]

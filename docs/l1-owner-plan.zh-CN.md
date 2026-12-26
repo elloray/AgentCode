@@ -2,6 +2,8 @@
 
 [上一阶段](l1-managed-plan.zh-CN.md) · [操作与恢复](l1-owner.zh-CN.md) · [形式化入口](../kernel/AgentGuard/L1/Runtime/OwnerTrace.lean) · [实际提交路径](../proxy/src/deployment/owner/channel.rs)
 
+下一阶段见 [L1.23 至 L1.28 执行计划](l1-external-plan.zh-CN.md)和[本机运行手册](l1-external.zh-CN.md)。新入口采用独立登记、数据进程降权和两路检查，与本阶段的卷和批准格式隔离。
+
 本轮只推进 L1。验收对象是以 `owner-*` 启动的会话、显式导入的对象、外部见证和指定本地接收库。基线为 `71f6e3d`。旧版命令保留独立格式，新命令失败就停止。禁止在失败后切到旧宿主写入。L2 至 L5 继续独立。
 
 ## 要证明什么

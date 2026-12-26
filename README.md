@@ -10,6 +10,8 @@ For Codex App Server, Vim, Sublime Text and Apple's clangd, see the [L1.11–L1.
 
 The [L1.17–L1.22 plan](docs/l1-owner-plan.zh-CN.md) and [owner guide](docs/l1-owner.zh-CN.md) cover the `owner-*` commands. A separate native process authenticates clients, checks sealed pages with Lean and commits through one append-only witness. The [example](examples/l1-owner/demo.sh) uses a synthetic import. Both deployment options trust macOS and the operator account.
 
+The [L1.23–L1.28 plan](docs/l1-external-plan.zh-CN.md) and [operating guide](docs/l1-external.zh-CN.md) describe the separate `authority-local` profile. Confined Codex, Vim and Sublime Text clients propose actions. Lean and Rust check the same captured bytes before the authority records a decision. A separate operator path controls a conditional Git update. The [synthetic example](examples/l1-external/demo.sh) uses a new private bare repository. The build rejects requests for a desktop-compromise guarantee.
+
 ## Try it in this repository
 
 ```sh

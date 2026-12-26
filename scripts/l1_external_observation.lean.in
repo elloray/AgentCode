@@ -1,0 +1,120 @@
+import AgentGuard.L1.External.Bundle
+
+/-! The only external inputs are literal strings. Adjacent steps share
+exact page terms. All components of the capture come from the same
+decoded frame. The final claim is tied to the terminal page and the
+receiver's second clock reading. -/
+namespace AgentGuard.L1.Runtime.External.Observed
+open AgentGuard.L1.Runtime.Owner
+open AgentGuard.L1.Runtime.Owner.Machine
+set_option Elab.async false
+set_option maxHeartbeats 128000000
+set_option maxRecDepth 65536
+
+def edge (domain peer : String) (index : Nat) (raw before after wire reply : String) : Bool :=
+  match Protocol.parse raw with
+  | none => false
+  | some x => match Protocol.proposal x with
+    | none => false
+    | some b => decide (Protocol.verified x b ∧ x.domain = domain ∧ x.generation = 0 ∧
+        x.position = index ∧ x.handle = 2*index+2 ∧ x.peer = peer ∧ x.port = 0 ∧
+        x.old.bytes = before ∧ x.prepared.bytes = after ∧ x.wire = wire ∧ b.reply = reply)
+
+theorem effective {d p i raw before after wire reply}
+    (ok : edge d p i raw before after wire reply = true) :
+    Protocol.vote raw = true ∧ ∃ x b, Protocol.parse raw = some x ∧ Protocol.proposal x = some b ∧
+      x.domain = d ∧ x.generation = 0 ∧ x.position = i ∧ x.handle = 2*i+2 ∧
+      x.peer = p ∧ x.port = 0 ∧ x.old.bytes = before ∧ x.prepared.bytes = after ∧
+      b.request.wire = wire ∧ cas (Protocol.disk x) b.request x.instruction =
+        some (advanced (Protocol.disk x) p reply) := by
+  unfold edge at ok
+  split at ok
+  · contradiction
+  · rename_i x frame
+    split at ok
+    · contradiction
+    · rename_i b proposal
+      obtain ⟨v,dom,gen,pos,h,peer,port,old,next,packet,answer⟩ := of_decide_eq_true ok
+      have yes : Protocol.vote raw = true := by simp [Protocol.vote,frame,proposal,v]
+      obtain ⟨y,c,a,bid,_,w,_,step⟩ := Protocol.voted yes
+      cases Option.some.inj (a.symm.trans frame)
+      cases Option.some.inj (bid.symm.trans proposal)
+      exact ⟨yes,x,_,frame,proposal,dom,gen,pos,h,peer,port,old,next,w.trans packet,
+        by rw [← peer,← answer]; exact step⟩
+
+def timestamp (s : String) : Option Nat :=
+  (Text.parse s).toOption.bind (fun j => j.getNat?.toOption)
+
+def issue (domain raw page ticket actual instant commit : String) : Bool :=
+  match PublicationGate.parse raw, timestamp instant with
+  | some q, some t => PublicationGate.approved q && decide
+      (q.domain = domain ∧ q.generation = 0 ∧ q.position = 4 ∧ q.selected.bytes = page ∧
+       q.raw = ticket ∧ q.approved.old = actual ∧ q.now ≤ t ∧ t < q.approved.expiry ∧
+       q.approved.commitId = commit)
+  | _, _ => false
+
+theorem once {d raw page ticket actual instant commit}
+    (ok : issue d raw page ticket actual instant commit = true) :
+    PublicationGate.issue raw = true ∧ ∃ q t, PublicationGate.parse raw = some q ∧
+      timestamp instant = some t ∧ q.selected.bytes = page ∧ q.raw = ticket ∧
+      ReceiverStep.send (some (ReceiverStep.ticket q)) q actual t = (.consumed,some commit) ∧
+      (∀ later, Settlement.trace (ReceiverStep.send (some (ReceiverStep.ticket q)) q actual t).1
+        later = []) := by
+  unfold issue at ok
+  split at ok
+  · rename_i q t parse time
+    obtain ⟨yes,details⟩ := Bool.and_eq_true _ _ |>.mp ok
+    obtain ⟨_,_,_,selected,approved,old,start,finish,target⟩ := of_decide_eq_true details
+    refine ⟨by simp [PublicationGate.issue,parse,yes],q,t,parse,time,selected,approved,?_,
+      ReceiverStep.consumed yes _ _⟩
+    rw [ReceiverStep.refines yes, ite_eq_left ⟨start,finish,old.symm⟩,target]
+  · contradiction
+
+def domain := include_str "data/domain"
+def peer := include_str "data/peer"
+def page0 := include_str "data/page0"
+def page1 := include_str "data/page1"
+def page2 := include_str "data/page2"
+def page3 := include_str "data/page3"
+def page4 := include_str "data/page4"
+def claim := include_str "data/claim"
+def ticket := include_str "data/candidate"
+def actual := include_str "data/old"
+def instant := include_str "data/issued"
+def commit := include_str "data/commit"
+
+theorem initial : Router.genesis page0 = true := by decide +kernel
+
+def frame0 := include_str "data/frame0"
+def request0 := include_str "data/request0"
+def reply0 := include_str "data/reply0"
+theorem reading : edge domain peer 0 frame0 page0 page1 request0 reply0 = true := by
+  decide +kernel
+
+def frame1 := include_str "data/frame1"
+def request1 := include_str "data/request1"
+def reply1 := include_str "data/reply1"
+theorem editing : edge domain peer 1 frame1 page1 page2 request1 reply1 = true := by
+  decide +kernel
+
+def frame2 := include_str "data/frame2"
+def request2 := include_str "data/request2"
+def reply2 := include_str "data/reply2"
+theorem testing : edge domain peer 2 frame2 page2 page3 request2 reply2 = true := by
+  decide +kernel
+
+def frame3 := include_str "data/frame3"
+def request3 := include_str "data/request3"
+def reply3 := include_str "data/reply3"
+theorem stopping : edge domain peer 3 frame3 page3 page4 request3 reply3 = true := by
+  decide +kernel
+
+theorem received : issue domain claim page4 ticket actual instant commit = true := by decide +kernel
+
+theorem connected :
+    Router.genesis page0 = true ∧ Protocol.vote frame0 = true ∧ Protocol.vote frame1 = true ∧
+    Protocol.vote frame2 = true ∧ Protocol.vote frame3 = true ∧ PublicationGate.issue claim = true :=
+  ⟨initial, (effective reading).1, (effective editing).1, (effective testing).1,
+   (effective stopping).1, (once received).1⟩
+
+end AgentGuard.L1.Runtime.External.Observed

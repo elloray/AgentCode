@@ -22,6 +22,77 @@ RUNTIME_OPAQUE = {
     "_private.Init.WFExtrinsicFix.0.WellFounded.opaqueFix",
 }
 REQUIRED = {
+    "Runtime.External.SessionPort.administration_retained",
+    "Runtime.External.SessionPort.data_only",
+    "Runtime.External.SessionPort.no_publish_instruction",
+    "Runtime.External.SessionPort.no_management",
+    "Runtime.External.SessionPort.roundtrip",
+    "Runtime.External.SessionPort.exact",
+    "Runtime.External.SessionPort.replay",
+    "Runtime.External.DeviceStep.issued",
+    "Runtime.External.Journal.interrupted",
+    "Runtime.External.Journal.survives",
+    "Runtime.External.Journal.split_freezes",
+    "Runtime.External.Journal.one_survivor",
+    "Runtime.External.Journal.no_second",
+    "Runtime.External.DeviceStep.retained",
+    "Runtime.External.Refinement.durable_selection",
+    "Runtime.External.Refinement.lane_a",
+    "Runtime.External.Refinement.ready_iff",
+    "Runtime.External.DeviceStep.every_object",
+    "Runtime.External.DeviceStep.refines",
+    "Runtime.External.DeviceStep.protectedKey",
+    "Runtime.External.DeviceStep.failed",
+    "Runtime.External.Program.visible",
+    "Runtime.External.Program.durable",
+    "Runtime.External.Program.unambiguous",
+    "Runtime.External.Program.drain_before_send",
+    "Runtime.External.Native.changed",
+    "Runtime.External.Native.revoked",
+    "Runtime.External.Program.consume_before_issue",
+    "Runtime.External.Router.reconcile",
+    "Runtime.External.Journal.whole_restore",
+    "Runtime.External.Journal.denied",
+    "Runtime.External.Journal.confirmed",
+    "Runtime.External.Control.closed_effect",
+    "Runtime.External.Control.protected_asset",
+    "Runtime.External.Control.surviving_voter",
+    "Runtime.External.Admission.no_upgrade",
+    "Runtime.External.Router.preflight",
+    "Runtime.External.Registry.old_frame",
+    "Runtime.External.Registry.revoked",
+    "Runtime.External.Registry.durable_and_bounded",
+    "Runtime.External.Effects.replay_blocked",
+    "Runtime.External.EndToEnd.every_object",
+    "Runtime.External.Concrete.changed",
+    "Runtime.External.Protocol.voted",
+    "Runtime.External.Router.private_vote",
+    "Runtime.External.Control.one_correct",
+    "Runtime.External.Control.no_fork",
+    "Runtime.External.Ballot.one_record",
+    "Runtime.External.Ballot.moving_failure",
+    "Runtime.External.two_corrupt",
+    "Runtime.External.Permit.decoded",
+    "Runtime.External.Permit.footprint",
+    "Runtime.External.Permit.returns",
+    "Runtime.External.Permit.refines",
+    "Runtime.External.Permit.arbitrary_compiler",
+    "Runtime.External.ReceiverStep.issued",
+    "Runtime.External.ReceiverStep.one_lane",
+    "Runtime.External.ReceiverStep.refines",
+    "Runtime.External.ReceiverStep.separate",
+    "Runtime.External.ReceiverStep.stale_approval",
+    "Runtime.External.ReceiverStep.consumed",
+    "Runtime.External.Router.private_publication",
+    "Runtime.External.PublicationGate.issued",
+    "Runtime.External.PublicationGate.stale_domain",
+    "Runtime.External.Receiver.provenance",
+    "Runtime.External.Receiver.no_reissue",
+    "Runtime.External.Receiver.no_operator",
+    "Runtime.External.Admission.only_declared",
+    "Runtime.External.Admission.local_checks",
+    "Runtime.External.Ballot.stale_view",
+    "Runtime.External.Ballot.unmediated",
     "Spec.fast_iff_meaning", "Monitor.ticket_once", "Monitor.observed_effect",
     "Driver.durable_effect", "Driver.every_dispatch", "Driver.unique_dispatch",
     "Driver.restored_pending", "Policy.validated_iff", "Codec.wire_issued",
@@ -190,6 +261,14 @@ def declarations():
             'args == ["--l1-owner-handles"]', "L1.Runtime.Owner.Handles.accept",
             'args == ["--l1-owner-inventory"]', "L1.Runtime.Owner.Wire.inventory"]),
             "The executable must use the verified request router")
+    for file, target in [("ExternalMain.lean", "Router.evaluate mode raw"),
+                         ("EmitExternal.lean", "Permit.assembly")]:
+        entry = (ROOT / file).read_text()
+        require(f"AgentGuard.L1.Runtime.External.{target}" in entry and
+                not re.search(r"\b(sorry|sorryAx|admit|native_decide|axiom|unsafe|partial|opaque)\b", entry),
+                "Unchecked external entry point")
+    require("AgentGuard.L1.Runtime.External.SessionPort.query tag raw" in
+            (ROOT / "ExternalMain.lean").read_text(), "Missing data-only validator")
     names = {row["theorem"] for row in rows}
     require(len(names) == len(rows), "Repeated theorem name")
     require({"AgentGuard.L1." + n for n in REQUIRED} <= names, "Missing a required L1 result")
@@ -288,6 +367,13 @@ def verify(out, export=False, replay=None, expected=None, expected_runtime=None)
     require((out / "owner-tools.log").read_bytes() == TOOLS.read_bytes() and
             'include!("tool_ops.rs");' in (TOOLS.parent / "tools.rs").read_text(),
             "Native launcher must use exactly the verified role table")
+    run("external-routes", "env", "lean", "--run", "EmitExternal.lean", "--routes")
+    require((out / "external-routes.log").read_bytes() ==
+            b"open .row\nclose .row\nselect .row\ndrain .row\nrotate .admin\nreview .admin\n"
+            b"approve .admin\nclaim .admin\napplied .admin\n", "Unexpected record name classes")
+    run("external-program", "env", "lean", "--run", "EmitExternal.lean", "--program")
+    require((out / "external-program.log").read_bytes() == b"ABRGCF\nPDS\nVXIQH\n",
+            "The external program order differs from the verified program")
     run("scope", "env", "lean", "-o", ".lake/build/lib/lean/ScopeChecks.olean", "ScopeChecks.lean")
     roots = names
     check = out / "Audit.lean"
@@ -371,7 +457,12 @@ def independent(run, out, path):
                 "nanoda did not report success")
     require("Lean default kernel accepts the solution" in run(prefix + "leanchecker", "env", "leanchecker", "--from-export", str(path)),
             "leanchecker did not report success")
-    require(re.search(r"checked [1-9][0-9]* declarations", run(prefix + "lean4lean", "env", "lean4lean", "--import", str(path))),
+    # The concrete external transaction reduces two complete JSON histories.
+    # Increase the deterministic reduction budget, keeping every declaration.
+    reduction = ["--config:lazyDelta=300000", "--config:whnf=300000",
+                 "--config:whnfEager=300000", "--config:recDepth=150000"]
+    require(re.search(r"checked [1-9][0-9]* declarations",
+                      run(prefix + "lean4lean", "env", "lean4lean", *reduction, "--import", str(path))),
             "lean4lean did not report success")
     print("nanoda, leanchecker and lean4lean accepted the exported declarations")
 

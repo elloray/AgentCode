@@ -196,7 +196,8 @@ def bind(data, pin):
     return {name: sha(data / name) for name in sorted(EVIDENCE)}
 
 
-def check_proof(inputs, out, base, *, template=TEMPLATE, roots=ROOTS, managed=False, owner=False):
+def check_proof(inputs, out, base, *, template=TEMPLATE, roots=ROOTS, managed=False, owner=False,
+                external=False):
     """Regenerate from a fresh source copy. No compiler reads a user-supplied Lean file."""
     kernel = base / "kernel"
     kernel.mkdir()
@@ -210,7 +211,8 @@ def check_proof(inputs, out, base, *, template=TEMPLATE, roots=ROOTS, managed=Fa
         require(sha(target) == expected, "source changed during copy")
     shutil.copyfile(template, kernel / "Observed.lean")
     shutil.copytree(inputs, kernel / "data")
-    structured = managed or owner
+    require(sum((managed, owner, external)) <= 1, "conflicting proof profiles")
+    structured = managed or owner or external
     changes = {} if structured else counterexamples(kernel)
     logs = out / "logs"
     logs.mkdir()
@@ -219,7 +221,7 @@ def check_proof(inputs, out, base, *, template=TEMPLATE, roots=ROOTS, managed=Fa
         log = logs / (label + ".log")
         with log.open("xb") as target:
             proc = subprocess.run(["lake", *cmd], cwd=kernel, stdin=stdin, stdout=target,
-                                  stderr=subprocess.STDOUT, timeout=2400 if owner else 600)
+                                  stderr=subprocess.STDOUT, timeout=2400 if owner or external else 600)
         text = log.read_text()
         if proc.returncode:
             print(text[-2000:], file=sys.stderr)
@@ -227,11 +229,16 @@ def check_proof(inputs, out, base, *, template=TEMPLATE, roots=ROOTS, managed=Fa
         return text
 
     target = "OwnerWitness" if owner else ("Managed" if managed else "Supervisor")
-    run("build", "build", "AgentGuard.L1.Runtime." + target)
-    text = run("observed", "env", "lean", "-o", ".lake/build/lib/lean/Observed.olean", str(kernel / "Observed.lean"))
+    module = "AgentGuard.L1.External.Bundle" if external else "AgentGuard.L1.Runtime." + target
+    run("build", "build", module)
+    flags = ["-j1", "-s", "131072"] if external else []
+    text = run("observed", "env", "lean", *flags, "-o", ".lake/build/lib/lean/Observed.olean",
+               str(kernel / "Observed.lean"))
     require("warning:" not in text, "unexpected Lean warning")
     run("fresh", "env", "leanchecker", "--fresh", "-v", "Observed")
-    if owner:
+    if external:
+        print("Lean accepted four frozen transitions and the receiver issue record", flush=True)
+    elif owner:
         print("Lean accepted the recorded owner handoff, test evidence and replies", flush=True)
     elif managed:
         print("Lean accepted all managed sessions, handoff and publication", flush=True)
@@ -244,7 +251,7 @@ def check_proof(inputs, out, base, *, template=TEMPLATE, roots=ROOTS, managed=Fa
     info = verify_l1.inventory(path, set(roots))
     verify_l1.check_runtime(info)
     config = logs / "nanoda.json"
-    save(config, dict(use_stdin=True, num_threads=1 if owner else 4, stack_size_bytes=134217728,
+    save(config, dict(use_stdin=True, num_threads=1 if owner or external else 4, stack_size_bytes=134217728,
                       permitted_axioms=sorted(verify_l1.STANDARD), unpermitted_axiom_hard_error=True,
                       nat_extension=True, string_extension=True, print_success_message=True,
                       pp_to_stdout=True, pp_declars=roots))
@@ -258,7 +265,7 @@ def check_proof(inputs, out, base, *, template=TEMPLATE, roots=ROOTS, managed=Fa
     # Escaped source packets can require more unfolding than Lean4Lean's
     # default per-reduction budget. Keep the same roots, axioms and checks.
     fuel = ["--config:lazyDelta=100000"] if managed else []
-    if owner:
+    if owner or external:
         # The longest recorded command contains both the sealed page and
         # test ticket. Increase reduction budgets only, with the same roots.
         fuel = ["--config:lazyDelta=300000", "--config:whnf=300000",

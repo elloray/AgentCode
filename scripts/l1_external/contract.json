@@ -1,0 +1,170 @@
+{
+  "schema": "agentcode/external/1",
+  "grade": "authority-local",
+  "usesTrustedHost": true,
+  "guarantees": {
+    "hostCompromise": false,
+    "verifiedExecutable": false,
+    "remotePublication": false
+  },
+  "externalEgress": [],
+  "stages": {
+    "L1.23": {
+      "roots": [
+        "Control.closed_effect",
+        "Control.protected_asset",
+        "Control.surviving_voter",
+        "Admission.no_upgrade",
+        "Router.preflight",
+        "DeviceStep.issued",
+        "SessionPort.administration_retained",
+        "SessionPort.data_only",
+        "SessionPort.no_publish_instruction",
+        "SessionPort.no_management"
+      ],
+      "premises": [
+        "trusted local startup",
+        "complete capability graph",
+        "no administrative proxy or unlisted deputy",
+        "platform enforces post-launch process and file restrictions"
+      ]
+    },
+    "L1.24": {
+      "roots": [
+        "Registry.old_frame",
+        "Registry.revoked",
+        "Registry.durable_and_bounded",
+        "Effects.replay_blocked",
+        "EndToEnd.every_object",
+        "Concrete.changed",
+        "Journal.interrupted",
+        "Journal.survives",
+        "Journal.split_freezes",
+        "Journal.one_survivor",
+        "Journal.no_second",
+        "DeviceStep.retained"
+      ],
+      "premises": [
+        "exclusive compare and append",
+        "at least one non-resetting complete copy",
+        "truthful durable storage"
+      ]
+    },
+    "L1.25": {
+      "roots": [
+        "Protocol.voted",
+        "Router.private_vote",
+        "Control.one_correct",
+        "Control.no_fork",
+        "Ballot.one_record",
+        "Ballot.moving_failure",
+        "two_corrupt",
+        "Refinement.durable_selection",
+        "Refinement.lane_a",
+        "Refinement.ready_iff",
+        "SessionPort.roundtrip",
+        "SessionPort.exact",
+        "SessionPort.replay"
+      ],
+      "premises": [
+        "independent authenticated ports",
+        "one correct validation per transaction",
+        "one persistent non-equivocating voter per slot"
+      ]
+    },
+    "L1.26": {
+      "roots": [
+        "Permit.decoded",
+        "Permit.footprint",
+        "Permit.returns",
+        "Permit.refines",
+        "Permit.arbitrary_compiler",
+        "DeviceStep.every_object",
+        "DeviceStep.refines",
+        "DeviceStep.protectedKey",
+        "DeviceStep.failed",
+        "Program.visible",
+        "Program.durable",
+        "Program.unambiguous",
+        "Program.drain_before_send",
+        "Native.changed",
+        "Native.revoked"
+      ],
+      "premises": [
+        "Apple arm64 subset",
+        "trusted loader, caller and register sources",
+        "correct IO primitives"
+      ]
+    },
+    "L1.27": {
+      "roots": [
+        "PublicationGate.issued",
+        "PublicationGate.stale_domain",
+        "Receiver.provenance",
+        "Receiver.no_reissue",
+        "Receiver.no_operator",
+        "Program.consume_before_issue",
+        "Router.reconcile",
+        "ReceiverStep.issued",
+        "ReceiverStep.one_lane",
+        "ReceiverStep.refines",
+        "ReceiverStep.separate",
+        "ReceiverStep.stale_approval",
+        "ReceiverStep.consumed",
+        "Router.private_publication"
+      ],
+      "premises": [
+        "separate operator ingress",
+        "receiver clock at issue",
+        "exclusive local conditional Git update"
+      ]
+    },
+    "L1.28": {
+      "roots": [
+        "Admission.only_declared",
+        "Admission.local_checks",
+        "Ballot.stale_view",
+        "Ballot.unmediated",
+        "Journal.whole_restore",
+        "Journal.denied",
+        "Journal.confirmed"
+      ],
+      "premises": [
+        "local validation only",
+        "no independent device evidence available"
+      ]
+    }
+  },
+  "edges": [
+    ["desktop", "localAdmin"],
+    ["localAdmin", "replica"],
+    ["replica", "guest"],
+    ["network", "desktop"],
+    ["guest", "network"],
+    ["buildA", "voteA"],
+    ["buildB", "voteB"],
+    ["startup", "policy"],
+    ["startup", "actuator"],
+    ["restore", "registry"],
+    ["operator", "publication"],
+    ["startup", "observer"],
+    ["startup", "restore"],
+    ["actuator", "registry"],
+    ["actuator", "disclosure"],
+    ["startup", "operator"],
+    ["startup", "publication"],
+    ["localAdmin", "sync"],
+    ["sync", "replica"],
+    ["desktop", "automation"],
+    ["automation", "ci"],
+    ["ci", "guest"],
+    ["replica", "backup"],
+    ["backup", "replica"],
+    ["localAdmin", "helpdesk"],
+    ["helpdesk", "desktop"],
+    ["platform", "startup"],
+    ["platform", "restore"],
+    ["receiverAdmin", "publication"],
+    ["platform", "receiverAdmin"]
+  ]
+}

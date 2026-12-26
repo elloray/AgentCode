@@ -1,0 +1,20 @@
+;; Post-launch, before reading guest input. No new processes, sockets or Git.
+;; A newly created .row can be filled through its original descriptor only.
+;; The service has no create right for .admin, or update/unlink/mode rights.
+(version 1)
+(deny default)
+(allow sysctl-read)
+(allow process-info-pidinfo)
+(allow signal (target children))
+(allow file-read* (literal "/dev/random") (literal "/dev/urandom")
+  (literal (param "GIT")) (literal (param "PY")) (literal (param "SANDBOX"))
+  (literal (param "HOME_DIR")) (literal (param "ORIGIN")) (literal (param "RECEIVER"))
+  (subpath (param "RELEASE"))
+  (subpath (param "LEFT")) (subpath (param "RIGHT")) (subpath (param "REGISTRY")))
+(allow file-read* file-write* (literal "/dev/null"))
+(allow file-write-create
+  (require-all (require-any (subpath (param "LEFT")) (subpath (param "RIGHT"))
+                            (subpath (param "REGISTRY")))
+               (require-not (literal (param "LEFT"))) (require-not (literal (param "RIGHT")))
+               (require-not (literal (param "REGISTRY")))
+               (regex #"/[0-9][0-9][0-9][0-9][.]row$")))

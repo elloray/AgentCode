@@ -1,6 +1,6 @@
 name = "agent-guard-kernel"
 version = "0.1.0"
-defaultTargets = ["agent-guard-kernel", "agent-guard-l1"]
+defaultTargets = ["agent-guard-kernel", "agent-guard-l1", "agent-guard-external"]
 
 [[lean_lib]]
 name = "AgentGuard"
@@ -12,3 +12,7 @@ root = "Main"
 [[lean_exe]]
 name = "agent-guard-l1"
 root = "L1Main"
+
+[[lean_exe]]
+name = "agent-guard-external"
+root = "ExternalMain"

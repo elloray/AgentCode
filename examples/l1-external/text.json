@@ -1,0 +1,7 @@
+{
+  "files": ["AGENT-PROTOCOL.md", "src/add.py"],
+  "vacant": [],
+  "tests": [
+    {"kind":"text","key":"src/add.py","expected":"def add(a, b):\n    return a + b\n"}
+  ]
+}
