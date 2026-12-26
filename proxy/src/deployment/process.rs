@@ -26,8 +26,28 @@ impl Drop for Pipe {
 
 impl Pipe {
     fn spawn(release: &Release, worker: bool, args: &[&std::ffi::OsStr]) -> Result<Self> {
+        Self::start(release, worker, args, false)
+    }
+
+    fn start(
+        release: &Release,
+        worker: bool,
+        args: &[&std::ffi::OsStr],
+        isolated: bool,
+    ) -> Result<Self> {
         let image = release.image(worker)?;
-        let mut cmd = Command::new(image.path());
+        let mut cmd = if isolated {
+            let mut launcher = Command::new("/usr/bin/sandbox-exec");
+            launcher
+                .arg("-D")
+                .arg(format!("KERNEL={}", image.path().display()))
+                .arg("-p")
+                .arg(include_str!("../../../scripts/l1_managed/owner-kernel.sb"))
+                .arg(image.path());
+            launcher
+        } else {
+            Command::new(image.path())
+        };
         cmd.env_clear()
             .current_dir("/")
             .args(args)
@@ -54,6 +74,9 @@ impl Pipe {
             output,
             worker,
         };
+        if isolated {
+            super::owner::confined_image(pipe.child.id(), image.path(), false, &[])?;
+        }
         release.running(&image, pipe.child.id(), worker)?;
         let limit = if worker { MAX_FRAME } else { MAX_WIRE };
         std::thread::Builder::new()
@@ -111,6 +134,32 @@ impl Pipe {
     fn ask(&self, msg: &impl Serialize) -> Result<Vec<u8>> {
         self.exchange(serde_json::to_vec(msg)?, true)
     }
+}
+
+/// Fresh private pipes for every query. A planner never shares its
+/// executable instance or its channel with the authority check.
+pub(super) fn owner_query(release: &Release, mode: &str, input: &Value) -> Result<Value> {
+    ensure(
+        matches!(
+            mode,
+            "--l1-managed"
+                | "--l1-owner"
+                | "--l1-owner-inventory"
+                | "--l1-owner-handles"
+                | "--l1-owner-reconcile"
+        ),
+        "unsupported kernel entry",
+    )?;
+    let pipe = Pipe::start(release, false, &[mode.as_ref()], true)?;
+    let raw = pipe.ask(input)?;
+    let value: Value = decode(&raw)?;
+    if mode == "--l1-owner" {
+        ensure(
+            serde_json::to_vec(&value)? == raw,
+            "noncanonical instruction",
+        )?;
+    }
+    Ok(value)
 }
 
 pub(super) struct Worker {

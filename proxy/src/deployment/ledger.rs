@@ -1,7 +1,7 @@
 //! One protected anchor per volume. The directory locks span bootstrap,
 //! replay, dispatch, readback and publication. Replayed grants are compared
 //! but never sent to any backend. Unacknowledged I/O cannot be retried.
-mod client;
+pub(super) mod client;
 mod transaction;
 
 pub(super) use client::{parse_pid as parse_peer_pid, parse_timeout as parse_client_timeout};

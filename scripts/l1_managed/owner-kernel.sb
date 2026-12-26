@@ -1,0 +1,11 @@
+;; The planner and checker are separate single-call processes.
+(version 1)
+(deny default)
+(allow process-exec (literal (param "KERNEL")))
+(allow sysctl-read)
+(allow file-read* file-map-executable (literal "/")
+  (subpath "/System/Library") (subpath "/System/Cryptexes")
+  (subpath "/System/Volumes/Preboot/Cryptexes") (subpath "/usr/lib")
+  (subpath "/usr/share") (literal (param "KERNEL")))
+(allow file-read* (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/zero"))
+(allow file-read* file-write* (literal "/dev/null"))

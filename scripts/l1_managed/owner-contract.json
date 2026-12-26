@@ -1,0 +1,56 @@
+{
+  "schema": "agentcode/l1-owner-contract/1",
+  "domains": ["local", "split-volume"],
+  "unsupported": ["unconfined-same-uid", "host-compromised", "separate-identity", "verified-machine-code"],
+  "roles": {
+    "0": "trusted startup, fixed helper launcher, native custody and approval",
+    "1": "resource owner",
+    "2": "local Git receiver",
+    "16+": "confined client, adapter, model, planner and test subjects"
+  },
+  "externalEgress": [],
+  "claims": {
+    "L1.17": {
+      "scope": "Each changed object in the selected page of a managed session",
+      "roots": ["Machine.no_bypass", "Machine.fixed_inventory", "Machine.registered", "Machine.protected_forever", "Machine.read_before_change", "Machine.total_coverage", "Slot.every_visible", "Slot.once", "Gate.exact_step", "Gate.no_relabel"],
+      "premises": ["live peer attribution", "complete mediation", "authenticated input and readback"],
+      "evidence": ["handoff", "substitution", "blind-always-allow", "wrong-version"],
+      "failure": "No new selection or no output on unknown outcome"
+    },
+    "L1.18": {
+      "scope": "Seven raw powers and their transfers in each confined launch",
+      "roots": ["no_raw", "closed", "Wire.deployed", "Wire.all_resources", "Handles.observed", "Handles.no_extra_files", "Handles.owner_only_stdio", "Handles.relay_exact", "Tools.exact_tag", "Tools.sealed", "Tools.no_extra", "Tools.unfinished"],
+      "premises": ["macOS process, handle and sandbox semantics", "complete deputy inventory", "trusted bootstrap and isolated data channel to each newly launched helper"],
+      "evidence": ["unconfined-parent", "missing-power", "delegate", "bootstrap-drop", "inherited-fd", "handoff-fds", "owner-drop", "fixed-tool-commands"],
+      "failure": "No customer requests before the checks complete"
+    },
+    "L1.19": {
+      "scope": "One append-only witness outside one volume",
+      "roots": ["Machine.one_successor", "Machine.stage_private", "Machine.durable_prefix", "Machine.durable_choice", "Machine.one_installation", "Machine.slot_origin", "Machine.once", "Machine.must_drain", "Machine.release_origin", "Machine.release_once", "Machine.post_crash", "Machine.freeze_wrong"],
+      "premises": ["one non-resetting witness", "exclusive create and sync", "stable media", "independent checkpoint"],
+      "evidence": ["concurrent-create", "crash-prefix", "lost-summary", "rollback", "missing-witness"],
+      "failure": "Freeze and query. No automatic replay of effects"
+    },
+    "L1.20": {
+      "scope": "The selected immutable bytes, one reply and the generated native ordering",
+      "roots": ["Program.byte_identity", "Program.ordered", "Code.unique_bytes", "Code.no_alias", "Machine.primitive_refines", "Machine.refinement", "Machine.local_selection", "Machine.run_selection"],
+      "premises": ["compiler and linker", "loaded images", "native primitive contracts", "byte transport and SHA-256 binding"],
+      "evidence": ["generated-program", "wrong-raw", "changed-page"],
+      "failure": "No issued capability on mismatch"
+    },
+    "L1.21": {
+      "scope": "Project tests, public messages and an operator-approved local receiver",
+      "roots": ["Wire.exact_challenge", "Trial.fixed_cases", "Trial.no_substitution", "Machine.genesis_scope", "Machine.selected_test", "Trial.text_decided", "Trial.external_bound", "Trial.diagnostics_bound", "Trial.refuses_old", "Machine.after_selection", "Public.no_file_bodies", "Public.numbers_only", "Wire.local_only", "Settlement.only_once", "Settlement.issue", "Settlement.lost", "Settlement.confirmed"],
+      "premises": ["external interpreter and LSP semantics", "run provenance", "suite adequacy", "independent operator and clock", "local Git CAS"],
+      "evidence": ["text", "python", "clangd", "old-run", "same-length-suite", "local-publication", "approval-reuse"],
+      "failure": "Keep untested state unsealed. Consume approval before the conditional update"
+    },
+    "L1.22": {
+      "scope": "This build, installation, exact topology and explicit deployment grade",
+      "roots": ["Machine.attested", "Wire.deployed", "Wire.fail_closed", "Limits.rollback_indistinguishable", "Witness.fork_is_not_serial"],
+      "premises": ["external pins", "trusted startup and measurement", "OS, hardware and firmware integrity"],
+      "evidence": ["changed-install", "unknown-domain", "wrong-device", "replay"],
+      "failure": "Reject missing evidence and unsupported deployment grades"
+    }
+  }
+}

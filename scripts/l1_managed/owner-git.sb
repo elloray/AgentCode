@@ -1,0 +1,13 @@
+;; Bare local receiver only. No hooks, subprocesses, SSH, worktree or user config.
+(version 1)
+(deny default)
+(allow process-exec (literal (param "GIT")))
+(allow sysctl-read)
+(allow file-read* file-map-executable (literal "/")
+  (subpath "/System/Library") (subpath "/System/Cryptexes")
+  (subpath "/System/Volumes/Preboot/Cryptexes") (subpath "/usr/lib")
+  (subpath "/usr/share") (literal (param "GIT")) (subpath (param "LIBS"))
+  (subpath "/private/var/db/timezone") (literal "/private/etc/localtime"))
+(allow file-read-metadata (literal "/private") (literal "/private/tmp") (literal "/dev"))
+(allow file-read* file-write* (subpath (param "REPO")) (literal "/dev/null"))
+(allow file-read* (literal "/dev/urandom") (literal "/dev/random") (literal "/dev/zero"))

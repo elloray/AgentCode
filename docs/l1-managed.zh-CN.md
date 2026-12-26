@@ -2,6 +2,8 @@
 
 [分项执行计划](l1-managed-plan.zh-CN.md) · [运行入口](../scripts/l1_workspace.py) · [合成工程](../examples/l1-managed) · [历史定理](../kernel/AgentGuard/L1/Runtime/Chain.lean) · [单次授权](../kernel/AgentGuard/L1/Runtime/Serial.lean) · [复核程序](../scripts/l1_managed_proof.py)
 
+本文描述 L1.11 至 L1.16 的原有格式。新建单写者会话请见 [L1.17 至 L1.22 资源所有者手册](l1-owner.zh-CN.md)。旧控制目录和新见证不兼容。
+
 ## 哪些操作受到保护
 
 用这里的启动器运行的客户端只能请求某个受管会话的操作。操作者从源目录显式导入少量非敏感文本，授权对象位于独立的私有卷。普通文件访问、同账号运行的其他程序、原工作树、桌面上的其他 Codex 会话、云端和远程分支都不随导入获得这项保证。启动器不会接管已有进程、改动用户设置或把结果覆盖回源目录。

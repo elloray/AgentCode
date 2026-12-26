@@ -2,6 +2,7 @@ import AgentGuard.L1.Runtime.Supervisor
 import AgentGuard.L1.Runtime.Client
 import AgentGuard.L1.Runtime.Topology
 import AgentGuard.L1.Runtime.Managed
+import AgentGuard.L1.Runtime.OwnerWitness
 
 /-!
 A concrete, successful execution. All data here are synthetic, including

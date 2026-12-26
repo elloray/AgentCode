@@ -8,7 +8,7 @@ import tempfile
 import time
 
 from .common import BASE_ENV, Wire, child, compact, confined, ensure, natural, shape
-from .model import TOOL, SPEC, Turn, endpoint, inference
+from .model import PROPOSAL_SECONDS, TOOL, SPEC, Turn, endpoint, inference
 from . import observed
 
 
@@ -24,6 +24,18 @@ def arguments(url):
         'web_search="disabled"',
     ]
     return ["app-server", "--listen", "stdio://", *[v for opt in options for v in ("-c", opt)]]
+
+
+def turn_event(wire, until, clock=time.monotonic):
+    # A buffered message is still too late once the absolute turn deadline
+    # expires. A stream of notifications must not renew this deadline.
+    remaining = until - clock()
+    if remaining <= 0:
+        raise TimeoutError("turn expired")
+    message = wire.receive(min(PROPOSAL_SECONDS + 20, remaining))
+    if clock() >= until:
+        raise TimeoutError("late turn event")
+    return message
 
 
 class AppServer:
@@ -89,7 +101,7 @@ class AppServer:
         seen = set()
         until = time.monotonic() + 600
         for _ in range(4096):
-            row = self.wire.receive(min(110, until - time.monotonic()))
+            row = turn_event(self.wire, until)
             if local.failure:
                 raise local.failure
             method, args = row.get("method"), row.get("params", {})

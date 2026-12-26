@@ -1,0 +1,10 @@
+;; Installed in the one-shot operator process after spawning the fixed roles
+;; and before the handoff. No new processes, owner files, sockets or network.
+(version 1)
+(deny default)
+(allow sysctl-read)
+(allow signal (target children))
+(allow file-read-metadata (literal "/private") (literal "/private/tmp"))
+(allow file-read* (literal (param "BOOT")))
+(allow file-read* file-write* (subpath (param "SCRATCH")) (subpath (param "APP"))
+  (literal "/dev/null"))

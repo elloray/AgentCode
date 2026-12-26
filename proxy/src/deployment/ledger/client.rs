@@ -124,26 +124,26 @@ fn wait_readable(fd: RawFd, deadline: Instant) -> Result<bool> {
     }
 }
 
-enum FrameRead {
+pub(in crate::deployment) enum FrameRead {
     Line(Vec<u8>),
     Eof,
     Timeout,
 }
 
-struct LineReader {
+pub(in crate::deployment) struct LineReader {
     fd: RawFd,
     pending: Vec<u8>,
 }
 
 impl LineReader {
-    fn new(fd: RawFd) -> Self {
+    pub(in crate::deployment) fn new(fd: RawFd) -> Self {
         Self {
             fd,
             pending: Vec::new(),
         }
     }
 
-    fn next_frame(&mut self, timeout: Duration) -> Result<FrameRead> {
+    pub(in crate::deployment) fn next_frame(&mut self, timeout: Duration) -> Result<FrameRead> {
         let deadline = Instant::now() + timeout;
         let max_with_nl = (MAX_FRAME as usize) + 1;
         loop {
@@ -181,7 +181,13 @@ impl LineReader {
     }
 }
 
-fn verify_peer(fd: RawFd, allow_pid: u32) -> Result<PeerIdentity> {
+pub(in crate::deployment) fn verify_peer(fd: RawFd, allow_pid: u32) -> Result<PeerIdentity> {
+    let identity = peer_identity(fd)?;
+    ensure(identity.pid == allow_pid, "unauthorized peer pid")?;
+    Ok(identity)
+}
+
+pub(in crate::deployment) fn peer_identity(fd: RawFd) -> Result<PeerIdentity> {
     let mut uid: u32 = u32::MAX;
     let mut gid: u32 = u32::MAX;
     // SAFETY: `uid` and `gid` are valid out-pointers for `getpeereid`.
@@ -211,7 +217,6 @@ fn verify_peer(fd: RawFd, allow_pid: u32) -> Result<PeerIdentity> {
     )?;
     let peer_pid = pid as u32;
     ensure(peer_pid != std::process::id(), "self-impersonating peer")?;
-    ensure(peer_pid == allow_pid, "unauthorized peer pid")?;
     Ok(PeerIdentity {
         uid,
         gid,

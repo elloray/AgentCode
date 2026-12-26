@@ -2,8 +2,13 @@
 # --live uses an authenticated model, public documentation and actual archives.
 # --full exercises local fixtures and host integrations only.
 # --managed requires an operator-pinned local installation with all clients.
+# --owner also requires a fresh witness directory on a second volume.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ "${1:-}" == "--owner" ]]; then
+  shift
+  exec bash scripts/l1_owner_verify.sh "$@"
+fi
 if [[ "${1:-}" == "--managed" ]]; then
   shift
   exec bash scripts/l1_managed_verify.sh "$@"
@@ -17,7 +22,7 @@ if [[ "${1:-}" == "--live" ]]; then
   exec python3 -B scripts/live/acceptance.py "$@"
 fi
 if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--full" ) ]]; then
-  echo "usage: bash scripts/acceptance.sh [--full | --managed INSTALLATION PIN OUT | --live [options] | --first-use [options]]" >&2
+  echo "usage: bash scripts/acceptance.sh [--full | --managed INSTALLATION PIN OUT | --owner INSTALLATION PIN OUT WITNESSES | --live [options] | --first-use [options]]" >&2
   exit 2
 fi
 if [[ $# -eq 1 ]]; then

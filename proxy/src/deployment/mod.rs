@@ -3,6 +3,7 @@
 mod backend;
 mod files;
 mod ledger;
+mod owner;
 mod process;
 mod release;
 mod schema;
@@ -26,6 +27,7 @@ fn ensure(ok: bool, msg: &'static str) -> Result<()> {
 
 pub(super) const HELP: &str = "\
 agents-lean l1 <operation> --store DIR --anchor DIR --expect-build SHA256
+  owner-*        use scripts/l1_workspace.py for the isolated v2 owner
   init           --workspace DIR --config FILE.json
   run            --expect-head SHA256 --agent FILE.js
   client         --expect-head SHA256 [--timeout-secs N]
@@ -95,7 +97,13 @@ fn command(args: &[String]) -> Result<()> {
         DEDICATED,
         "build a measured package with scripts/l1_deploy.py",
     )?;
+    if op.starts_with("owner-") {
+        owner::check_entry()?;
+    }
     let release = Release::load(flags.take("--expect-build")?)?;
+    if op.starts_with("owner-") {
+        return owner::command(&release, op, flags);
+    }
     if op == "check-topology" {
         let manifest = flags.file("--manifest", "json")?;
         flags.done()?;

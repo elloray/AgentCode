@@ -163,7 +163,31 @@ def appendChar (acc : String) : Char → String
       acc ++ "\\u00" ++ String.ofList [nibble (c.toNat / 16),nibble (c.toNat % 16)]
     else acc.push c
 
-def escaped (s : String) := (s.toList.foldl appendChar "\"").push '"'
+/- The specification uses String.push/append per character. Factoring
+each fragment first avoids repeatedly rebuilding a long UTF-8 prefix
+during proof checking of sealed pages. -/
+def fragment (c : Char) : List Char := (appendChar "" c).toList
+
+theorem append_fragment (acc : String) (c : Char) :
+    appendChar acc c = acc ++ String.ofList (fragment c) := by
+  simp only [fragment, String.ofList_toList]
+  unfold appendChar
+  split <;> simp [String.append_assoc]
+  split <;> simp
+
+theorem fragments_eq (xs : List Char) (acc : String) :
+    xs.foldl appendChar acc = acc ++ String.ofList (xs.flatMap fragment) := by
+  induction xs generalizing acc with
+  | nil => simp
+  | cons c xs ih =>
+    rw [List.foldl_cons,ih,append_fragment]
+    simp [String.append_assoc]
+
+def escaped (s : String) := ("\"" ++ String.ofList (s.toList.flatMap fragment)).push '"'
+
+theorem escaped_eq (s : String) :
+    escaped s = (s.toList.foldl appendChar "\"").push '"' := by
+  rw [fragments_eq]; rfl
 
 def encode : Nat → Json → Option String
   | 0, _ => none

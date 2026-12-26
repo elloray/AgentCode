@@ -1,5 +1,6 @@
 """Local installation certificate. The independent pin is an operator input."""
 from pathlib import Path
+import os
 import platform
 import subprocess
 import sys
@@ -57,6 +58,12 @@ def tools(options, directory):
                  vim=Path("/usr/bin/vim"), sandbox=Path(SANDBOX),
                  clangd=Path(system("/usr/bin/xcrun", "--find", "clangd")).resolve(),
                  host_python=Path(sys.executable).resolve())
+    # A framework installation can exec a different program from bin/python.
+    # Measure that live image as well as the launcher.
+    import ctypes
+    buf = ctypes.create_string_buffer(4096)
+    ensure(ctypes.CDLL(None).proc_pidpath(os.getpid(), buf, len(buf)) > 0, "missing bootstrap image")
+    paths["host_process"] = Path(os.fsdecode(buf.value))
     if options["sublime"]:
         base = Path(options["sublime"]) / "Contents/MacOS"
         paths.update(sublime=base / "sublime_text", plugin_host=base / "plugin_host-3.8")
@@ -150,6 +157,7 @@ class Settings:
             self.framework = Path(options["framework"])
             self.runner, self.weights = paths["runner"], paths["weights"]
         self.expected, self.paths = expected, paths
+        self.observed_pins = tuple(seen["pins"])
         self.check_permissions(seen["pins"])
 
     def check_permissions(self, observed):

@@ -18,7 +18,7 @@ import types
 SCRIPTS = Path(__file__).resolve().parent
 MODULES = ("common", "storage", "observed", "language", "model", "codex", "editor", "desktop",
            "checking", "engine",
-           "publication", "vault", "installation")
+           "publication", "vault", "installation", "owner")
 
 
 def read(path):
@@ -73,11 +73,45 @@ def load(args):
     return pins, package
 
 
+OWNER_COMMANDS = ("owner-init", "owner-status", "owner-audit", "owner-attest", "owner-recover", "owner-vim",
+                  "owner-sublime", "owner-codex", "owner-export", "owner-prepare", "owner-publish",
+                  "owner-reconcile")
+
+
+def owner_arguments(sub, name):
+    sub.add_argument("--volume", type=Path, required=True)
+    sub.add_argument("--witness", type=Path, required=True)
+    sub.add_argument("--domain", required=True, choices=("local", "split-volume"),
+                     help="Explicit deployment class. Same-UID macOS with a separate witness directory or volume.")
+    if name == "owner-init":
+        sub.add_argument("--source", type=Path, required=True)
+        sub.add_argument("--definition", type=Path, required=True)
+        return
+    sub.add_argument("--expect-head", required=True)
+    if name == "owner-vim":
+        sub.add_argument("--open")
+        sub.add_argument("--script", type=Path)
+    elif name == "owner-sublime":
+        sub.add_argument("--open", required=True)
+    elif name == "owner-codex":
+        sub.add_argument("--task", required=True)
+        sub.add_argument("--max-calls", type=int, default=8, choices=range(1, 33))
+        sub.add_argument("--file-operations", action="store_true")
+    elif name == "owner-export":
+        sub.add_argument("--dest", type=Path, required=True)
+    elif name in ("owner-prepare", "owner-publish", "owner-reconcile"):
+        sub.add_argument("--receiver", type=Path, required=True)
+        if name == "owner-prepare":
+            sub.add_argument("--ttl", type=int, default=300)
+        else:
+            sub.add_argument("--candidate", required=True, help="Independent operator approval digest")
+
+
 def parser():
     top = argparse.ArgumentParser(description=__doc__)
     modes = top.add_subparsers(dest="operation", required=True)
     for name in ("enroll", "verify-install", "init", "status", "codex", "vim", "sublime", "recover",
-                 "prepare-local", "publish-local", "audit", "export"):
+                 "prepare-local", "publish-local", "audit", "export", *OWNER_COMMANDS):
         sub = modes.add_parser(name)
         sub.add_argument("--installation", type=Path, required=True)
         if name == "enroll":
@@ -87,6 +121,9 @@ def parser():
                 sub.add_argument("--" + flag, type=Path)
             continue
         sub.add_argument("--expect-install", required=True)
+        if name in OWNER_COMMANDS:
+            owner_arguments(sub, name)
+            continue
         if name == "verify-install":
             continue
         sub.add_argument("--volume", type=Path, required=True)
@@ -124,6 +161,8 @@ def execute(args):
     if op == "enroll":
         return host.installation.enroll(args, source)
     settings = host.installation.Settings(args.installation, args.expect_install, source)
+    if op in OWNER_COMMANDS:
+        return host.owner.execute(settings, args)
     if op == "verify-install":
         return dict(install=settings.install, build=settings.build, authority="checked",
                     codex=bool(settings.codex), sublime=bool(settings.sublime))

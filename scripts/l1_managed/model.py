@@ -56,13 +56,27 @@ def prompt(task, history, file_operations=False):
     return (text + "<|im_start|>assistant\n<think>\n\n</think>\n\n").encode()
 
 
+# A reply to a long, local CPU-only prompt can legitimately arrive after
+# 90 s. The owner still limits a frame to 300 s and the app turn to 600 s.
+PROPOSAL_SECONDS = 180
+
+
+def proposal(stream, data, file_operations):
+    ensure(0 < len(data) <= 65536, "model context limit")
+    operations = {"read", "edit", "test", "stop", "finish"}
+    if file_operations:
+        operations.update(("create", "delete", "rename", "batch"))
+    stream.write(struct.pack("!I", len(data)) + data)
+    value = parse(stream.line(PROPOSAL_SECONDS))
+    ensure(value.get("op") in operations, "invalid proposal")
+    return value
+
+
 @contextmanager
 def inference(runner, framework, weights, file_operations=False):
     args = [runner, weights]
-    operations = {"read", "edit", "test", "stop", "finish"}
     if file_operations:
         args.append("--file-operations")
-        operations.update(("create", "delete", "rename", "batch"))
     cmd = confined("inference.sb", dict(RUNNER=runner, FRAMEWORK=framework, WEIGHTS=weights), args)
     with child(cmd, env=dict(BASE_ENV, GGML_METAL_DISABLE="1")) as process:
         io = Wire(process)
@@ -70,11 +84,7 @@ def inference(runner, framework, weights, file_operations=False):
         observed.verify(process, runner)
 
         def predict(data):
-            ensure(0 < len(data) <= 65536, "model context limit")
-            io.write(struct.pack("!I", len(data)) + data)
-            value = parse(io.line(90))
-            ensure(value.get("op") in operations, "invalid proposal")
-            return value
+            return proposal(io, data, file_operations)
         yield predict
 
 
@@ -148,8 +158,8 @@ class Turn:
 
 
 @contextmanager
-def endpoint(turn):
-    token = secrets.token_hex(32)
+def endpoint(turn, *, listener=None, token=None):
+    token = token or secrets.token_hex(32)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -196,7 +206,14 @@ def endpoint(turn):
         def handle_error(self, request, client_address):
             turn.failure = ValueError("invalid inference connection")
 
-    with Server(("127.0.0.1", 0), Handler) as server:
+    with Server(("127.0.0.1", 0), Handler, bind_and_activate=listener is None) as server:
+        if listener is not None:
+            # The confined owner adapter inherits a single pre-bound listener.
+            # It has no network-bind capability and cannot open a new service.
+            server.socket.close()
+            server.socket = listener
+            server.server_name, server.server_port = server.server_address = listener.getsockname()
+            ensure(server.server_name == "127.0.0.1", "unexpected inference endpoint")
         thread = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True)
         thread.start()
         try:

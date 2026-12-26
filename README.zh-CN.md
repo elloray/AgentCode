@@ -8,6 +8,8 @@
 
 要运行实际客户端，参阅 [L1.11 至 L1.16 执行计划](docs/l1-managed-plan.zh-CN.md)和[受管工作区手册](docs/l1-managed.zh-CN.md)。[专用启动器](scripts/l1_workspace.py)可在 macOS 上接入本地 Codex App Server、Vim、Sublime Text 和 Xcode 的 clangd。VS Code 保留[适配器](sdk/vscode-managed/README.md)。保证范围限于受管实例和独占资源，原工作树及其他桌面会话保持原权限。
 
+进一步限制写入权限时，使用 [L1.17 至 L1.22 执行计划](docs/l1-owner-plan.zh-CN.md)和[资源所有者手册](docs/l1-owner.zh-CN.md)中的 `owner-*` 入口。独立原生进程认证客户端，Lean 核对整页和回执，只有见证选中的页面才可见。[交接示例](examples/l1-owner/demo.sh)使用合成工程。两个部署等级都信任 macOS 和操作者账号。
+
 ## 从本仓库试用
 
 ```sh

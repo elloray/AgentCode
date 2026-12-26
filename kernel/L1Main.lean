@@ -1,6 +1,7 @@
 import AgentGuard.L1.Runtime.Wire
 import AgentGuard.L1.Runtime.Client
 import AgentGuard.L1.Runtime.Managed
+import AgentGuard.L1.Runtime.OwnerSettlement
 
 /-! No compatibility commands in the measured service. IO and byte
 rendering end at the pure boot/route boundary that the proofs import. -/
@@ -31,6 +32,25 @@ def supervised (stdin stdout : IO.FS.Stream) (b : L1.Runtime.Setup) :
     supervised stdin stdout b remaining next
 
 def main (args : List String) : IO Unit := do
+  if args == ["--l1-owner"] then
+    let line ← complete (← (← IO.getStdin).getLine)
+    (← IO.getStdout).putStrLn (L1.Runtime.Owner.Wire.evaluate line)
+    return ()
+  if args == ["--l1-owner-reconcile"] then
+    let line ← complete (← (← IO.getStdin).getLine)
+    let valid := (L1.Runtime.Text.parse line).toOption.any L1.Runtime.Owner.Settlement.inspect
+    (← IO.getStdout).putStrLn (if valid then "true" else "null")
+    return ()
+  if args == ["--l1-owner-handles"] then
+    let line ← complete (← (← IO.getStdin).getLine)
+    let valid := (L1.Runtime.Text.parse line).toOption.any L1.Runtime.Owner.Handles.accept
+    (← IO.getStdout).putStrLn (if valid then "true" else "null")
+    return ()
+  if args == ["--l1-owner-inventory"] then
+    let line ← complete (← (← IO.getStdin).getLine)
+    let valid := (L1.Runtime.Text.parse line).toOption.any L1.Runtime.Owner.Wire.inventory
+    (← IO.getStdout).putStrLn (if valid then "true" else "null")
+    return ()
   if args == ["--l1-managed"] then
     let line ← complete (← (← IO.getStdin).getLine)
     (← IO.getStdout).putStrLn (L1.Runtime.Managed.evaluate line)

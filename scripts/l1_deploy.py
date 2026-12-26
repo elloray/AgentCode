@@ -48,7 +48,12 @@ def inputs(root):
     paths = ["AGENT-PROTOCOL.md", "kernel/lakefile.toml", "kernel/lean-toolchain",
              "proxy/Cargo.toml", "proxy/Cargo.lock", "proxy/worker/isolated.c",
              "scripts/l1_deploy.py", "scripts/verify_l1.py", "scripts/l1_suite.py",
-             "scripts/l1_kernel_acceptance.py"]
+             "scripts/l1_kernel_acceptance.py", "scripts/l1_managed/owner-layout.json",
+             "scripts/l1_managed/owner-contract.json", "scripts/l1_managed/owner-bootstrap.sb",
+             "scripts/l1_managed/owner-kernel.sb", "scripts/l1_managed/owner-git.sb",
+             "scripts/l1_managed/owner-service.sb",
+             "scripts/l1_managed/case.py",
+             "scripts/l1_managed/test.sb", "scripts/l1_managed/clangd.sb"]
     for pattern in ("kernel/*.lean", "kernel/AgentGuard/**/*.lean", "proxy/src/**/*.rs"):
         paths.extend(str(p.relative_to(root)) for p in root.glob(pattern))
     result = {}
@@ -196,6 +201,10 @@ def verify(release, pin, replay=False):
     expected_sources = {p[7:]: value for p, value in sources.items() if p.startswith("kernel/")}
     driver = "proxy/src/deployment/ledger/program.rs"
     expected_sources["../" + driver] = sources[driver]
+    selector = "proxy/src/deployment/owner/program.rs"
+    expected_sources["../" + selector] = sources[selector]
+    tools = "proxy/src/deployment/owner/tool_ops.rs"
+    expected_sources["../" + tools] = sources[tools]
     require(lean == expected_sources,
             "proof sources differ from build inputs")
     proof_hash = expected["files"]["proofs/proofs.ndjson"]

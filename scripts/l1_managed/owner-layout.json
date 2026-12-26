@@ -1,0 +1,9 @@
+{
+  "files": {"roots":[0],"transfers":[[0,1]],"trusted":[0,1]},
+  "network": {"roots":[0],"transfers":[],"trusted":[0]},
+  "git": {"roots":[0],"transfers":[[0,2]],"trusted":[0,2]},
+  "control": {"roots":[0],"transfers":[[0,1]],"trusted":[0,1]},
+  "inherited": {"roots":[0],"transfers":[],"trusted":[0]},
+  "process": {"roots":[0],"transfers":[],"trusted":[0]},
+  "anchor": {"roots":[0],"transfers":[[0,1]],"trusted":[0,1]}
+}

@@ -2,6 +2,8 @@
 
 后续执行计划见 [L1.6 至 L1.10 权限与部署验证](l1-deployment-plan.zh-CN.md)和 [L1.11 至 L1.16 受管工作区](l1-managed-plan.zh-CN.md)。[Codex 与编辑器接入手册](l1-managed.zh-CN.md)提供实机步骤。
 
+[L1.17 至 L1.22 执行计划](l1-owner-plan.zh-CN.md)继续缩小资源所有者、实际执行程序与系统的可信边界。[资源所有者手册](l1-owner.zh-CN.md)提供隔离启动、恢复与实测证明的独立复核步骤。
+
 开始于 2026 年 12 月 25 日。开发基线为 `9fafa13` 加开始时的本地工作树。保留已有工作，不改受保护的策略、工作流、迁移或锁文件。
 
 [数学命题、复现示例和可信边界](l1-proof.zh-CN.md) · [Lean 总定理](../kernel/AgentGuard/L1/Closed.lean) · [宿主测试](../scripts/l1_acceptance.py)

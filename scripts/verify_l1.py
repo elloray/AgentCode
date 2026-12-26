@@ -12,6 +12,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1] / "kernel"
 MODULE = "AgentGuard.L1.Runtime.Witness"
 TRANSACTION = ROOT.parent / "proxy/src/deployment/ledger/program.rs"
+OWNER_TX = ROOT.parent / "proxy/src/deployment/owner/program.rs"
+TOOLS = OWNER_TX.parent / "tool_ops.rs"
 STANDARD = {"propext", "Classical.choice", "Quot.sound"}
 # Lean 4.37.1 primitives. Any new black box in the measured channel needs review.
 RUNTIME_OPAQUE = {
@@ -97,6 +99,42 @@ REQUIRED = {
     "Runtime.Witness.boots", "Runtime.Witness.completes", "Runtime.Witness.issued_bytes",
     "Runtime.Witness.rejects_early", "Runtime.Witness.recovery_impossible",
     "Runtime.Witness.client_envelope_witness",
+    "Runtime.Owner.Machine.primitive_refines", "Runtime.Owner.Machine.one_successor",
+    "Runtime.Owner.Machine.stage_private", "Runtime.Owner.Machine.freeze_wrong",
+    "Runtime.Owner.Machine.after_selection", "Runtime.Owner.Machine.once",
+    "Runtime.Owner.Machine.post_crash", "Runtime.Owner.Machine.simulates",
+    "Runtime.Owner.Machine.refinement", "Runtime.Owner.Machine.no_bypass",
+    "Runtime.Owner.Machine.fixed_inventory", "Runtime.Owner.Machine.registered",
+    "Runtime.Owner.Machine.protected_forever", "Runtime.Owner.Machine.must_drain",
+    "Runtime.Owner.Machine.read_before_change", "Runtime.Owner.Machine.total_coverage",
+    "Runtime.Owner.Machine.durable_prefix", "Runtime.Owner.Machine.durable_choice",
+    "Runtime.Owner.Machine.one_installation", "Runtime.Owner.Machine.slot_origin",
+    "Runtime.Owner.Machine.release_origin", "Runtime.Owner.Machine.release_once",
+    "Runtime.Owner.Machine.local_selection", "Runtime.Owner.Machine.run_selection",
+    "Runtime.Owner.Machine.attested",
+    "Runtime.Owner.Program.byte_identity", "Runtime.Owner.Program.ordered",
+    "Runtime.Owner.Tools.exact_tag", "Runtime.Owner.Tools.sealed", "Runtime.Owner.Tools.complete",
+    "Runtime.Owner.Tools.no_extra", "Runtime.Owner.Tools.unfinished",
+    "Runtime.Owner.Machine.genesis_scope", "Runtime.Owner.Machine.selected_test",
+    "Runtime.Owner.Wire.exact_challenge", "Runtime.Owner.Trial.fixed_cases", "Runtime.Owner.Trial.no_substitution",
+    "Runtime.Owner.Settlement.only_once", "Runtime.Owner.Settlement.issue",
+    "Runtime.Owner.Settlement.read_only", "Runtime.Owner.Settlement.confirmed",
+    "Runtime.Owner.Settlement.lost", "Runtime.Owner.Settlement.stable",
+    "Runtime.Owner.Handles.no_extra_files", "Runtime.Owner.Handles.observed",
+    "Runtime.Owner.Handles.owner_only_stdio", "Runtime.Owner.Handles.relay_exact",
+    "Runtime.Owner.Handles.refuse_hidden", "Runtime.Text.escaped_eq",
+    "Runtime.Owner.no_raw", "Runtime.Owner.closed", "Runtime.Owner.no_retry",
+    "Runtime.Owner.rejected_packet", "Runtime.Owner.Slot.every_visible", "Runtime.Owner.Slot.once",
+    "Runtime.Owner.Slot.earlier_ingress", "Runtime.Owner.Slot.simulates", "Runtime.Owner.Slot.preserves",
+    "Runtime.Owner.Code.roundtrip", "Runtime.Owner.Code.no_alias", "Runtime.Owner.Code.unique_bytes",
+    "Runtime.Owner.Witness.no_inheritance", "Runtime.Owner.Witness.changed_once",
+    "Runtime.Owner.Witness.fork_is_not_serial", "Runtime.Owner.Witness.torn_or_relabelled",
+    "Runtime.Owner.Public.no_file_bodies", "Runtime.Owner.Public.numbers_only",
+    "Runtime.Owner.Code.public_projection", "Runtime.Owner.Code.refusal", "Runtime.Owner.Gate.exact_step",
+    "Runtime.Owner.Gate.authentic_test", "Runtime.Owner.Gate.no_relabel", "Runtime.Owner.Wire.deployed",
+    "Runtime.Owner.Wire.only_selected", "Runtime.Owner.Wire.fail_closed", "Runtime.Owner.Wire.local_only",
+    "Runtime.Owner.Wire.permits", "Runtime.Owner.Trial.text_decided", "Runtime.Owner.Trial.external_bound",
+    "Runtime.Owner.Trial.diagnostics_bound", "Runtime.Owner.Trial.refuses_old",
 }
 MEDIATION = {
     "check_iff", "no_bypass_iff", "characterization", "unobserved", "no_double_effect",
@@ -146,7 +184,11 @@ def declarations():
             all(line in main for line in ["import AgentGuard.L1.Runtime.Wire",
             'args == ["--l1-runtime"]', "L1.Runtime.Wire.boot", "L1.Runtime.Wire.transmit b s line",
             "L1.Runtime.Client.transmit b s", "L1.Runtime.Wire.emit b s .checked",
-            'args == ["--l1-managed"]', "L1.Runtime.Managed.evaluate line"]),
+            'args == ["--l1-managed"]', "L1.Runtime.Managed.evaluate line",
+            'args == ["--l1-owner"]', "L1.Runtime.Owner.Wire.evaluate line",
+            'args == ["--l1-owner-reconcile"]', "L1.Runtime.Owner.Settlement.inspect",
+            'args == ["--l1-owner-handles"]', "L1.Runtime.Owner.Handles.accept",
+            'args == ["--l1-owner-inventory"]', "L1.Runtime.Owner.Wire.inventory"]),
             "The executable must use the verified request router")
     names = {row["theorem"] for row in rows}
     require(len(names) == len(rows), "Repeated theorem name")
@@ -189,6 +231,8 @@ def sources():
              *(ROOT / "AgentGuard").rglob("*.lean")]
     data = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(files)}
     data["../proxy/src/deployment/ledger/program.rs"] = hashlib.sha256(TRANSACTION.read_bytes()).hexdigest()
+    data["../proxy/src/deployment/owner/program.rs"] = hashlib.sha256(OWNER_TX.read_bytes()).hexdigest()
+    data["../proxy/src/deployment/owner/tool_ops.rs"] = hashlib.sha256(TOOLS.read_bytes()).hexdigest()
     return data
 
 
@@ -235,6 +279,15 @@ def verify(out, export=False, replay=None, expected=None, expected_runtime=None)
             "The Rust transaction differs from the verified Lean program")
     require('include!("program.rs");' in (TRANSACTION.parent / "transaction.rs").read_text(),
             "The supervisor must compile the verified transaction")
+    run("owner-driver", "env", "lean", "--run", "EmitOwner.lean")
+    require((out / "owner-driver.log").read_bytes() == OWNER_TX.read_bytes(),
+            "Native owner selector differs from the verified program")
+    require('include!("program.rs");' in (OWNER_TX.parent / "channel.rs").read_text(),
+            "The resource owner must compile the verified selector")
+    run("owner-tools", "env", "lean", "--run", "EmitOwner.lean", "--tools")
+    require((out / "owner-tools.log").read_bytes() == TOOLS.read_bytes() and
+            'include!("tool_ops.rs");' in (TOOLS.parent / "tools.rs").read_text(),
+            "Native launcher must use exactly the verified role table")
     run("scope", "env", "lean", "-o", ".lake/build/lib/lean/ScopeChecks.olean", "ScopeChecks.lean")
     roots = names
     check = out / "Audit.lean"

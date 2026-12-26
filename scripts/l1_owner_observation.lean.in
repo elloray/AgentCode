@@ -1,0 +1,403 @@
+import AgentGuard.L1.Runtime.OwnerWitness
+
+/-!
+The fixed, synthetic Codex-to-Vim fixture. All varying input enters via
+include_str. Each page must decode to the displayed history, each command
+must name the literal page, and the reply is pinned by the native receipt.
+No native evaluation oracle. Reconstructed private messages are not evidence
+of the identity of an OS process without an independent observation.
+-/
+namespace AgentGuard.L1.Runtime.Owner.Observed
+open Mediation Mediation.Gateway Host
+
+set_option Elab.async false
+set_option maxHeartbeats 96000000
+set_option maxRecDepth 49152
+
+def zero := String.ofList (List.replicate 64 '0')
+def codex := include_str "data/codex"
+def vim := include_str "data/vim"
+def policy := include_str "data/policy"
+def epoch := include_str "data/epoch"
+def runId := include_str "data/run"
+def install := include_str "data/install"
+def build := include_str "data/build"
+def tools := include_str "data/tools"
+def suite := (Trial.casesOf (include_str "data/suite")).toOption.getD []
+def pass : Chain.Report := ⟨runId,[0,1,2],0⟩
+def files (n : Nat) : List Object :=
+  [⟨"AGENT-PROTOCOL.md",0,policy⟩, if n < 3 then ⟨"src/add.py",0,include_str "data/start"⟩
+    else ⟨"src/add.py",1,"def add(a, b):\n    return a + b\n"⟩]
+
+def scope : Chain.Scope :=
+  ⟨⟨epoch,files 0,[⟨"AGENT-PROTOCOL.md",policy⟩],"AGENT-PROTOCOL.md",[],[]⟩,
+   install,include_str "data/spec",tools,include_str "data/deps",3⟩
+
+def entry (raw : String) : Chain.Entry :=
+  ((Text.parse raw).bind Chain.parseEntry).toOption.getD ⟨0,0,"",none⟩
+def frame (raw : String) : Frame :=
+  ((Text.parse raw).bind AgentGuard.L1.Runtime.Wire.frame).toOption.getD ⟨"",0,0,.guest .stop⟩
+def entries := [include_str "data/entry1",include_str "data/entry2",include_str "data/entry3",
+  include_str "data/entry4",include_str "data/entry5"].map entry
+def frames := [include_str "data/frame1",include_str "data/frame2",include_str "data/frame3",
+  include_str "data/frame4",include_str "data/frame5"].map frame
+def replies := [include_str "data/reply1",include_str "data/reply2",include_str "data/reply3",
+  include_str "data/reply4",include_str "data/reply5"]
+def commands := [include_str "data/cmd1",include_str "data/cmd2",include_str "data/cmd3",
+  include_str "data/cmd4",include_str "data/cmd5"]
+def history (n : Nat) : Chain.History :=
+  ⟨scope,entries.take n,frames.take n,files n,if 4 ≤ n then some pass else none,min n 3,decide (n = 5)⟩
+def data : Trial.RunData :=
+  ⟨Chain.ticket scope (files 3) pass,
+   [some ⟨runId,0,"11"⟩,some ⟨runId,1,"-3"⟩,some ⟨runId,2,"-6"⟩]⟩
+def image : Nat → Machine.Image
+  | 0 => ⟨include_str "data/pin0",include_str "data/page0"⟩
+  | 1 => ⟨include_str "data/pin1",include_str "data/page1"⟩
+  | 2 => ⟨include_str "data/pin2",include_str "data/page2"⟩
+  | 3 => ⟨include_str "data/pin3",include_str "data/page3"⟩
+  | 4 => ⟨include_str "data/pin4",include_str "data/page4"⟩
+  | _ => ⟨include_str "data/pin5",include_str "data/page5"⟩
+def conn (i : Nat) := if i = 0 then codex else vim
+def port (i : Nat) := if i = 0 then 0 else 1
+def page (n : Nat) : Gate.Page :=
+  ⟨if n = 0 then zero else (image (n-1)).pin,if n = 0 then zero else conn (n-1),
+   history n,if n = 4 then some data else none⟩
+def reply (i : Nat) := replies[i]?.getD ""
+def command (i : Nat) := commands[i]?.getD ""
+def incoming (i : Nat) := (entries[i]?.map (·.raw)).getD ""
+def proposal (i : Nat) : Offer :=
+  ⟨epoch,i,incoming i,(frames.drop i).take 1,files (i+1),min (i+1) 3,decide (i = 4)⟩
+def req (i : Nat) : Gate.Request :=
+  ⟨history i,port i,conn i,incoming i,proposal i,(image i).pin,(image (i+1)).pin,
+   (image (i+1)).bytes,suite,if i = 3 then runId else ""⟩
+
+def inv := (Text.parse (include_str "data/inventory")).toOption.getD .null
+def pins := ((Attestation.parse inv).toOption.map Prod.fst).getD []
+
+theorem deployment : Owner.Wire.inventory inv = true ∧ pins[1]? = some build ∧
+    pins[12]? = some tools ∧ codex ≠ vim := by decide +kernel
+
+theorem wrong_deployment : Attestation.check pins ("" :: pins) layout = false := by decide +kernel
+
+def verifiedRoles : Option (List Handles.Role) := do
+  let j ← (Text.parse (include_str "data/handles")).toOption
+  let rows ← j.getArr?.toOption
+  rows.toList.mapM fun row => do
+    let (r,xs) ← (Handles.parse row).toOption
+    guard (Handles.valid r xs)
+    return r
+
+theorem handles : verifiedRoles =
+    some [.serve,.adapterControl,.relay,.serve,.editorControl] := by decide +kernel
+
+def toolSequence (raw : String) : Option (List Tools.Role) := do
+  let j ← (Text.parse raw).toOption
+  let xs ← j.getArr?.toOption
+  Tools.read (← xs.toList.mapM fun x => x.getNat?.toOption)
+
+def measuredTools (raw : String) (runs : Nat) : Bool :=
+  match toolSequence raw with
+  | none => false
+  | some xs => decide (.plan ∈ xs ∧ .check ∈ xs ∧ .diagnostics ∉ xs ∧ xs.count .python = runs)
+
+theorem tool_protocol : measuredTools (include_str "data/codexTools") 0 = true ∧
+    measuredTools (include_str "data/vimTools") 3 = true := by decide +kernel
+
+def disk (i : Nat) : Machine.Media := ⟨i,image,some (conn i,port i),none⟩
+def pending (i : Nat) := Machine.advanced (disk i) (conn i) (reply i)
+def delivered (i : Nat) : Machine.Media := {pending i with pending := none}
+def confirms (i : Nat) : Prop :=
+  Machine.cas (disk i) (req i) (command i) = some (pending i) ∧
+  Machine.drain (pending i) (conn i) = some (delivered i, reply i) ∧
+  Machine.current (delivered i) = image (i+1)
+
+def readBack (i : Nat) :=
+  Code.readback (command i) =
+    some (.select (image i).pin (i+1) (image (i+1)).pin (image (i+1)).bytes (reply i))
+def policyCheck (i : Nat) :=
+  (history i).entries.length = i ∧ Gate.valid (req i) (page (i+1)) = true ∧
+    Code.release (Gate.observed (req i) (page (i+1))) = some (reply i)
+instance (i) : Decidable (readBack i) := by unfold readBack; infer_instance
+instance (i) : Decidable (policyCheck i) := by unfold policyCheck; infer_instance
+
+/-- Only the current and next rows are consulted. This proof connects
+raw deserialization, policy, selected bytes and the one-use mailbox. -/
+theorem combine (i : Nat) (old : Machine.load (image i) = some (page i))
+    (next : Machine.load (image (i+1)) = some (page (i+1)))
+    (checked : readBack i) (verified : policyCheck i) : confirms i := by
+  obtain ⟨len,ok,out⟩ := verified
+  have ready : Machine.ready (disk i) (req i) := by
+    refine ⟨rfl,rfl,len.symm,rfl,?_,rfl⟩
+    change (Machine.load (image i)).map Gate.Page.history = some (history i)
+    rw [old]; rfl
+  have parsed : (Gate.parsePage (req i).bytes).toOption = some (page (i+1)) := next
+  have indices : (req i).prior.entries.length = i := len
+  have decision : Gate.grant (req i) = some (.select (image i).pin (i+1)
+      (image (i+1)).pin (image (i+1)).bytes (reply i)) := by
+    simp [Gate.grant,parsed,ok,out,indices]
+    exact ⟨rfl,rfl,rfl⟩
+  unfold readBack at checked
+  refine ⟨?_,?_,rfl⟩
+  · simp [Machine.cas,checked,ready,decision]
+    exact ⟨⟨rfl,rfl,rfl,rfl⟩,rfl⟩
+  · simp [Machine.drain,pending,Machine.advanced,disk,delivered]
+
+theorem origin : Machine.load (image 0) = some (page 0) ∧ Chain.check (history 0) = true := by
+  decide +kernel
+
+theorem decode1 : Machine.load (image 1) = some (page 1) := by decide +kernel
+theorem command1 : readBack 0 := by decide +kernel
+theorem policy1 : policyCheck 0 := by decide +kernel
+theorem codex_read : confirms 0 :=
+  combine 0 origin.1 decode1 command1 policy1
+
+theorem decode2 : Machine.load (image 2) = some (page 2) := by decide +kernel
+theorem command2 : readBack 1 := by decide +kernel
+theorem policy2 : policyCheck 1 := by decide +kernel
+theorem vim_read : confirms 1 :=
+  combine 1 decode1 decode2 command2 policy2
+
+theorem decode3 : Machine.load (image 3) = some (page 3) := by decide +kernel
+theorem command3 : readBack 2 := by decide +kernel
+theorem policy3 : policyCheck 2 := by decide +kernel
+theorem save : confirms 2 :=
+  combine 2 decode2 decode3 command3 policy3
+
+theorem decode4 : Machine.load (image 4) = some (page 4) := by decide +kernel
+theorem command4 : readBack 3 := by decide +kernel
+theorem policy4 : policyCheck 3 := by decide +kernel
+theorem trial : confirms 3 :=
+  combine 3 decode3 decode4 command4 policy4
+
+theorem decode5 : Machine.load (image 5) = some (page 5) := by decide +kernel
+theorem command5 : readBack 4 := by decide +kernel
+theorem policy5 : policyCheck 4 := by decide +kernel
+theorem stop : confirms 4 :=
+  combine 4 decode4 decode5 command5 policy5
+
+
+def denied : Mount.Context :=
+  ⟨scope.setup,frames.take 1,1,1,include_str "data/deny",files 1,none⟩
+
+theorem blocked :
+    Mount.packet denied.raw = some ⟨1,1,.changes [.edit "src/add.py" 0 "blocked"]⟩ ∧
+    Mount.compute denied = none ∧
+    Code.deny 1 1 = some (.deny (include_str "data/refusal")) := by decide +kernel
+
+theorem full_chain :
+    Chain.check (history 5) = true ∧ Delivery.responses (history 5) replies = true ∧
+    Trial.check (history 3) suite runId data = true ∧
+    (history 5).passed = some pass ∧ (history 5).spent = 3 ∧ (history 5).stopped = true := by
+  decide +kernel
+
+theorem same_editor :
+    (req 1).connection = vim ∧ (req 2).connection = vim ∧
+    (req 0).connection ≠ (req 2).connection ∧
+    Mount.packet (req 1).wire = some ⟨2,1,.read "src/add.py"⟩ ∧
+    Mount.packet (req 2).wire =
+      some ⟨3,2,.changes [.edit "src/add.py" 0 "def add(a, b):\n    return a + b\n"]⟩ ∧
+    Machine.load (Machine.current (delivered 2)) = some (page 3) := by
+  rw [save.2.2,decode3]
+  decide +kernel
+
+theorem no_second_save :
+    (∀ q : Gate.Request, q.prior.entries.length = (req 2).prior.entries.length →
+      ∀ cmd, Machine.cas (pending 2) q cmd = none) ∧
+    (∀ conn, Machine.drain (delivered 2) conn = none) ∧
+    (∀ conn, Machine.drain (Machine.crash (pending 2)) conn = none) :=
+  ⟨Machine.one_successor save.1,(Machine.once save.2.1).2.2,fun c => (Machine.post_crash _ c).2⟩
+
+theorem wrong_source :
+    Gate.valid {req 2 with wire := denied.raw} (page 3) = false ∧
+    Gate.valid {req 2 with connection := codex} (page 3) = false := by decide +kernel
+
+theorem wrong_test :
+    Gate.valid (req 3) {page 4 with evidence := none} = false ∧
+    Trial.check (history 3) suite runId {data with values := data.values.reverse} = false ∧
+    Trial.check (history 4) suite runId data = false ∧
+    Trial.check (history 3) (suite.set 0 (.python "src/add.py" "add" "[11,0]" "11")) runId data =
+      false := by decide +kernel
+
+theorem wrong_reply :
+    Delivery.responses (history 5) (replies.set 2 (include_str "data/refusal")) = false := by
+  decide +kernel
+
+theorem wrong_version :
+    Gate.valid (req 2) {page 3 with history.objects := files 2} = false := by decide +kernel
+
+/- The failed blind save is a no-effect event. Its actual packet,
+refusal and lack of a transition are established independently by blocked.
+The other five selections are lifted from their two-row observations into
+ONE execution starting at the empty genesis, including a real handoff. -/
+def events : Nat → Machine.Event
+  | 0 => .openPeer codex
+  | 1 => .prepare (image 1)
+  | 2 => .commit (req 0) (command 0)
+  | 3 => .deliver codex
+  | 4 => .close
+  | 5 => .openPeer vim
+  | 6 => .wait
+  | 7 => .prepare (image 2)
+  | 8 => .commit (req 1) (command 1)
+  | 9 => .deliver vim
+  | 10 => .prepare (image 3)
+  | 11 => .commit (req 2) (command 2)
+  | 12 => .deliver vim
+  | 13 => .prepare (image 4)
+  | 14 => .commit (req 3) (command 3)
+  | 15 => .deliver vim
+  | 16 => .prepare (image 5)
+  | 17 => .commit (req 4) (command 4)
+  | 18 => .deliver vim
+  | 19 => .close
+  | _ => .wait
+
+def run : Machine.Execution :=
+  ⟨image 0,page 0,origin.1,rfl,origin.2,events,fun _ _ => True⟩
+def atStep := Machine.media run
+
+def position (i n : Nat) : Prop :=
+  (atStep i).cursor = n ∧ Machine.current (atStep i) = image n
+
+structure Segment (i n : Nat) : Prop where
+  installed : Machine.Installed run (i+1) (req n) (command n)
+  released : Machine.Released run (i+2) (conn n) (reply n)
+  after : position (i+3) (n+1)
+  live : (atStep (i+3)).live = some (conn n,port n)
+  empty : (atStep (i+3)).pending = none
+
+theorem segment {i n : Nat} (old : position i n)
+    (live : (atStep i).live = some (conn n,port n)) (empty : (atStep i).pending = none)
+    (stage : events i = .prepare (image (n+1)))
+    (install : events (i+1) = .commit (req n) (command n))
+    (send : events (i+2) = .deliver (conn n)) (checked : confirms n) :
+    Segment i n := by
+  obtain ⟨a,b,c,d,e⟩ := Machine.run_selection (r := run) (i := i) (q := req n)
+    (rows := image) (out := reply n) old live empty rfl stage install send rfl rfl checked.1
+  exact ⟨a,b,c,d,e⟩
+
+theorem first_segment : Segment 1 0 := by
+  have opened : atStep 1 = Machine.connect (Machine.initial (image 0)) codex
+      (Machine.revision (Machine.initial (image 0))) := rfl
+  have rev : Machine.revision (Machine.initial (image 0)) = 0 := by
+    change ((Machine.load (image 0)).map (fun p => p.history.tape.length)).getD 0 = 0
+    rw [origin.1]; rfl
+  apply segment _ _ _ rfl rfl rfl codex_read
+  · exact ⟨rfl,rfl⟩
+  · rw [opened,rev]; rfl
+  · rfl
+
+theorem reconnect_at {r : Machine.Execution} {i n : Nat} {x : Machine.Image} {p : Gate.Page}
+    {peer : String} (prior : (Machine.media r i).cursor = n ∧ Machine.current (Machine.media r i) = x)
+    (close : r.events i = .close) (opened : r.events (i+1) = .openPeer peer)
+    (refused : r.events (i+2) = .wait) (seen : Machine.load x = some p) :
+    ((Machine.media r (i+3)).cursor = n ∧ Machine.current (Machine.media r (i+3)) = x) ∧
+    (Machine.media r (i+3)).live = some (peer,p.history.tape.length) ∧
+    (Machine.media r (i+3)).pending = none := by
+  have atNext : Machine.media r (i+3) = Machine.connect (Machine.crash (Machine.media r i)) peer
+      (Machine.revision (Machine.crash (Machine.media r i))) := by
+    rw [Machine.media,refused,Machine.step,Machine.media,opened,Machine.step,Machine.media,close,Machine.step]
+  have rev : Machine.revision (Machine.crash (Machine.media r i)) = p.history.tape.length := by
+    change ((Machine.load (Machine.current (Machine.media r i))).map
+      (fun page => page.history.tape.length)).getD 0 = p.history.tape.length
+    rw [prior.2,seen]; rfl
+  rw [atNext,rev]
+  exact ⟨prior,rfl,rfl⟩
+
+theorem second_segment : Segment 7 1 := by
+  obtain ⟨old,live,empty⟩ := reconnect_at (r := run) (i := 4) (n := 1) (peer := vim)
+    first_segment.after rfl rfl rfl decode1
+  exact segment old live empty rfl rfl rfl vim_read
+
+theorem third_segment : Segment 10 2 :=
+  segment second_segment.after second_segment.live second_segment.empty rfl rfl rfl save
+
+theorem fourth_segment : Segment 13 3 :=
+  segment third_segment.after third_segment.live third_segment.empty rfl rfl rfl trial
+
+theorem fifth_segment : Segment 16 4 :=
+  segment fourth_segment.after fourth_segment.live fourth_segment.empty rfl rfl rfl stop
+
+theorem closed_at {r : Machine.Execution} {i n : Nat} {x : Machine.Image} {p : Gate.Page}
+    (prior : (Machine.media r i).cursor = n ∧ Machine.current (Machine.media r i) = x)
+    (close : r.events i = .close) (seen : Machine.load x = some p) :
+    (Machine.media r (i+1)).cursor = n ∧
+    Machine.load (Machine.current (Machine.media r (i+1))) = some p ∧
+    (Machine.media r (i+1)).live = none ∧ (Machine.media r (i+1)).pending = none := by
+  rw [Machine.media,close,Machine.step]
+  refine ⟨prior.1,?_,rfl,rfl⟩
+  change Machine.load (Machine.current (Machine.media r i)) = some p
+  rw [prior.2,seen]
+
+theorem contiguous :
+    Segment 1 0 ∧ Segment 7 1 ∧ Segment 10 2 ∧ Segment 13 3 ∧ Segment 16 4 ∧
+    (atStep 20).cursor = 5 ∧ Machine.load (Machine.current (atStep 20)) = some (page 5) ∧
+    (atStep 20).live = none ∧ (atStep 20).pending = none :=
+  ⟨first_segment,second_segment,third_segment,fourth_segment,fifth_segment,
+   closed_at (r := run) (i := 19) (n := 5) fifth_segment.after rfl decode5⟩
+
+/-- Apply the general durability theorem at the observed save, through
+the later tests, stop and final disconnect. -/
+theorem persisted_save :
+    (Machine.media run 20).row (2+1) = image 3 ∧
+    (∀ later : Gate.Request, later.prior.entries.length ≤ 2 →
+      ∀ cmd, Machine.cas (Machine.media run 20) later cmd = none) ∧
+    (Machine.media run (7+2)).cursor < (Machine.media run (10+2)).cursor ∧
+    (Machine.media run (10+2)).cursor < (Machine.media run (13+2)).cursor := by
+  have saved := Machine.durable_choice third_segment.installed (j := 20) (by decide)
+  have count : (req 2).prior.entries.length = 2 := policy3.1
+  rw [count] at saved
+  refine ⟨?_,?_,?_,?_⟩
+  · exact saved.2.2.2.2.1
+  · exact saved.2.2.2.2.2
+  · exact Machine.release_once second_segment.released third_segment.released (by decide)
+  · exact Machine.release_once third_segment.released fourth_segment.released (by decide)
+
+theorem attested_run (i) :
+    (∀ k n p, ¬Topology.Holds (world run.attempts) k n (.guest p)) ∧
+    ∃ actual, Machine.load (Machine.current (atStep i)) = some actual ∧
+      actual.history.scope = scope ∧ actual.history.entries.length = (atStep i).cursor ∧
+      (atStep i).cursor ≤ 1024 ∧ Chain.check actual.history = true ∧
+      actual.history.spent ≤ 100 ∧ (actual.history.tape.map Frame.base).Nodup ∧
+      (actual.history.objects.map Object.key = scope.setup.keys) :=
+  Machine.attested deployment.1 run i
+
+def originalFile : Object := ⟨"src/add.py",0,include_str "data/start"⟩
+def updatedFile : Object := ⟨"src/add.py",1,"def add(a, b):\n    return a + b\n"⟩
+
+theorem prepared_view {r : Machine.Execution} {i x} (stage : r.events i = .prepare x) :
+    Machine.current (Machine.media r (i+1)) = Machine.current (Machine.media r i) := by
+  rw [Machine.media,stage,Machine.step,Machine.stage_private]
+
+/-- Non-vacuous use of the arbitrary-execution theorem on the actual
+two decoded byte images around the save. The read has to be delivered to
+the new Vim connection, even though the earlier Codex read succeeded. -/
+theorem observed_change :
+    originalFile ∈ Machine.visible run (10+1) ∧ updatedFile ∈ Machine.visible run (10+2) ∧
+    updatedFile ≠ originalFile ∧
+    ∃ k out reply, k < 10+1 ∧ run.events k = .deliver vim ∧
+      Machine.drain (Machine.media run k) vim = some (Machine.media run (k+1),out) ∧
+      Delivery.parse out = some reply ∧ reply.ok = true ∧
+      reply.result = .file originalFile.key originalFile.version (Lineage.bytes originalFile) := by
+  have before : originalFile ∈ Machine.visible run (10+1) := by
+    have old : Machine.current (Machine.media run 10) = image 2 := second_segment.after.2
+    have eq := prepared_view (r := run) (i := 10) (x := image 3) rfl
+    unfold Machine.visible Machine.objects
+    rw [eq,old,decode2]
+    exact .tail _ (.head _)
+  have after : updatedFile ∈ Machine.visible run (10+2) := by
+    have next : Machine.current (Machine.media run (10+2)) = image 3 :=
+      (Machine.once third_segment.released.2).2.1.symm.trans third_segment.after.2
+    unfold Machine.visible Machine.objects
+    rw [next,decode3]
+    exact .tail _ (.head _)
+  have changed : updatedFile ≠ originalFile := by decide +kernel
+  obtain ⟨_,k,q,cmd,earlier,_,_,out,reply,_,lt,_,drained,ev,same,_,_,_,_,_,sent,parsed,_,_,ok,body⟩ :=
+    Machine.read_before_change before after rfl changed
+  have client : earlier.connection = vim := by
+    rw [← same,(Machine.Event.commit.inj (ev.symm.trans third_segment.installed.1)).1]
+    rfl
+  rw [client] at drained sent
+  exact ⟨before,after,changed,k,out,reply,lt,drained,sent,parsed,ok,body⟩
+
+end AgentGuard.L1.Runtime.Owner.Observed

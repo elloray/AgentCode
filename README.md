@@ -8,6 +8,8 @@ The [L1.6–L1.10 plan](docs/l1-deployment-plan.zh-CN.md) and [deployment guide]
 
 For Codex App Server, Vim, Sublime Text and Apple's clangd, see the [L1.11–L1.16 plan](docs/l1-managed-plan.zh-CN.md) and [managed workspace guide](docs/l1-managed.zh-CN.md). The [macOS launcher](scripts/l1_workspace.py) creates confined client instances and a private, versioned volume. The [VS Code provider](sdk/vscode-managed/README.md) has a Node contract test only. Ordinary desktop sessions and the source directory retain their existing permissions.
 
+The [L1.17–L1.22 plan](docs/l1-owner-plan.zh-CN.md) and [owner guide](docs/l1-owner.zh-CN.md) cover the `owner-*` commands. A separate native process authenticates clients, checks sealed pages with Lean and commits through one append-only witness. The [example](examples/l1-owner/demo.sh) uses a synthetic import. Both deployment options trust macOS and the operator account.
+
 ## Try it in this repository
 
 ```sh

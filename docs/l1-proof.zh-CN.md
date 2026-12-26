@@ -1,5 +1,7 @@
 # L1 如何证明每次受控派发都合规
 
+[L1.17 至 L1.22](l1-owner-plan.zh-CN.md)把对象变更关联到原始请求、已认证连接和唯一生效页。[Machine.no_bypass](../kernel/AgentGuard/L1/Runtime/OwnerTrace.lean)说明任意有效选择轨迹里必须先有同一连接的实际读取。[操作手册](l1-owner.zh-CN.md)给出部署假设和真实回执的离线核对方法。
+
 本文记录 L1.1 至 L1.5。后续的[受管运行环境](l1-runtime.zh-CN.md)和[权限与部署计划](l1-deployment-plan.zh-CN.md)把部分假设落实到单独的受限进程、真实文件和发布后端。
 
 [执行计划](l1-plan.zh-CN.md) · [总定理](../kernel/AgentGuard/L1/Closed.lean) · [生产入口](../kernel/AgentGuard/L1/Wire.lean) · [真实宿主验收](../scripts/l1_acceptance.py)

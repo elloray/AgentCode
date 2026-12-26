@@ -1,0 +1,26 @@
+;; Native resource owner AFTER handoff. No process execution or creation,
+;; new network listeners, remote traffic, Git or desktop control.
+;; The service expands the digest marker to 64 fixed [a-f0-9] classes because
+;; this Darwin regex dialect does not implement counted repetition.
+(version 1)
+(deny default)
+(allow sysctl-read)
+(allow process-info-pidinfo)
+(allow signal (target children))
+(allow file-read-metadata (literal "/") (literal "/dev") (literal "/private") (literal "/private/tmp")
+  (literal (param "CANARY")))
+(allow file-read* (subpath (param "PAGES")) (subpath (param "SLOTS")))
+(allow file-write-create file-write-data file-write-unlink
+  (require-all (require-any (subpath (param "PAGES")) (subpath (param "SLOTS")))
+               (require-not (literal (param "PAGES"))) (require-not (literal (param "SLOTS")))
+               (regex #"/tmp-@HEX64@$")))
+(allow file-write-create
+  (require-all (subpath (param "PAGES")) (regex #"/@HEX64@$"))
+  (require-all (subpath (param "SLOTS")) (regex #"/slot-[0-9][0-9][0-9][0-9]$")))
+(allow file-read* (literal "/dev/urandom") (literal "/dev/random")
+  (literal (param "HOST")) (literal (param "KERNEL"))
+  (literal (param "PEER")) (literal (param "PARENT"))
+  (literal (param "CODEX")) (literal (param "MODEL"))
+  (literal (param "PY")) (literal (param "CLANG")))
+(allow file-read* file-write* (literal "/dev/null"))
+(allow network-outbound (remote unix-socket (path-literal (param "LAUNCH"))))
